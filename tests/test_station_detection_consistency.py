@@ -20,6 +20,7 @@ from nest_clear.workers.calib_camera import CaptureImages
 ROOT = Path('/home/shuow/nest-clear-field')
 CONFIG = Path(__file__).resolve().parents[1] / 'config'
 VIEWS = ('front', 'side')
+AUTOBASE7 = '20261130_autobase7'
 AUTOBASE3 = '20261130_autobase3/033311_431445/baseline/033405_643356_tool1_task4'
 AUTOBASE2 = ('20261130_autobase2/nest-clear/runs/2026-11-30/030123_429731/baseline/'
              '030211_203148_tool1_task3')
@@ -64,6 +65,7 @@ def measure_auto(images, app, cone_config):
 
 
 @pytest.mark.parametrize(('directory', 'prefix'), [
+    pytest.param(AUTOBASE7, None, id='autobase7-detached-top'),
     pytest.param(AUTOBASE3, None, id='autobase3-glued-sleeve'),
     pytest.param(AUTOBASE2, None, id='autobase2'),
     *(pytest.param(FORMAL, prefix, id=f'formal2-{prefix}')

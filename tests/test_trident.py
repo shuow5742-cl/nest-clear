@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 import pytest
-from nest_clear.tooltip.trident import TridentTipDetector
+from nest_clear.tooltip.trident import TridentConfig, TridentTipDetector
 
 
 def scene():
@@ -124,3 +124,70 @@ def test_band_gradient_ignores_background_texture_near_shaft():
     assert res_textured.sharpness['band_gradient_p995'] == pytest.approx(
         res_clean.sharpness['band_gradient_p995'], rel=0.02
     )
+
+
+def _blank_backlight():
+    y, x = np.indices((600, 600))
+    image = np.clip(225 + 30*np.sin(x/18)*np.sin(y/17), 0, 255).astype(np.uint8)
+    image[:, :70] = 0
+    image[:, 530:] = 0
+    return image
+
+
+def _draw_needle(image, cx, top_y, shaft_end=400, prong_end=450):
+    cv2.rectangle(image, (cx - 15, top_y), (cx + 15, shaft_end), 20, -1)
+    for du, end in ((-10, prong_end - 10), (0, prong_end), (10, prong_end - 5)):
+        cv2.line(image, (cx + du, shaft_end), (cx + du, end), 30, 3)
+
+
+def _draw_cone(image, cx=300, apex_y=470, half_base=70):
+    pts = np.array([[cx, apex_y], [cx - half_base, 599], [cx + half_base, 599]], dtype=np.int32)
+    cv2.fillPoly(image, [pts], 25)
+
+
+def test_detached_shaft_not_touching_top():
+    image = _blank_backlight()
+    _draw_needle(image, 300, top_y=110)
+    result = TridentTipDetector().detect(image)
+    assert result.point_uv is not None
+    assert result.focused
+    assert abs(result.point_uv[0] - 300) < 1
+    assert abs(result.point_uv[1] - 452) < 2
+
+    # Configurable max_top_fraction rejects a shaft starting below the allowed upper band.
+    strict = TridentTipDetector(TridentConfig(max_top_fraction=0.10)).detect(image)
+    assert strict.point_uv is None and strict.status == '未识别'
+
+
+def test_top_sleeve_separated_from_shaft_by_bright_glue():
+    image = _blank_backlight()
+    # Wide short sleeve at top edge, bright glue gap in between, detached shaft below, cone at bottom.
+    cv2.rectangle(image, (250, 0), (350, 48), 20, -1)
+    image[48:110, 275:325] = 245
+    _draw_needle(image, 300, top_y=110)
+    _draw_cone(image, cx=300, apex_y=500, half_base=65)
+    result = TridentTipDetector().detect(image)
+    assert result.point_uv is not None
+    assert result.focused
+    assert abs(result.point_uv[0] - 300) < 1
+    assert abs(result.point_uv[1] - 452) < 2
+
+
+@pytest.mark.parametrize('top_y', (0, 100))
+def test_two_equal_length_needles_still_ambiguous(top_y):
+    image = _blank_backlight()
+    _draw_needle(image, 200, top_y=top_y)
+    _draw_needle(image, 400, top_y=top_y)
+    result = TridentTipDetector().detect(image)
+    assert result.point_uv is None
+    assert result.status == '未识别'
+    assert '不唯一' in result.diagnostic
+
+
+@pytest.mark.parametrize('apex_y', (470, 200))
+def test_cone_only_without_needle_is_not_detected(apex_y):
+    image = _blank_backlight()
+    _draw_cone(image, cx=300, apex_y=apex_y, half_base=70)
+    result = TridentTipDetector().detect(image)
+    assert result.point_uv is None
+    assert result.status == '未识别'

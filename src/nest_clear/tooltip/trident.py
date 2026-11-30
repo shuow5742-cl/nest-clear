@@ -14,6 +14,7 @@ DETECTOR_VERSION = "trident-3"
 class TridentConfig:
     x_range: tuple[int, int] | None = None
     min_height: int = 100
+    max_top_fraction: float = 0.35
     max_axis_rms_px: float = TRIDENT_MAX_AXIS_RMS_PX
     # 逐行曝光时运动会造成明显畸变；与精定位门限分别配置。
     max_distortion_axis_rms_px: float = 2.0
@@ -127,27 +128,84 @@ class TridentTipDetector:
         if not isinstance(gray, np.ndarray) or gray.ndim != 2 or gray.dtype != np.uint8 or not gray.size:
             raise ValueError('需要非空 uint8 灰度图')
         h,w = gray.shape
-        # Downsampling makes selection inexpensive; touching bottom excludes the support bars.
+        # Downsampling makes selection inexpensive; touching bottom excludes the support bars and ref cone.
         small = cv2.resize(gray, (w//4,h//4), interpolation=cv2.INTER_AREA)
+        sh, sw = small.shape
         n, lab, stats, _ = cv2.connectedComponentsWithStats((small < 110).astype(np.uint8), 8)
-        candidates=[]
-        for x,y,ww,hh,area in stats[1:]:
-            cx=(x+ww/2)*4
-            if y <= 1 and y+hh < small.shape[0]-1 and x>0 and x+ww<small.shape[1]-1 and hh*4>=self.config.min_height and hh>ww*1.5 and (self.config.x_range is None or self.config.x_range[0]<=cx<self.config.x_range[1]):
-                candidates.append((area,x,ww))
-        if len(candidates)!=1:
-            return done(diagnostic='顶部细长候选数量不唯一' if candidates else '未找到顶部细长候选')
-        _,x,ww=candidates[0]; lo=max(0,x*4-35); hi=min(w,(x+ww)*4+35)
+        max_top_small = max(1, int(sh * self.config.max_top_fraction))
+        # Top-touching dark blocks (e.g. tool sleeve above transparent glue) that clear bottom/sides.
+        top_blocks = [
+            (int(bx), int(by), int(bww), int(bhh))
+            for bx, by, bww, bhh, _ in stats[1:]
+            if by <= 1 and by + bhh < sh - 1 and bx > 0 and bx + bww < sw - 1
+        ]
+        raw_candidates = []
+        for x, y, ww, hh, area in stats[1:]:
+            cx = (x + ww / 2) * 4
+            if (y <= max_top_small
+                    and y + hh < sh - 1
+                    and x > 0 and x + ww < sw - 1
+                    and hh * 4 >= self.config.min_height
+                    and hh > ww * 1.5
+                    and (self.config.x_range is None or self.config.x_range[0] <= cx < self.config.x_range[1])):
+                raw_candidates.append((int(x), int(y), int(ww), int(hh), int(area)))
+        # Merge horizontally close, vertically overlapping strips from the same needle shaft
+        # (e.g. a bright specular center splitting the shaft into two dark edges in `small`).
+        raw_candidates.sort(key=lambda c: c[0])
+        merged = []
+        for x, y, ww, hh, area in raw_candidates:
+            if merged:
+                px, py, pww, phh, parea = merged[-1]
+                if x - (px + pww) <= 4 and min(py + phh, y + hh) > max(py, y):
+                    nx, ny = min(px, x), min(py, y)
+                    nww = max(px + pww, x + ww) - nx
+                    nhh = max(py + phh, y + hh) - ny
+                    if nhh > nww * 1.5:
+                        merged[-1] = (nx, ny, nww, nhh, parea + area)
+                        continue
+            merged.append((x, y, ww, hh, area))
+        if not merged:
+            return done(diagnostic='未找到顶部细长候选')
+        # Prefer candidates anchored at the top edge directly or sitting below a top-touching sleeve.
+        anchored = [
+            c for c in merged
+            if c[1] <= 1 or any(
+                bx <= c[0] + c[2] and bx + bww >= c[0] and by + bhh <= c[1] + 4
+                for bx, by, bww, bhh in top_blocks
+            )
+        ]
+        pool = anchored if anchored else merged
+        ranked = sorted(
+            ((cy + chh - 1, carea, cx_, cww) for cx_, cy, cww, chh, carea in pool),
+            reverse=True,
+        )
+        cand_bottom_s, cand_area_s, x, ww = ranked[0]
+        if len(ranked) > 1:
+            sec_bottom_s, sec_area_s = ranked[1][0], ranked[1][1]
+            if sec_bottom_s >= 0.70 * cand_bottom_s and sec_area_s >= 0.30 * cand_area_s:
+                return done(diagnostic='顶部细长候选数量不唯一')
+        lo=max(0,x*4-35); hi=min(w,(x+ww)*4+35)
         crop=gray[:,lo:hi]
         # Local bright envelope, estimated over a wide neighborhood, accommodates LED shading.
         bg=cv2.dilate(crop, cv2.getStructuringElement(cv2.MORPH_RECT,(61,31)))
         binary=(crop.astype(np.float32) < bg.astype(np.float32)*0.78).astype(np.uint8)
         n, labels, stats, _=cv2.connectedComponentsWithStats(binary,8)
-        choices = sorted(
+        max_top = max(2, int(h * self.config.max_top_fraction) + 4)
+        cand_bottom = (cand_bottom_s + 1) * 4
+        top_choices = sorted(
             ((y + height - 1, area, i) for i, (_, y, _, height, area) in enumerate(stats[1:n], 1)
              if y <= 2 and y + height < h - 1 and area > 100),
             reverse=True,
         )
+        if top_choices and top_choices[0][0] >= int(0.8 * cand_bottom):
+            choices = top_choices
+        else:
+            choices = sorted(
+                ((y + height - 1, area, i) for i, (_, y, cw, height, area) in enumerate(stats[1:n], 1)
+                 if y <= max_top and y + height < h - 1 and area > 100
+                 and (y <= 2 or (height >= self.config.min_height * 0.5 and height > cw * 1.2))),
+                reverse=True,
+            )
         if not choices:
             return done(diagnostic='局部阈值下工具连通域缺失或歧义')
         bottom, area, idx = choices[0]
@@ -156,10 +214,10 @@ class TridentTipDetector:
             if second_bottom >= 0.70 * bottom and second_area >= 0.30 * area:
                 return done(diagnostic='局部阈值下工具连通域缺失或歧义')
         comp=(labels==idx); yy,xx=np.nonzero(comp)
-        end=int(yy.max()); width=hi-lo
+        top_y=int(yy.min()); end=int(yy.max()); width=hi-lo
         # Robust straight section: exclude glue above and the final 45 pixels near the prongs. The
         # lower shaft increases leverage when extrapolating the axis to the tip.
-        start_y=max(int(end*.40),end-300); stop_y=end-45
+        start_y=max(top_y, int(end*.40), end-300); stop_y=end-45
         if stop_y-start_y<30: return done(diagnostic='针身直线段不足')
         rows, edges, platforms, gradients, widths, esf_profiles, edge_bands = [], [], [], [], [], [], []
         offsets_esf = np.arange(-6, 6.01, .25)
