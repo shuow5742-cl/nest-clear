@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from nest_clear.tooloffset.ref_tip_top_rings import (
+    RefTipTopRingsConfig,
     RefTipTopRingsDetector,
     render_ref_tip_top_rings_overlay,
 )
@@ -151,3 +152,69 @@ def test_ref_tip_top_rings_real_views5_smoke():
     # +10mm X 运动对应主相机 +v 方向约 393-396 px 位移
     assert abs(du) < 10.0
     assert 375.0 <= dv <= 415.0
+
+
+def test_ref_tip_top_rings_rejects_high_texture_plane():
+    """高亮高纹理磨砂金属板平面必须被暗背景与同心纹检查拒绝，并锁定真锥。"""
+    rng = np.random.default_rng(7)
+    # 1) 纯高纹理大面积亮板 -> 必须拒绝
+    yy, xx = np.indices((1200, 1600), dtype=np.float32)
+    plate = 175.0 + 28.0 * np.sin(0.55 * xx + 0.15 * yy) + rng.normal(0.0, 5.0, (1200, 1600)).astype(np.float32)
+    plate_img = np.clip(np.rint(plate), 0, 255).astype(np.uint8)
+    det = RefTipTopRingsDetector(RefTipTopRingsConfig(min_rings=8, dark_window=True))
+    res_plate = det.detect(plate_img)
+    assert res_plate.point_uv is None and res_plate.focused is False
+
+    # 2) 右上角高纹理金属板 + 中央暗窗内真锥 -> 必须锁定真锥
+    scene = plate_img.copy()
+    cv2.circle(scene, (800, 600), 210, 18, -1)
+    cone = _make_synthetic_ring_cone((440, 440), tip_true=(222.4, 224.6), noise_sigma=2.0)
+    scene[380:820, 580:1020] = np.where(cone > 24, cone, 18)
+    res_scene = det.detect(scene, roi=(160, 120, 1440, 1080))
+    assert res_scene.focused and res_scene.point_uv is not None, res_scene.diagnostic
+    assert math.hypot(res_scene.point_uv[0] - 802.4, res_scene.point_uv[1] - 604.6) <= 1.0
+
+
+def test_ref_tip_top_rings_field_regression_6000us_and_views5():
+    """回归 6000µs 偏暗现场帧与 views5 10000µs 全部 7 段，均须锁定真实锥尖且不锁到金属板。"""
+    import json
+
+    tooloffset_dir = Path("/home/shuow/nest-clear-field/20261130_tooloffset1")
+    views_root = Path("/home/shuow/nest-clear-field/20261130_maincam_reftip")
+    if not (tooloffset_dir / "tri_s01_f1_raw.png").is_file() or not (views_root / "views5/index.csv").is_file():
+        pytest.skip("现场实拍回归目录未随仓库分发")
+
+    det = RefTipTopRingsDetector(RefTipTopRingsConfig(min_rings=8, dark_window=True, dark_surround_ratio=0.65))
+    # 1) 6000µs 偏暗现场帧 tri_s01_f1_raw / tri_s02_f1_raw（不能再锁到 (3185, 394) / (449, 526) 金属板）
+    for fname, expected_uv in (
+        ("tri_s01_f1_raw.png", (2022.03, 2079.57)),
+        ("tri_s02_f1_raw.png", (2018.39, 2476.98)),
+    ):
+        img = cv2.imread(str(tooloffset_dir / fname))
+        h, w = img.shape[:2]
+        roi = (int(0.1 * w), int(0.1 * h), int(0.9 * w), int(0.9 * h))
+        res = det.detect(img, roi=roi)
+        assert res.focused and res.point_uv is not None, f"{fname}: {res.diagnostic}"
+        assert res.ring_count >= 15
+        assert math.hypot(res.point_uv[0] - expected_uv[0], res.point_uv[1] - expected_uv[1]) <= 3.0
+        ovl = render_ref_tip_top_rings_overlay(img, res, title=fname, crop_size=600, show_legacy=False, roi=roi)
+        assert ovl.shape == (600, 600, 3)
+
+    # 2) views5 全部 7 段 10000µs 实拍帧，各段中位数与 T102-A 结果偏差 <= 3px
+    summary = json.loads((views_root / "analysis/summary.json").read_text(encoding="utf-8"))
+    with (views_root / "views5/index.csv").open(newline="", encoding="utf-8-sig") as stream:
+        by_seq = {int(row["seq"]): row["filename"] for row in csv.DictReader(stream)}
+    for seg in summary["segments"]:
+        lo, hi = seg["trimmed_range"]
+        seqs = sorted(set(int(s) for s in np.rint(np.linspace(lo, hi, min(5, hi - lo + 1)))))
+        pts = []
+        for seq in seqs:
+            img = cv2.imread(str(views_root / "views5" / by_seq[seq]))
+            h, w = img.shape[:2]
+            roi = (int(0.1 * w), int(0.1 * h), int(0.9 * w), int(0.9 * h))
+            res = det.detect(img, roi=roi)
+            assert res.focused and res.point_uv is not None, f"{seg['key']} #{seq}: {res.diagnostic}"
+            pts.append(res.point_uv)
+        med = tuple(float(v) for v in np.median(pts, axis=0))
+        ref = seg["rings"]["median_uv"]
+        assert math.hypot(med[0] - ref[0], med[1] - ref[1]) <= 3.0, seg["key"]

@@ -59,10 +59,43 @@ def _write_session_record(ctx, session, outcome, reason=None):
     return record
 
 
+def _restore_exposure_sync(ctx, session):
+    """在中断或兜底退出路径同步恢复主相机曝光与自动曝光状态。"""
+    if (not session or not session.get('exposure_changed')
+            or session.get('exposure_restored') or session.get('exposure_restore_error')):
+        return None
+    camera = getattr(ctx.events, 'main_camera', None)
+    if camera is None:
+        return None
+    target_exp = session.get('initial_exposure_us')
+    target_auto = session.get('initial_exposure_auto')
+    if target_exp is None and target_auto is None:
+        return None
+    try:
+        camera.execute({
+            'stage': 'tooloffset',
+            'operation': 'restore_exposure_state',
+            'exposure_us': target_exp,
+            'exposure_auto': target_auto,
+        })
+        session['exposure_restored'] = True
+        return None
+    except Exception as exc:
+        err = str(exc) or type(exc).__name__
+        session['exposure_restore_error'] = err
+        ctx.events.emit(
+            'error',
+            operation='tooloffset_restore_exposure',
+            reason=f'主相机曝光恢复失败，请重启程序：{err}',
+        )
+        return err
+
+
 def finish(ctx, bb, outcome, reason=None):
     """结束工具偏移会话、写 session_record.json 并恢复空闲模式。"""
     session = bb.read('tooloffset_session', None)
     if session:
+        _restore_exposure_sync(ctx, session)
         record = _write_session_record(ctx, session, outcome, reason)
         ctx.events.emit('tooloffset_' + outcome, **record)
     if bb.read('mode') == Mode.TOOL_OFFSET:
@@ -107,6 +140,9 @@ class ToolOffset(DeviceSampling):
         super().__init__('工具偏移标定')
         self.ctx = ctx
         self.call = None
+        self.restore_stage = None
+        self.pending_exit = None
+        self.current_view_exposure_us = None
         self.settle_config = ctx.config.tool_offset
 
     def publish(self, phase, message='', **extra):
@@ -157,18 +193,73 @@ class ToolOffset(DeviceSampling):
             bb.write('reply_diagnostic', diagnostic(reason, code=code_id, where=where, hint=hint), self.name)
         return Status.SUCCESS
 
-    def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
-        """新协议业务失败统一结束会话、发布失败诊断并回 99。"""
+    def _begin_restore(self, exit_kind, exit_payload):
+        bb = self._blackboard
+        s = bb.read('tooloffset_session', None)
+        if (s is None or not s.get('exposure_changed')
+                or s.get('exposure_restored') or s.get('exposure_restore_error')):
+            return None
+        target_exp = s.get('initial_exposure_us')
+        target_auto = s.get('initial_exposure_auto')
+        if target_exp is None and target_auto is None:
+            return None
+        self.pending_exit = (exit_kind, exit_payload)
+        self.restore_stage = 'restoring'
+        self.start_call(
+            'camera',
+            {
+                'stage': 'tooloffset',
+                'operation': 'restore_exposure_state',
+                'exposure_us': target_exp,
+                'exposure_auto': target_auto,
+                'task_id': bb.read('task_id'),
+            },
+            'tooloffset_restore_exposure',
+        )
+        return Status.RUNNING
+
+    def _finish_fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
         diag_fields = _failure_fields(reason, code=code, where=where, hint=hint)
         status = self.set_reply(99, reason=reason, code_id=code, where=where, hint=hint)
         self.publish('failed', reason, **diag_fields)
         finish(self.ctx, self._blackboard, 'failed', reason)
         return status
 
+    def _finish_triangulation_91(self):
+        bb, ctx = self._blackboard, self.ctx
+        s = bb.read('tooloffset_session')
+        tri = s['tri_session']
+        state = s['triangulation_state']
+        result = tri.result
+        s['phase'] = 'wait_tool_start'
+        ctx.events.emit('tooloffset_triangulation_done', task_id=bb.read('task_id'), **state)
+        self.publish('wait_tool_start', f"三角定位完成（{len(tri.views)} 个有效视角，留一法 XY 变化 {result.xy_loo_max_mm:.4f} mm），等待 PLC 100/110")
+        status = self.set_reply(91)
+        _write_session_record(ctx, s, 'in_progress')
+        return status
+
+    def interrupt(self, reason):
+        bb, ctx = self._blackboard, self.ctx
+        s = bb.read('tooloffset_session', None)
+        restore_err = _restore_exposure_sync(ctx, s) if s else None
+        full_reason = f"{reason}；主相机曝光恢复失败，请重启程序（{restore_err}）" if restore_err else reason
+        finish(ctx, bb, 'aborted', full_reason)
+
+    def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
+        """新协议业务失败统一恢复曝光、结束会话、发布失败诊断并回 99。"""
+        if self.restore_stage is None:
+            restoring = self._begin_restore('fail_99', (reason, code, where, hint))
+            if restoring is not None:
+                return restoring
+        return self._finish_fail(reason, code=code, where=where, hint=hint)
+
     def on_start(self):
         """校验会话与请求顺序，准备稳定采样或 130 核对。"""
         self.call = None
         self.stage = None
+        self.restore_stage = None
+        self.pending_exit = None
+        self.current_view_exposure_us = None
         bb, ctx = self._blackboard, self.ctx
         s = bb.read('tooloffset_session', None)
         func = bb.read('request_func')
@@ -201,6 +292,13 @@ class ToolOffset(DeviceSampling):
                         'view_total': ctx.config.tool_offset['triangulation']['max_views'],
                         'xy_loo_tol_mm': ctx.config.tool_offset['triangulation']['xy_loo_tol_mm'],
                     },
+                    'target_exposure_us': float(ctx.config.tool_offset['ref_tip_top']['exposure_us']),
+                    'initial_exposure_us': None,
+                    'initial_exposure_auto': None,
+                    'exposure_changed': False,
+                    'exposure_restored': False,
+                    'exposure_restore_error': None,
+                    'current_exposure_us': None,
                     'align_session': None,
                     'alignment_state': None,
                     'triangulation_record': None,
@@ -232,7 +330,7 @@ class ToolOffset(DeviceSampling):
                         raise GuardError('CALIBRATION-PLACEHOLDER', '相机标定为占位值，不能执行工具偏移标定', '工具偏移标定', '请先完成主相机标定。')
                     s['hash'] = hashlib.sha256(path.read_bytes()).hexdigest()
                     change_mode(bb, ctx, Mode.TOOL_OFFSET, self.name)
-                    ctx.events.abort_tooloffset = lambda reason: finish(ctx, bb, 'aborted', reason)
+                    ctx.events.abort_tooloffset = self.interrupt
                 self.tri_attempts = []
                 self.stage = 'settle_triangulate'
                 self.samples, self.round, self.next_read = [], 0, 0.0
@@ -284,6 +382,42 @@ class ToolOffset(DeviceSampling):
         if s is None:
             return self.set_reply(99, reason='工具偏移会话已结束')
         try:
+            if self.restore_stage == 'restoring':
+                status = self.tick_call()
+                if status == Status.RUNNING:
+                    return status
+                exit_kind, exit_payload = self.pending_exit
+                self.restore_stage = None
+                self.pending_exit = None
+                if status == Status.FAILURE:
+                    err = str(bb.read('error') or '未知错误')
+                    s['exposure_restore_error'] = err
+                    ctx.events.emit(
+                        'error',
+                        task_id=bb.read('task_id'),
+                        operation='tooloffset_restore_exposure',
+                        reason=f'主相机曝光恢复失败，请重启程序：{err}',
+                    )
+                    if exit_kind == 'done_91':
+                        return self._finish_fail(
+                            f'主相机曝光恢复失败，请重启程序（{err}）',
+                            code='TOOLOFFSET-EXPOSURE-RESTORE',
+                            where='90 结束恢复曝光',
+                            hint='请重启主程序与父程序，避免后续流程采图曝光异常。',
+                        )
+                    reason, code, where, hint = exit_payload
+                    return self._finish_fail(
+                        f'{reason}；主相机曝光恢复失败，请重启程序（{err}）',
+                        code=code,
+                        where=where,
+                        hint=f'{hint} 主相机曝光恢复失败，请重启程序。'.strip(),
+                    )
+                s['exposure_restored'] = True
+                if exit_kind == 'done_91':
+                    return self._finish_triangulation_91()
+                reason, code, where, hint = exit_payload
+                return self._finish_fail(reason, code=code, where=where, hint=hint)
+
             cmd = reader(ctx).poll({'tooloffset_abort', 'abort'})
             if cmd:
                 s['commands'].append({'seq': reader(ctx).last_seq, 'command': cmd[0], 'params': cmd[1]})
@@ -302,6 +436,72 @@ class ToolOffset(DeviceSampling):
                 s['triangulation_state']['first_pose'] = tuple(float(x) for x in first)
                 self.samples = [first]
                 self.next_read = time.monotonic() + self.settle_config['settle_window_s'] / (self.settle_config['settle_samples'] - 1)
+                self.start_call(
+                    'camera',
+                    {'stage': 'tooloffset', 'operation': 'get_exposure_state', 'task_id': bb.read('task_id')},
+                    'tooloffset_init_exposure',
+                )
+                self.stage = 'save_triangulate_exposure'
+                return Status.RUNNING
+
+            if self.stage == 'save_triangulate_exposure':
+                status = self.tick_call()
+                if status == Status.RUNNING:
+                    return status
+                if status == Status.FAILURE:
+                    return self.fail(
+                        '读取主相机初始曝光失败：' + str(bb.read('error')),
+                        code='TOOLOFFSET-EXPOSURE',
+                        where='90 保存主相机初始曝光',
+                        hint='检查主相机连接与曝光参数。',
+                    )
+                img, meta = bb.read('tooloffset_init_exposure')
+                if isinstance(meta, dict) and 'exposure_us' in meta:
+                    exp = meta.get('exposure_us')
+                    auto = meta.get('exposure_auto')
+                    s['initial_exposure_us'] = float(exp) if exp is not None else None
+                    s['initial_exposure_auto'] = auto
+                    s['exposure_changed'] = True
+                    self.start_call(
+                        'camera',
+                        {
+                            'stage': 'tooloffset',
+                            'operation': 'set_exposure',
+                            'exposure_us': s['target_exposure_us'],
+                            'task_id': bb.read('task_id'),
+                        },
+                        'tooloffset_set_exposure',
+                    )
+                    self.stage = 'set_triangulate_exposure'
+                    return Status.RUNNING
+                if img is None:
+                    raise ValueError('读取主相机初始曝光返回无效')
+                self.stage = 'settle_triangulate'
+                return Status.RUNNING
+
+            if self.stage == 'set_triangulate_exposure':
+                status = self.tick_call()
+                if status == Status.RUNNING:
+                    return status
+                if status == Status.FAILURE:
+                    return self.fail(
+                        '主相机设置标定曝光失败：' + str(bb.read('error')),
+                        code='TOOLOFFSET-EXPOSURE',
+                        where='90 设置主相机曝光',
+                        hint='检查主相机连接与曝光范围。',
+                    )
+                _, meta = bb.read('tooloffset_set_exposure')
+                actual_exp = meta.get('exposure_us') if isinstance(meta, dict) else None
+                target_exp = s['target_exposure_us']
+                if actual_exp is None or not math.isfinite(actual_exp) or abs(actual_exp - target_exp) > max(0.01, abs(target_exp) * 0.001):
+                    return self.fail(
+                        f'主相机曝光回读不一致：期望 {target_exp} µs，实际 {actual_exp} µs',
+                        code='TOOLOFFSET-EXPOSURE',
+                        where='90 曝光回读确认',
+                        hint='检查主相机自动曝光是否已关闭及曝光写入权限。',
+                    )
+                s['current_exposure_us'] = float(actual_exp)
+                self.current_view_exposure_us = float(actual_exp)
                 self.stage = 'settle_triangulate'
                 return Status.RUNNING
 
@@ -317,6 +517,44 @@ class ToolOffset(DeviceSampling):
                 tol = ctx.config.tool_offset['triangulation']['position_tolerance_mm']
                 if any(abs(a - b) > tol for a, b in zip(actual, expected)):
                     return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='90 相机到位核对', hint='检查 PLC 运动控制与到位公差。')
+                if s.get('exposure_changed'):
+                    self.start_call(
+                        'camera',
+                        {'stage': 'tooloffset', 'operation': 'get_exposure_state', 'task_id': bb.read('task_id')},
+                        'tooloffset_view_exposure',
+                    )
+                    self.stage = 'readback_triangulate_exposure'
+                    return Status.RUNNING
+                self.tri_frames = []
+                self.tri_target_frames = ctx.config.tool_offset['triangulation']['frames_per_shot']
+                self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
+                self.stage = 'capture_triangulate'
+                return Status.RUNNING
+
+            if self.stage == 'readback_triangulate_exposure':
+                status = self.tick_call()
+                if status == Status.RUNNING:
+                    return status
+                if status == Status.FAILURE:
+                    return self.fail(
+                        '主相机采图前曝光回读失败：' + str(bb.read('error')),
+                        code='TOOLOFFSET-EXPOSURE',
+                        where='90 视角曝光回读',
+                        hint='检查主相机连接与曝光参数。',
+                    )
+                _, meta = bb.read('tooloffset_view_exposure')
+                if isinstance(meta, dict) and 'exposure_us' in meta:
+                    actual_exp = meta.get('exposure_us')
+                    target_exp = s['target_exposure_us']
+                    if actual_exp is None or not math.isfinite(actual_exp) or abs(actual_exp - target_exp) > max(0.01, abs(target_exp) * 0.001):
+                        return self.fail(
+                            f'主相机曝光回读异常：期望 {target_exp} µs，实际 {actual_exp} µs',
+                            code='TOOLOFFSET-EXPOSURE',
+                            where='90 视角曝光回读',
+                            hint='检查是否被外部预览或自动曝光修改了主相机曝光。',
+                        )
+                    self.current_view_exposure_us = float(actual_exp)
+                    s['current_exposure_us'] = float(actual_exp)
                 self.tri_frames = []
                 self.tri_target_frames = ctx.config.tool_offset['triangulation']['frames_per_shot']
                 self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
@@ -334,11 +572,17 @@ class ToolOffset(DeviceSampling):
                     self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
                     return Status.RUNNING
                 shot_idx = s['triangulation_state']['view_index']
+                tri = s.get('tri_session')
+                predicted_uv = None
+                if tri is not None and tri.tip_est is not None:
+                    from nest_clear.tooloffset.triangulation import project_point
+                    predicted_uv = project_point(tri.tip_est, self.actual, ctx.calibration)
                 self.start_call('tooloffset', {
                     'operation': 'triangulate_shot',
                     'frames': self.tri_frames,
                     'shot_index': shot_idx,
                     'attempt': len(self.tri_attempts) + 1,
+                    'predicted_uv': predicted_uv,
                     'context': ctx,
                     'session': s,
                     'task_id': bb.read('task_id'),
@@ -445,8 +689,22 @@ class ToolOffset(DeviceSampling):
         s['shots'] += 1
         state = s['triangulation_state']
         shot_idx = state['view_index']
-        attempt = {'attempt': len(self.tri_attempts) + 1, 'pose': self.actual, **det}
+        attempt = {
+            'attempt': len(self.tri_attempts) + 1,
+            'pose': self.actual,
+            'exposure_us': self.current_view_exposure_us,
+            **det,
+        }
         self.tri_attempts.append(attempt)
+        logging.getLogger(__name__).info(
+            '三角定位第 %d 视角（第 %d 次）：回读曝光=%s µs，画面均值=%s，成功=%d/%d',
+            shot_idx,
+            attempt['attempt'],
+            attempt['exposure_us'],
+            f"{det.get('image_mean'):.2f}" if det.get('image_mean') is not None else '—',
+            det.get('success_count', 0),
+            det.get('frame_count', 0),
+        )
         reason = det['reason']
         tri = s['tri_session']
         if det['ok']:
@@ -520,12 +778,10 @@ class ToolOffset(DeviceSampling):
             detail = reason or (result.reason if result else '') or '采图完成'
             self.publish('triangulate', f'视角 {shot_idx}：{detail}，等待移至下一视角', next_camera_xyz=target)
             return self.set_reply(90, {'scan_xyz': target})
-        s['phase'] = 'wait_tool_start'
-        ctx.events.emit('tooloffset_triangulation_done', task_id=bb.read('task_id'), **state)
-        self.publish('wait_tool_start', f"三角定位完成（{len(tri.views)} 个有效视角，留一法 XY 变化 {result.xy_loo_max_mm:.4f} mm），等待 PLC 100/110")
-        status = self.set_reply(91)
-        _write_session_record(ctx, s, 'in_progress')
-        return status
+        restoring = self._begin_restore('done_91', None)
+        if restoring is not None:
+            return restoring
+        return self._finish_triangulation_91()
 
     def _handle_tool_align(self):
         bb, ctx = self._blackboard, self.ctx

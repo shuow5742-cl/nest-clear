@@ -1,4 +1,6 @@
 """工具偏移图像处理放在 worker 线程，不阻塞行为树时钟。"""
+import inspect
+import math
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -98,10 +100,18 @@ class ToolOffsetWorker(AsyncRequestWorker):
         backend = cfg['backend']
         if backend == 'rings':
             from nest_clear.tooloffset.ref_tip_top_rings import (
-                RefTipTopRingsDetector, render_ref_tip_top_rings_overlay,
+                RefTipTopRingsConfig,
+                RefTipTopRingsDetector,
+                render_ref_tip_top_rings_overlay,
             )
 
-            detector = RefTipTopRingsDetector()
+            rings_cfg = RefTipTopRingsConfig(
+                min_rings=int(cfg.get('rings_min_count', 8)),
+                dark_window=bool(cfg.get('dark_window', True)),
+                dark_surround_ratio=float(cfg.get('dark_surround_ratio', 0.65)),
+                flat_top_clamp_px=cfg.get('flat_top_clamp_px', 2.0),
+            )
+            detector = RefTipTopRingsDetector(rings_cfg)
         else:
             from nest_clear.tooloffset.ref_tip_top import RefTipTopDetector, render_ref_tip_top_overlay
 
@@ -125,11 +135,57 @@ class ToolOffsetWorker(AsyncRequestWorker):
 
         images = [item[0] if isinstance(item, tuple) else item for item in payload['frames']]
         raw_paths = [save_image(f'f{i}_raw', image) for i, image in enumerate(images, 1)]
-        results = [detector.detect(image) for image in images]
+        h0, w0 = images[0].shape[:2]
+        predicted_uv = payload.get('predicted_uv')
+        if predicted_uv is not None:
+            half = int(cfg_tri.get('search_half_px', 300))
+            pu, pv = float(predicted_uv[0]), float(predicted_uv[1])
+            roi = (
+                max(0, int(round(pu - half))),
+                max(0, int(round(pv - half))),
+                min(w0, int(round(pu + half))),
+                min(h0, int(round(pv + half))),
+            )
+            if roi[2] - roi[0] < 48 or roi[3] - roi[1] < 48:
+                margin = float(cfg_tri['center_margin_frac'])
+                roi = (
+                    int(round(margin * w0)),
+                    int(round(margin * h0)),
+                    int(round((1.0 - margin) * w0)),
+                    int(round((1.0 - margin) * h0)),
+                )
+        else:
+            margin = float(cfg_tri['center_margin_frac'])
+            roi = (
+                int(round(margin * w0)),
+                int(round(margin * h0)),
+                int(round((1.0 - margin) * w0)),
+                int(round((1.0 - margin) * h0)),
+            )
+
+        accepts_roi = 'roi' in inspect.signature(detector.detect).parameters
+        results = [detector.detect(image, roi=roi) if accepts_roi else detector.detect(image) for image in images]
+        max_jump_px = float(cfg_tri.get('frame_outlier_px', 10.0))
+        anchor_uv = None
         frame_records = []
         success = []
-        for idx, res in enumerate(results):
-            ok = res.point_uv is not None and res.focused
+        frame_means = []
+        for idx, (image, res) in enumerate(zip(images, results)):
+            frame_mean = float(np.mean(image))
+            frame_means.append(frame_mean)
+            raw_ok = res.point_uv is not None and res.focused
+            outlier = False
+            diag = res.diagnostic
+            if raw_ok:
+                if anchor_uv is None:
+                    anchor_uv = res.point_uv
+                else:
+                    jump = math.hypot(res.point_uv[0] - anchor_uv[0], res.point_uv[1] - anchor_uv[1])
+                    if jump > max_jump_px:
+                        outlier = True
+                        raw_ok = False
+                        diag = f'与首帧偏差 {jump:.2f} px 超过阈值 {max_jump_px:g} px（离群剔除）'
+            ok = raw_ok
             if ok:
                 success.append(idx)
             details = (
@@ -142,10 +198,12 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 'raw_path': raw_paths[idx],
                 'uv': res.point_uv,
                 'ok': ok,
+                'outlier': outlier,
+                'image_mean': round(frame_mean, 2),
                 'quality': res.quality,
                 'focused': res.focused,
                 'elapsed_ms': res.elapsed_ms,
-                'diagnostic': res.diagnostic,
+                'diagnostic': diag,
                 **details,
             })
 
@@ -162,7 +220,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         image, result = images[rep_idx], results[rep_idx]
         if backend == 'rings':
             overlay = render_ref_tip_top_rings_overlay(
-                image, result, title=f'视角 {shot_idx} · 第 {attempt} 次', show_legacy=False,
+                image, result, title=f'视角 {shot_idx} · 第 {attempt} 次', show_legacy=False, roi=roi,
             )
         else:
             principal = (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2]))
@@ -188,6 +246,9 @@ class ToolOffsetWorker(AsyncRequestWorker):
             'uv': median_uv,
             'std_uv': std_uv,
             'quality': quality,
+            'image_mean': round(float(np.mean(frame_means)), 2) if frame_means else None,
+            'search_roi': list(roi),
+            'predicted_uv': list(predicted_uv) if predicted_uv is not None else None,
             'frame_count': len(images),
             'success_count': len(success),
             'frames': frame_records,

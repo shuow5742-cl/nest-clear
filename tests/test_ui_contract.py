@@ -311,3 +311,118 @@ finally:
     env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1] / 'src')
     result = subprocess.run([str(python), '-c', code, str(tmp_path)], env=env, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not os.environ.get('DISPLAY'), reason='无 DISPLAY')
+def test_all_click_to_enlarge_entries_with_system_python(tmp_path):
+    """使用系统 Python 屏蔽 cv2/numpy/yaml，实测所有页面点击放大入口均能打开且显示非空图像。"""
+    import subprocess
+    import tkinter
+    from pathlib import Path
+    python = Path('/usr/bin/python3')
+    if not python.exists():
+        pytest.skip('系统 Python 不存在')
+    try:
+        probe = tkinter.Tk()
+    except tkinter.TclError:
+        pytest.skip('DISPLAY 不可连接')
+    probe.destroy()
+    code = '''
+import json, os, sys, time
+from pathlib import Path
+from PIL import Image
+sys.modules.update(dict.fromkeys(('cv2', 'numpy', 'yaml')))
+from nest_clear.paths import live_image_file
+from nest_clear.ui.app import App
+from nest_clear.ui.demo import write_demo
+
+root_dir = sys.argv[1]
+write_demo(root_dir, initial=True, offset_state='align', pickacc_state='tool_in_place',
+           tooltip_state='in_range', camcal_state='running', depthcal_state='coarse')
+# 补齐 4024x3036 大图与各页实时图（含手动/自动基准图与异常原图）
+for big_name in ('latest', 'camcal_latest', 'pickacc_latest'):
+    Image.new('RGB', (4024, 3036), '#204080').save(live_image_file(root_dir, big_name), format='JPEG')
+for small_name, color in (('baseline_front', '#205050'), ('baseline_side', '#504020'),
+                          ('auto_baseline_front', '#306040'), ('auto_baseline_side', '#603040'),
+                          ('pickacc_crop', '#705020'), ('tooloffset_tri_1', '#104050')):
+    Image.new('RGB', (600, 600), color).save(live_image_file(root_dir, small_name), format='JPEG')
+extra_path = Path(root_dir) / 'err_raw.png'
+Image.new('RGB', (1280, 960), '#502060').save(extra_path)
+
+app = App(root_dir, 50, page='home', ignore_before_ns=0)
+try:
+    try:
+        app.root.state('normal')
+        app.root.attributes('-zoomed', False)
+    except Exception:
+        pass
+    app.root.geometry('1920x1080+0+0')
+    app.refresh()
+
+    def pump(n=12):
+        for _ in range(n):
+            app.poll_pictures()
+            app.root.update()
+            time.sleep(0.015)
+
+    def check_enlarge(page, pic, label):
+        app.select_page(page)
+        app.root.update()
+        deadline = time.monotonic() + 3.0
+        while pic.image is None and time.monotonic() < deadline:
+            app.poll_pictures()
+            app.root.update()
+            time.sleep(0.015)
+        assert pic.image is not None, f'{label}: 缩略图未加载'
+        pic.event_generate('<Button-1>', x=10, y=10)
+        pump(6)
+        tops = [w for w in app.root.winfo_children() if w.winfo_class() == 'Toplevel']
+        assert tops, f'{label}: 未弹出放大窗口'
+        top = tops[-1]
+        assert top.winfo_viewable() == 1 and top.winfo_ismapped() == 1, f'{label}: 放大窗口不可见'
+        canvases = [c for c in top.winfo_children() if c.winfo_class() == 'Canvas']
+        assert canvases and getattr(canvases[0], 'image', None) is not None, f'{label}: 画布无图像'
+        if hasattr(top, '_zoom_state'):
+            s0 = top._zoom_state['scale']
+            canvases[0].event_generate('<Button-4>', x=50, y=50)
+            app.root.update()
+            assert top._zoom_state['scale'] > s0, f'{label}: 滚轮放大无效'
+        top.destroy()
+        app.root.update()
+
+    # 1) 主页、相机标定、工具偏移(三角图+双侧图)、挑取精度(全景+裁剪)、手动基准、换针对刀、深度标定
+    check_enlarge('home', app.home_picture, '主页 latest')
+    check_enlarge('camera', app.cam_picture, '相机标定 camcal_latest')
+    check_enlarge('offset', app.offset_tri_pics[0], '工具偏移 tooloffset_tri_1')
+    check_enlarge('offset', app.offset_front_pic, '工具偏移 tooloffset_front_latest')
+    check_enlarge('offset', app.offset_side_pic, '工具偏移 tooloffset_side_latest')
+    check_enlarge('pickacc', app.pickacc_picture, '挑取精度 pickacc_latest')
+    check_enlarge('pickacc', app.pickacc_crop_picture, '挑取精度 pickacc_crop')
+    check_enlarge('baseline', app.baseline_views['front']['picture'], '对刀基准 baseline_front')
+    check_enlarge('baseline', app.baseline_views['side']['picture'], '对刀基准 baseline_side')
+    check_enlarge('toolcal', app.tip_pictures['front'], '换针对刀 calib_front_latest')
+    check_enlarge('toolcal', app.tip_pictures['side'], '换针对刀 calib_side_latest')
+    check_enlarge('depth', app.depth_roi_pic, '下针深度 depthcal_roi')
+
+    # 2) 自动对刀基准面板两路放大
+    app.select_page('baseline')
+    app.auto_baseline_panel.update_state({'session': 's1', 'active': True, 'stage': '采样', 'steps': 1, 'max_moves': 10}, False)
+    pump(6)
+    check_enlarge('baseline', app.auto_baseline_panel.pictures['front'], '自动基准 auto_baseline_front')
+    check_enlarge('baseline', app.auto_baseline_panel.pictures['side'], '自动基准 auto_baseline_side')
+    app.auto_baseline_panel.hide()
+
+    # 3) 异常详情 open_image 放大
+    top_img = app.open_image(extra_path)
+    pump(4)
+    assert top_img is not None and top_img.winfo_viewable() == 1
+    canvases = [c for c in top_img.winfo_children() if c.winfo_class() == 'Canvas']
+    assert canvases and getattr(canvases[0], 'image', None) is not None
+    top_img.destroy()
+finally:
+    app.root.destroy()
+'''
+    env = os.environ.copy()
+    env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1] / 'src')
+    result = subprocess.run([str(python), '-c', code, str(tmp_path)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

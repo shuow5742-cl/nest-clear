@@ -27,6 +27,9 @@ class RefTipTopRingsConfig:
     red_weight: float = 0.6
     crop_half_px: int = 190
     min_osc_score: float = 0.08
+    dark_window: bool = True
+    dark_surround_ratio: float = 0.65
+    flat_top_clamp_px: float | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,7 @@ def _extract_cone_mask(
 def _coarse_cone_candidates(gray_full: np.ndarray, max_cands: int = 5) -> list[tuple[float, float]]:
     """在全图低分辨率上基于非饱和 DoG 径向对称投票生成标定锥候选位置。"""
     h, w = gray_full.shape
-    scale = 0.25 if min(h, w) >= 900 else (0.5 if min(h, w) > 520 else 1.0)
+    scale = 0.25 if min(h, w) > 520 else 1.0
     if scale < 1.0:
         small = cv2.resize(gray_full, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA).astype(np.float32)
     else:
@@ -150,6 +153,22 @@ def _coarse_cone_candidates(gray_full: np.ndarray, max_cands: int = 5) -> list[t
         cands.append((px / scale, py / scale))
         cv2.circle(work, (px, py), min_sep, 0.0, -1)
     return cands
+
+
+def _dark_window_candidates(gray: np.ndarray) -> list[tuple[float, float]]:
+    """补充黑窗内低对比度的亮锥候选，按相对背景亮度排序。"""
+    small = cv2.resize(gray, (0, 0), fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA).astype(np.float32)
+    core = cv2.GaussianBlur(small, (0, 0), 14)
+    background = cv2.GaussianBlur(small, (0, 0), 39)
+    score = (core - background) / np.maximum(background, 4)
+    candidates = []
+    for _ in range(5):
+        y, x = np.unravel_index(score.argmax(), score.shape)
+        if score[y, x] < 0.2:
+            break
+        candidates.append((4.0 * x, 4.0 * y))
+        cv2.circle(score, (x, y), 38, 0.0, -1)
+    return candidates
 
 
 def _inner_ring_vote_seed(ndog_g: np.ndarray, dist: np.ndarray, r_base: float) -> tuple[float, float] | None:
@@ -538,46 +557,100 @@ class RefTipTopRingsDetector:
         if rx1 - rx0 < 48 or ry1 - ry0 < 48:
             return done(diagnostic="搜索 ROI 尺寸过小")
 
-        sub_bgr = arr[ry0:ry1, rx0:rx1]
         sub_gray = gray_full[ry0:ry1, rx0:rx1]
         sh, sw = sub_gray.shape
 
-        # 定位包含完整标定锥的局部裁剪窗
-        crop_candidates: list[tuple[int, int, int, int]] = []
+        def _collect_and_fit(centers_list: list[tuple[float, float]]) -> RefTipTopRingsResult | None:
+            crop_candidates: list[tuple[int, int, int, int]] = []
+            if min(sh, sw) > 520:
+                for cx_c, cy_c in centers_list:
+                    half = cfg.crop_half_px
+                    gx_c = rx0 + cx_c
+                    gy_c = ry0 + cy_c
+                    cx0 = max(0, min(w_full - 2 * half, int(round(gx_c)) - half))
+                    cy0 = max(0, min(h_full - 2 * half, int(round(gy_c)) - half))
+                    cx1 = min(w_full, cx0 + 2 * half)
+                    cy1 = min(h_full, cy0 + 2 * half)
+                    crop_candidates.append((cx0, cy0, cx1, cy1))
+            if not crop_candidates:
+                crop_candidates = [(rx0, ry0, rx1, ry1)]
+
+            cones = []
+            for cx0, cy0, cx1, cy1 in crop_candidates:
+                crop = arr[cy0:cy1, cx0:cx1]
+                g = gray_full[cy0:cy1, cx0:cx1].astype(np.float32)
+                if crop.ndim == 3:
+                    rw = float(np.clip(cfg.red_weight, 0.0, 1.0))
+                    luma = (1.0 - rw) * g + rw * crop[:, :, 2].astype(np.float32)
+                else:
+                    luma = g
+                ndog, smooth, osc = _compute_ndog_and_osc(luma)
+                extracted = _extract_cone_mask(osc, smooth, cfg)
+                if extracted is None:
+                    continue
+                cmask, area, osc_score = extracted
+                if cfg.dark_window:
+                    ys_c, xs_c = np.where(cmask > 0)
+                    bx_mask, by_mask = float(xs_c.mean()), float(ys_c.mean())
+                    r_base = float(np.clip(math.sqrt(area / math.pi) - 10.0, 35.0, 140.0))
+                    yy, xx = np.ogrid[:g.shape[0], :g.shape[1]]
+                    radius = np.hypot(xx - bx_mask, yy - by_mask)
+                    core = g[radius < min(70.0, 0.7 * r_base)]
+                    r_out_lo = max(120.0, 1.25 * r_base)
+                    r_out_hi = min(185.0, 1.65 * r_base)
+                    surround = g[(radius >= r_out_lo) & (radius <= r_out_hi)]
+                    if surround.size >= 50 and core.size > 0 and np.median(surround) >= cfg.dark_surround_ratio * np.median(core):
+                        continue
+                cones.append((osc_score, (cx0, cy0, g, luma, ndog, smooth, cmask, area)))
+
+            if not cones:
+                return None
+            if not cfg.dark_window:
+                return self._fit_candidate(max(cones, key=lambda entry: entry[0])[1], done)
+
+            best_res = None
+            best_score = 0.0
+            for _, cone in cones:
+                result = self._fit_candidate(cone, done)
+                if result.point_uv is None:
+                    continue
+                u, v = result.point_uv
+                if not (rx0 <= u < rx1 and ry0 <= v < ry1):
+                    continue
+                circularity = float(np.mean([r.semi_minor_px / r.semi_major_px for r in result.rings]))
+                score = result.ring_count * circularity / (1 + result.extrap_rms_px)
+                if score > best_score:
+                    best_res, best_score = result, score
+            return best_res
+
+        # 定位包含完整标定锥的局部裁剪窗（对 ROI 适当扩边做 0.25 尺度粗搜以消除边界截断，但严格只保留落在 ROI 内的候选）
         if min(sh, sw) > 520:
-            for cx_c, cy_c in _coarse_cone_candidates(sub_gray, max_cands=5):
-                half = cfg.crop_half_px
-                cx0 = max(0, min(sw - 2 * half, int(round(cx_c)) - half))
-                cy0 = max(0, min(sh - 2 * half, int(round(cy_c)) - half))
-                cx1 = min(sw, cx0 + 2 * half)
-                cy1 = min(sh, cy0 + 2 * half)
-                crop_candidates.append((cx0, cy0, cx1, cy1))
-        if not crop_candidates:
-            crop_candidates = [(0, 0, sw, sh)]
+            px0 = max(0, (rx0 - 200) // 4 * 4)
+            py0 = max(0, (ry0 - 200) // 4 * 4)
+            px1 = min(w_full, rx1 + 200)
+            py1 = min(h_full, ry1 + 200)
+            pad_gray = gray_full[py0:py1, px0:px1]
+            coarse_centers = [
+                (px0 + x - rx0, py0 + y - ry0)
+                for x, y in _coarse_cone_candidates(pad_gray)
+                if rx0 <= px0 + x < rx1 and ry0 <= py0 + y < ry1
+            ]
+            best = _collect_and_fit(coarse_centers) if coarse_centers else None
+            if best is None and cfg.dark_window:
+                dw_centers = _dark_window_candidates(sub_gray)
+                if dw_centers:
+                    best = _collect_and_fit(dw_centers)
+        else:
+            best = _collect_and_fit([])
 
-        best_cone = None
-        best_osc_score = -1.0
-        for cx0, cy0, cx1, cy1 in crop_candidates:
-            crop = sub_bgr[cy0:cy1, cx0:cx1]
-            g = sub_gray[cy0:cy1, cx0:cx1].astype(np.float32)
-            if crop.ndim == 3:
-                rw = float(np.clip(cfg.red_weight, 0.0, 1.0))
-                luma = (1.0 - rw) * g + rw * crop[:, :, 2].astype(np.float32)
-            else:
-                luma = g
-            ndog, smooth, osc = _compute_ndog_and_osc(luma)
-            extracted = _extract_cone_mask(osc, smooth, cfg)
-            if extracted is None:
-                continue
-            cmask, area, osc_score = extracted
-            if osc_score > best_osc_score:
-                best_osc_score = osc_score
-                best_cone = (rx0 + cx0, ry0 + cy0, g, luma, ndog, smooth, cmask, area)
+        if best is None:
+            return done(diagnostic="未识别到标定锥：候选未通过暗背景及同心纹质量检查")
+        best.elapsed_ms = (perf_counter() - started) * 1000.0
+        return best
 
-        if best_cone is None:
-            return done(diagnostic="未识别到同心纹标定锥：未找到有效环形纹理区域")
-
-        ox, oy, g_raw, luma, ndog, smooth, cmask, area = best_cone
+    def _fit_candidate(self, cone, done) -> RefTipTopRingsResult:
+        cfg = self.config
+        ox, oy, g_raw, luma, ndog, smooth, cmask, area = cone
         dist = cv2.distanceTransform(cmask, cv2.DIST_L2, 5)
         ys_c, xs_c = np.where(cmask > 0)
         bx_mask, by_mask = float(xs_c.mean()), float(ys_c.mean())
@@ -658,6 +731,13 @@ class RefTipTopRingsDetector:
         if extrap_rms > cfg.max_extrap_rms_px:
             reasons.append(f"椭圆中心外推残差 {extrap_rms:.3f} px 超过阈值 {cfg.max_extrap_rms_px:g} px")
 
+        if cfg.flat_top_clamp_px is not None and len(rings) >= cfg.min_rings and flat_top_uv is not None:
+            # 斜视反光会让外推跨到相邻圈。用同一锥体的小平台峰约束外推。
+            delta = np.asarray(tip_uv) - np.asarray(flat_top_uv)
+            shift = float(np.linalg.norm(delta))
+            if shift > cfg.flat_top_clamp_px:
+                tip_uv = tuple(np.asarray(flat_top_uv) + delta * (cfg.flat_top_clamp_px / shift))
+
         mean_ring_rms = float(np.mean([r.fit_rms_px for r in rings]))
         if reasons:
             return done(
@@ -702,10 +782,12 @@ def render_ref_tip_top_rings_overlay(
     title: str | None = None,
     crop_size: int = 600,
     show_legacy: bool = True,
+    roi: tuple[int, int, int, int] | None = None,
 ) -> np.ndarray:
-    """绘制锥区域放大图（含各圈拟合椭圆、外推锥尖与旧识别器对比点）。"""
+    """绘制锥区域放大图（含各圈拟合椭圆、外推锥尖与全图缩略定位框）。"""
     arr = np.asarray(image)
-    rendered = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR) if arr.ndim == 2 else arr.copy()
+    base_bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR) if arr.ndim == 2 else arr.copy()
+    rendered = base_bgr.copy()
     h, w = rendered.shape[:2]
 
     # 绘制拟合椭圆与检测点
@@ -714,7 +796,7 @@ def render_ref_tip_top_rings_overlay(
         center = (int(round(ring.center_uv[0])), int(round(ring.center_uv[1])))
         axes = (int(round(ring.semi_major_px)), int(round(ring.semi_minor_px)))
         if idx % 2 == 0 or len(result.rings) <= 12:
-            cv2.ellipse(rendered, center, axes, ring.angle_deg, 0, 360, color, 1, cv2.LINE_AA)
+            cv2.ellipse(rendered, center, axes, ring.angle_deg, 0, 360, color, 2, cv2.LINE_AA)
         cv2.circle(rendered, center, 2, (255, 120, 255), -1, cv2.LINE_AA)
 
     if legacy_point_uv is not None:
@@ -723,8 +805,8 @@ def render_ref_tip_top_rings_overlay(
 
     if result.point_uv is not None:
         tp = (int(round(result.point_uv[0])), int(round(result.point_uv[1])))
-        cv2.circle(rendered, tp, 7, (0, 255, 80), 2, cv2.LINE_AA)
-        cv2.drawMarker(rendered, tp, (0, 255, 80), cv2.MARKER_CROSS, 28, 2, cv2.LINE_AA)
+        cv2.circle(rendered, tp, 9, (0, 255, 80), 2, cv2.LINE_AA)
+        cv2.drawMarker(rendered, tp, (0, 255, 80), cv2.MARKER_CROSS, 36, 2, cv2.LINE_AA)
 
     # 裁剪放大区域
     anchor = result.cone_center_uv or result.point_uv or (w * 0.5, h * 0.5)
@@ -734,6 +816,38 @@ def render_ref_tip_top_rings_overlay(
     x1 = min(w, x0 + crop_size)
     y1 = min(h, y0 + crop_size)
     crop = rendered[y0:y1, x0:x1].copy()
+
+    # 右下角嵌入全图缩略图，标出搜索区、放大裁剪区与锥尖位置，便于确认整体取景
+    ch, cw = crop.shape[:2]
+    thumb_w = min(180, max(80, cw // 3))
+    thumb_h = max(1, round(thumb_w * h / max(1, w)))
+    if thumb_h <= ch - 70 and thumb_w <= cw - 20:
+        thumb = cv2.resize(base_bgr, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
+        sx, sy = thumb_w / max(1, w), thumb_h / max(1, h)
+        if roi is not None:
+            rx0, ry0, rx1, ry1 = roi
+            cv2.rectangle(
+                thumb,
+                (int(round(rx0 * sx)), int(round(ry0 * sy))),
+                (max(0, int(round(rx1 * sx)) - 1), max(0, int(round(ry1 * sy)) - 1)),
+                (255, 160, 40),
+                1,
+            )
+        cv2.rectangle(
+            thumb,
+            (int(round(x0 * sx)), int(round(y0 * sy))),
+            (max(0, int(round(x1 * sx)) - 1), max(0, int(round(y1 * sy)) - 1)),
+            (0, 230, 255),
+            2,
+        )
+        if result.point_uv is not None:
+            tu = int(round(result.point_uv[0] * sx))
+            tv = int(round(result.point_uv[1] * sy))
+            cv2.circle(thumb, (tu, tv), 4, (0, 255, 80), 1, cv2.LINE_AA)
+            cv2.drawMarker(thumb, (tu, tv), (0, 255, 80), cv2.MARKER_CROSS, 12, 1, cv2.LINE_AA)
+        cv2.rectangle(thumb, (0, 0), (thumb_w - 1, thumb_h - 1), (220, 220, 220), 1)
+        pad = 8
+        crop[ch - thumb_h - pad:ch - pad, cw - thumb_w - pad:cw - pad] = thumb
 
     rgb = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(rgb)

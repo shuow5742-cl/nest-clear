@@ -55,9 +55,26 @@ def modal_window(top, parent):
             top.attributes('-topmost', True)
     except Exception:
         pass
-    top.grab_set()
-    top.lift()
-    top.focus_force()
+    try:
+        top.update_idletasks()
+    except Exception:
+        pass
+
+    def _apply_grab(attempts=25):
+        try:
+            if hasattr(top, 'winfo_exists') and not top.winfo_exists():
+                return
+            top.grab_set()
+        except tk.TclError:
+            if attempts > 0 and hasattr(top, 'after'):
+                top.after(20, lambda: _apply_grab(attempts - 1))
+
+    _apply_grab()
+    try:
+        top.lift()
+        top.focus_force()
+    except Exception:
+        pass
 
 
 def bind_text_tooltip(widget, source):
@@ -307,18 +324,174 @@ class Picture(tk.Label):
         if hook is not None:
             return hook()
         if self.image is None:
-            return
+            return None
+        existing = getattr(self, '_zoom_top', None)
+        if existing is not None:
+            exists = getattr(existing, 'winfo_exists', lambda: not getattr(existing, 'destroyed', False))
+            try:
+                if exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return existing
+            except Exception:
+                pass
+            self._zoom_top = None
+
         parent = self.winfo_toplevel()
         top = tk.Toplevel(parent)
-        modal_window(top, parent)
+        self._zoom_top = top
         top.title(str(self.path))
-        top.rowconfigure(0, weight=1); top.columnconfigure(0, weight=1)
-        canvas = tk.Canvas(top, width=1000, height=700, scrollregion=(0, 0, *self.image.size))
-        canvas.grid(row=0, column=0, sticky='nsew')
-        photo = ImageTk.PhotoImage(self.image, master=top)
-        canvas.create_image(0, 0, image=photo, anchor='nw'); canvas.image = photo
-        canvas.bind('<ButtonPress-1>', lambda event: canvas.scan_mark(event.x, event.y))
-        canvas.bind('<B1-Motion>', lambda event: canvas.scan_dragto(event.x, event.y, gain=1))
+        try:
+            sw, sh = parent.winfo_screenwidth(), parent.winfo_screenheight()
+            ww = min(max(720, round(sw * 0.82)), max(720, sw - 80))
+            wh = min(max(540, round(sh * 0.82)), max(540, sh - 80))
+            px, py = max(0, (sw - ww) // 2), max(0, (sh - wh) // 2)
+            top.geometry(f'{ww}x{wh}+{px}+{py}')
+        except Exception:
+            ww, wh = 1000, 700
+        top.rowconfigure(1, weight=1)
+        top.columnconfigure(0, weight=1)
+
+        pil_img = self.image.copy()
+        if getattr(pil_img, 'mode', 'RGB') not in ('1', 'L', 'RGB', 'RGBA'):
+            pil_img = pil_img.convert('RGB')
+        iw, ih = pil_img.size
+
+        toolbar = tk.Frame(top, bg=WHITE)
+        toolbar.grid(row=0, column=0, sticky='ew', padx=6, pady=4)
+        toolbar.columnconfigure(4, weight=1)
+
+        canvas = tk.Canvas(top, width=max(400, ww - 20), height=max(300, wh - 60), bg='#1e293b', highlightthickness=0)
+        canvas.grid(row=1, column=0, sticky='nsew')
+
+        state = {
+            'mode': 'fit',
+            'scale': 1.0,
+            'center': [iw / 2.0, ih / 2.0],
+            'photo': None,
+            'drag': None,
+        }
+        top._zoom_state = state
+
+        info = tk.Label(toolbar, text='', bg=WHITE, fg=INK, anchor='w')
+        info.grid(row=0, column=4, sticky='ew', padx=(8, 8))
+
+        def _canvas_size():
+            try:
+                cw = int(canvas.winfo_width())
+                ch = int(canvas.winfo_height())
+            except Exception:
+                cw, ch = 0, 0
+            if cw <= 10 or ch <= 10:
+                return max(400, ww - 20), max(300, wh - 60)
+            return cw, ch
+
+        def _fit_scale(cw, ch):
+            return min((cw - 16) / max(1, iw), (ch - 16) / max(1, ih))
+
+        def _render():
+            cw, ch = _canvas_size()
+            if state['mode'] == 'fit':
+                scale = max(0.05, _fit_scale(cw, ch))
+                state['scale'] = scale
+                state['center'] = [iw / 2.0, ih / 2.0]
+            else:
+                scale = max(0.05, min(8.0, float(state['scale'])))
+                state['scale'] = scale
+            nw, nh = iw * scale, ih * scale
+            canvas.delete('all')
+            if nw <= cw and nh <= ch:
+                tw, th = max(1, round(nw)), max(1, round(nh))
+                resized = pil_img.resize((tw, th), Image.Resampling.LANCZOS)
+                dx, dy = cw / 2.0, ch / 2.0
+                anchor = 'center'
+            else:
+                half_vw = cw / (2.0 * scale)
+                half_vh = ch / (2.0 * scale)
+                cx = max(half_vw, min(iw - half_vw, state['center'][0])) if iw > 2 * half_vw else iw / 2.0
+                cy = max(half_vh, min(ih - half_vh, state['center'][1])) if ih > 2 * half_vh else ih / 2.0
+                state['center'] = [cx, cy]
+                vx0 = max(0, int(math.floor(cx - half_vw)))
+                vy0 = max(0, int(math.floor(cy - half_vh)))
+                vx1 = min(iw, int(math.ceil(cx + half_vw)))
+                vy1 = min(ih, int(math.ceil(cy + half_vh)))
+                crop_box = pil_img.crop((vx0, vy0, max(vx0 + 1, vx1), max(vy0 + 1, vy1)))
+                tw = max(1, round((vx1 - vx0) * scale))
+                th = max(1, round((vy1 - vy0) * scale))
+                resample = Image.Resampling.BILINEAR if scale > 1.0 else Image.Resampling.LANCZOS
+                resized = crop_box.resize((tw, th), resample)
+                dx = cw / 2.0 - (cx - vx0) * scale
+                dy = ch / 2.0 - (cy - vy0) * scale
+                anchor = 'nw'
+            try:
+                photo = ImageTk.PhotoImage(resized, master=top)
+            except TypeError:
+                photo = ImageTk.PhotoImage(resized)
+            canvas.create_image(dx, dy, image=photo, anchor=anchor)
+            canvas.image = photo
+            state['photo'] = photo
+            mode_txt = '适配' if state['mode'] == 'fit' else '缩放'
+            info.config(text=f'{Path(self.path).name} ({iw}×{ih}) · {mode_txt} {scale * 100:.0f}% · 滚轮缩放/左键拖动')
+
+        def _zoom(factor):
+            if state['mode'] == 'fit':
+                cw, ch = _canvas_size()
+                state['scale'] = max(0.05, _fit_scale(cw, ch))
+            state['mode'] = 'zoom'
+            state['scale'] = max(0.05, min(8.0, state['scale'] * factor))
+            _render()
+
+        def _fit():
+            state['mode'] = 'fit'
+            _render()
+
+        def _one_to_one():
+            state['mode'] = 'zoom'
+            state['scale'] = 1.0
+            state['center'] = [iw / 2.0, ih / 2.0]
+            _render()
+
+        def _on_wheel(event):
+            if getattr(event, 'num', None) == 4 or getattr(event, 'delta', 0) > 0:
+                _zoom(1.25)
+            elif getattr(event, 'num', None) == 5 or getattr(event, 'delta', 0) < 0:
+                _zoom(0.8)
+
+        def _on_press(event):
+            state['drag'] = (event.x, event.y, state['center'][0], state['center'][1])
+
+        def _on_drag(event):
+            if state['drag'] is None or state['mode'] == 'fit':
+                return
+            x0, y0, cx0, cy0 = state['drag']
+            scale = max(0.05, state['scale'])
+            state['center'][0] = cx0 - (event.x - x0) / scale
+            state['center'][1] = cy0 - (event.y - y0) / scale
+            _render()
+
+        def _close(_event=None):
+            if getattr(self, '_zoom_top', None) is top:
+                self._zoom_top = None
+            top.destroy()
+
+        tk.Button(toolbar, text='适配窗口', command=_fit, bd=1, padx=8, pady=2).grid(row=0, column=0, padx=(0, 4))
+        tk.Button(toolbar, text='1:1 原图', command=_one_to_one, bd=1, padx=8, pady=2).grid(row=0, column=1, padx=(0, 4))
+        tk.Button(toolbar, text='+', command=lambda: _zoom(1.25), bd=1, padx=8, pady=2).grid(row=0, column=2, padx=(0, 2))
+        tk.Button(toolbar, text='−', command=lambda: _zoom(0.8), bd=1, padx=8, pady=2).grid(row=0, column=3, padx=(0, 4))
+        tk.Button(toolbar, text='关闭', command=_close, bd=1, padx=10, pady=2).grid(row=0, column=5)
+
+        canvas.bind('<Configure>', lambda _e: _render())
+        canvas.bind('<MouseWheel>', _on_wheel)
+        canvas.bind('<Button-4>', _on_wheel)
+        canvas.bind('<Button-5>', _on_wheel)
+        canvas.bind('<ButtonPress-1>', _on_press)
+        canvas.bind('<B1-Motion>', _on_drag)
+        canvas.bind('<Double-Button-1>', lambda _e: _one_to_one() if state['mode'] == 'fit' else _fit())
+        top.bind('<Escape>', _close)
+        top.protocol('WM_DELETE_WINDOW', _close)
+        modal_window(top, parent)
+        _render()
+        return top
 
 
 def resize_home_picture(container, body, picture):
@@ -518,7 +691,7 @@ class App:
         image_container.grid_propagate(False)
         image_container.rowconfigure(0, weight=1); image_container.columnconfigure(0, weight=1)
         image = self.card(image_container, '最新标注图 · 点击放大', 0, 0)
-        picture = self.picture(image, 'latest')
+        picture = self.home_picture = self.picture(image, 'latest')
         def resize_image(_event=None):
             resize_home_picture(image_container, image, picture)
         image.bind('<Configure>', resize_image)
@@ -1597,8 +1770,8 @@ class App:
         self.pickacc_existing=tk.Label(head,text='',bg=WHITE,fg=COLORS['yellow'],font=self.theme.body,anchor='w',justify='left'); self.pickacc_existing.grid(row=2,column=0,sticky='ew')
         self.pickacc_z_info=tk.Label(head,text='',bg=WHITE,fg=INK,font=self.theme.body,anchor='w',justify='left'); self.pickacc_z_info.grid(row=3,column=0,sticky='ew')
         images=tk.Frame(self.pickacc,bg=BG); images.grid(row=1,column=0,sticky='nsew'); images.columnconfigure(0,weight=3); images.columnconfigure(1,weight=2); images.rowconfigure(0,weight=1)
-        self.picture(self.card(images,'相机画面 · 点击放大',0,0),'pickacc_latest')
-        self.picture(self.card(images,'当前目标放大图',0,1),'pickacc_crop')
+        self.pickacc_picture = self.picture(self.card(images,'相机画面 · 点击放大',0,0),'pickacc_latest')
+        self.pickacc_crop_picture = self.picture(self.card(images,'当前目标放大图',0,1),'pickacc_crop')
         tray=self.card(self.pickacc,'料盘示意',1,1)
         self.pickacc_tray_title=tray.master.title_label
         self.pickacc_tray=tk.Canvas(tray,bg=WHITE,highlightthickness=0); self.pickacc_tray.grid(row=0,column=0,sticky='nsew')
@@ -2813,7 +2986,7 @@ class App:
             if isinstance(value, str) and 'path' in key:
                 path = Path(value) if Path(value).is_absolute() else self.directory / value
                 if path.is_file():
-                    ttk.Button(top, text='查看 ' + key, command=lambda image_path=path: self.open_image(image_path)).grid(row=index, column=0, sticky='w')
+                    ttk.Button(top, text='查看 ' + key, command=lambda image_path=path, owner=top: self.open_image(image_path, parent=owner)).grid(row=index, column=0, sticky='w')
                     index += 1
 
     def reply_detail(self, _event=None):
@@ -2850,13 +3023,16 @@ class App:
                   y=event.y_root - self.root.winfo_rooty() + 16)
         tip.lift()
 
-    def open_image(self, path):
+    def open_image(self, path, parent=None):
         try:
-            widget = Picture(self.root, Path(path), self.theme)
+            owner = parent or self.root
+            widget = Picture(owner, Path(path), self.theme)
             with Image.open(path) as source: widget.image = source.copy()
-            widget.enlarge(); widget.destroy()
+            top = widget.enlarge()
+            widget.destroy()
+            return top
         except OSError:
-            pass
+            return None
 
     def file_data(self, path):
         try:

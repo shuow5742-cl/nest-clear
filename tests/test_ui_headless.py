@@ -1281,3 +1281,83 @@ def test_depthcal_zoom_window_headless_refresh_and_center_switch(tmp_path, monke
     assert ui._depth_zoom['mode'] == 'roi'
     assert canvas.image == 'photo-4'
     ui.root.destroy()
+
+
+def test_picture_enlarge_and_modal_grab_retry_headless(tmp_path, monkeypatch):
+    """屏蔽 cv2/numpy/yaml，无显示环境验证大图缩放裁剪、滚轮缩放、PhotoImage 保持与 grab 重试。"""
+    import sys
+    from PIL import Image
+    for module in ('cv2', 'numpy', 'yaml'):
+        monkeypatch.setitem(sys.modules, module, None)
+    from nest_clear.ui import app
+
+    class ZoomWidget(Widget):
+        def winfo_toplevel(self):
+            cur = self
+            while getattr(cur, 'parent', None) is not None:
+                cur = cur.parent
+            return cur
+        def winfo_exists(self):
+            return not self.destroyed
+
+    for name in ('Tk', 'Frame', 'Label', 'Canvas', 'Toplevel', 'Text', 'Button'):
+        monkeypatch.setattr(app.tk, name, ZoomWidget)
+    for name in ('Notebook', 'Treeview', 'Progressbar', 'Scrollbar', 'Button', 'Entry', 'Combobox', 'Spinbox'):
+        monkeypatch.setattr(app.ttk, name, ZoomWidget)
+    monkeypatch.setattr(app.ttk, 'Style', Style)
+    monkeypatch.setattr(app.tkfont, 'families', lambda root: ['Noto Sans Mono CJK SC'])
+
+    grab_calls = []
+    def flaky_grab(self):
+        grab_calls.append(1)
+        if len(grab_calls) == 1:
+            raise app.tk.TclError('grab failed: window not viewable')
+    monkeypatch.setattr(ZoomWidget, 'grab_set', flaky_grab)
+    scheduled = []
+    monkeypatch.setattr(ZoomWidget, 'after', lambda self, ms, cb: scheduled.append((ms, cb)))
+
+    photos = []
+    monkeypatch.setattr(app.ImageTk, 'PhotoImage', lambda img, **kw: photos.append((img.size, kw.get('master'))) or f'photo-{len(photos)}')
+
+    root = ZoomWidget()
+    pic_path = tmp_path / 'big.png'
+    pic = app.Picture.__new__(app.Picture)
+    ZoomWidget.__init__(pic, root)
+    pic.path = pic_path
+    pic.image = Image.new('RGB', (4024, 3036), 'navy')
+    pic.on_enlarge = None
+    pic._zoom_top = None
+    monkeypatch.setattr(app.Picture, 'winfo_toplevel', lambda self: root)
+
+    top = pic.enlarge()
+    assert top is not None
+    # 验证 modal_window 在首次 grab_set 报 window not viewable 时不崩溃并通过 after 重试成功
+    assert len(grab_calls) == 1 and len(scheduled) == 1
+    scheduled[0][1]()
+    assert len(grab_calls) == 2
+
+    # 验证大图按窗口缩放（不直接把 4024x3036 原图硬塞进 PhotoImage），且 PhotoImage 保存在 canvas/state
+    assert photos[0][0][0] <= 1200 and photos[0][0][1] <= 700
+    assert photos[0][1] is top
+    canvas = next(c for c in top.children if c._zoom_state if hasattr(c, '_zoom_state')) if False else [c for c in top.children if c.options.get('bg') == '#1e293b'][0]
+    assert canvas.image == 'photo-1' and top._zoom_state['photo'] == 'photo-1'
+
+    # 验证滚轮缩放触发重绘
+    init_scale = top._zoom_state['scale']
+    canvas.bindings['<Button-4>'](SimpleNamespace(num=4, delta=0))
+    assert top._zoom_state['mode'] == 'zoom'
+    assert top._zoom_state['scale'] > init_scale
+    assert canvas.image == 'photo-2'
+
+    # 验证异常详情 open_image 支持传入父窗口并不被 widget.destroy() 破坏
+    Image.new('RGB', (800, 600), 'red').save(pic_path)
+    ui = object.__new__(app.App)
+    ui.root = root
+    ui.theme = SimpleNamespace(body=('TkDefaultFont', 12))
+    # 临时将 Picture 基类方法测试改为使用 ZoomWidget
+    monkeypatch.setattr(app, 'Picture', type('FakePic', (ZoomWidget,), {
+        '__init__': lambda self, p, path, theme: (ZoomWidget.__init__(self, p), setattr(self, 'path', path), setattr(self, 'image', None)) and None,
+        'enlarge': app.Picture.enlarge,
+    }))
+    top2 = ui.open_image(pic_path, parent=top)
+    assert top2 is not None and top2._zoom_state['photo'] == 'photo-3'

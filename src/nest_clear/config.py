@@ -505,6 +505,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     new_offset_defaults = {
         "ref_tip_top": {
             "backend": "rings",
+            "exposure_us": 10000.0,
+            "dark_window": True,
+            "dark_surround_ratio": 0.65,
+            "flat_top_clamp_px": None,
+            "rings_min_count": 8,
             "bg_kernel_px": 101,
             "min_contrast": 25.0,
             "contrast_ratio": 0.18,
@@ -520,6 +525,8 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         "triangulation": {
             "frames_per_shot": 8,
             "frame_std_max_px": 2.0,
+            "frame_outlier_px": 10.0,
+            "search_half_px": 300,
             "baseline_min_mm": 20.0,
             "baseline_max_mm": 30.0,
             "min_views": 4,
@@ -580,13 +587,19 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _fail("tool_offset.ref_tip_top.backend", "应为 rings 或 legacy")
     if type(top_cfg["bg_kernel_px"]) is not int or top_cfg["bg_kernel_px"] < 3 or top_cfg["bg_kernel_px"] % 2 != 1:
         _fail("tool_offset.ref_tip_top.bg_kernel_px", "须为不小于 3 的奇数")
-    for key in ("min_area_px", "max_area_px", "tip_skip_px"):
+    for key in ("min_area_px", "max_area_px", "tip_skip_px", "rings_min_count"):
         if type(top_cfg[key]) is not int or top_cfg[key] < 1:
             _fail("tool_offset.ref_tip_top." + key, "须为正整数")
+    if type(top_cfg["dark_window"]) is not bool:
+        _fail("tool_offset.ref_tip_top.dark_window", "须为布尔值")
+    if top_cfg["flat_top_clamp_px"] is not None:
+        top_cfg["flat_top_clamp_px"] = _number(top_cfg["flat_top_clamp_px"], "tool_offset.ref_tip_top.flat_top_clamp_px", True)
     if top_cfg["max_area_px"] < top_cfg["min_area_px"]:
         _fail("tool_offset.ref_tip_top.max_area_px", "不能小于 min_area_px")
-    for key in ("min_contrast", "contrast_ratio", "min_apex_angle_deg", "max_apex_angle_deg", "max_edge_rms_px", "max_tip_offset_px", "base_trim_frac"):
+    for key in ("exposure_us", "dark_surround_ratio", "min_contrast", "contrast_ratio", "min_apex_angle_deg", "max_apex_angle_deg", "max_edge_rms_px", "max_tip_offset_px", "base_trim_frac"):
         top_cfg[key] = _number(top_cfg[key], "tool_offset.ref_tip_top." + key, True)
+    if not 0 < top_cfg["dark_surround_ratio"] <= 1.0:
+        _fail("tool_offset.ref_tip_top.dark_surround_ratio", "须在 (0, 1] 范围内")
     if not 0 < top_cfg["contrast_ratio"] < 1 or not 0 < top_cfg["base_trim_frac"] < 0.8 or top_cfg["max_apex_angle_deg"] <= top_cfg["min_apex_angle_deg"]:
         _fail("tool_offset.ref_tip_top", "比例或顶角范围无效")
     offset["ref_tip_top"] = top_cfg
@@ -605,14 +618,16 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             if tri_raw.get(key) == value:
                 tri_raw[key] = tri_defaults[key]
     tri_cfg = _mapping({**tri_defaults, **tri_raw}, "tool_offset.triangulation", list(tri_defaults))
-    for key in ("frames_per_shot", "min_views", "max_views"):
+    for key in ("frames_per_shot", "min_views", "max_views", "search_half_px"):
         if type(tri_cfg[key]) is not int:
             _fail("tool_offset.triangulation." + key, "须为整数")
+    if tri_cfg["search_half_px"] < 50:
+        _fail("tool_offset.triangulation.search_half_px", "不能小于 50 px")
     if tri_cfg["frames_per_shot"] < 5:
         _fail("tool_offset.triangulation.frames_per_shot", "须至少拍摄 5 帧")
     if not 4 <= tri_cfg["min_views"] <= tri_cfg["max_views"] <= 6:
         _fail("tool_offset.triangulation", "视角数须满足 4 <= min_views <= max_views <= 6")
-    for key in ("frame_std_max_px", "baseline_min_mm", "baseline_max_mm", "max_ray_residual_mm",
+    for key in ("frame_std_max_px", "frame_outlier_px", "baseline_min_mm", "baseline_max_mm", "max_ray_residual_mm",
                 "xy_loo_tol_mm", "min_baseline_ratio", "center_margin_frac", "position_tolerance_mm"):
         tri_cfg[key] = _number(tri_cfg[key], "tool_offset.triangulation." + key, True)
     if not 0.10 <= tri_cfg["center_margin_frac"] < 0.5:

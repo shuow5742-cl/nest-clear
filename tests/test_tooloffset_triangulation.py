@@ -304,6 +304,7 @@ class _SimPLC(AsyncRequestWorker):
         self.actual = (162.0, 70.0, 122.0)
         self.first_actual = None
         self.replies = {}
+        self.diagnostic = None
 
     def execute(self, payload):
         op = payload["operation"]
@@ -317,6 +318,7 @@ class _SimPLC(AsyncRequestWorker):
             return self.actual
         if op == "reply":
             self.replies[payload["task_id"]] = (payload["func"], payload["coordinates"])
+            self.diagnostic = payload.get("diagnostic")
 
 
 class _SimMainCamera(AsyncRequestWorker):
@@ -609,3 +611,162 @@ def test_bt_90_frame_quality_and_loo(tmp_path, run_90, monkeypatch, scenario):
             assert tri["xy_loo_max_mm"] > 0.02
             assert tri["xy_stable"] is False
             assert "留一法 XY 最大变化" in record["reason"]
+
+
+class _ExposureAwareMainCamera(_SimMainCamera):
+    """支持曝光状态保存/设置/回读/恢复的模拟主相机。"""
+
+    def __init__(self, plc: _SimPLC, cal: Calibration, tip_xyz: tuple[float, float, float], size: tuple[int, int]):
+        super().__init__(plc, cal, tip_xyz, size)
+        self.exposure_us = 6000.0
+        self.exposure_auto = 1
+        self.mismatch_set = False
+        self.history: list[tuple[str, float | None, int | None]] = []
+
+    def execute(self, payload):
+        op = payload.get("operation")
+        if op == "get_exposure_state":
+            self.history.append(("get", self.exposure_us, self.exposure_auto))
+            return None, {"exposure_us": self.exposure_us, "exposure_auto": self.exposure_auto}
+        if op == "set_exposure":
+            if self.mismatch_set:
+                return None, {"exposure_us": self.exposure_us}
+            self.exposure_us = float(payload["exposure_us"])
+            self.exposure_auto = 0
+            self.history.append(("set", self.exposure_us, self.exposure_auto))
+            return None, {"exposure_us": self.exposure_us}
+        if op == "restore_exposure_state":
+            if payload.get("exposure_us") is not None:
+                self.exposure_us = float(payload["exposure_us"])
+            if payload.get("exposure_auto") is not None:
+                self.exposure_auto = payload["exposure_auto"]
+            self.history.append(("restore", self.exposure_us, self.exposure_auto))
+            return None, {"exposure_us": self.exposure_us, "exposure_auto": self.exposure_auto}
+        img, meta = super().execute(payload)
+        return img, {**meta, "exposure_us": self.exposure_us}
+
+
+@pytest.mark.parametrize("exit_case", ["ok_91", "fail_blank", "fail_mismatch", "abort_cmd", "interrupt_sync"])
+def test_bt_90_exposure_set_readback_and_restore_all_exits(tmp_path, run_90, exit_case):
+    """验证 90 流程设置 10000µs 曝光、逐视角回读记录、以及成功/失败/放弃/中断全出口恢复。"""
+    cal, _ = _oblique_calibration()
+    cal_bt = Calibration(
+        np.array([[1162.5, 0.0, 505.0], [0.0, 1163.75, 377.5], [0.0, 0.0, 1.0]]),
+        cal.distortion, cal.rotation, cal.translation, 0.0,
+    )
+    tip_true = (92.0, 30.0, 12.0)
+
+    plc = _SimPLC()
+    plc.actual = (162.0, 70.0, 122.0)
+    cam = _ExposureAwareMainCamera(plc, cal_bt, tip_true, (1006, 759))
+
+    if exit_case == "ok_91":
+        with run_90(plc, cam, cal_bt, backend="legacy", approx_tip_z_mm=12.0) as (request, board):
+            for task in range(1, 7):
+                func, coords = request(task, 90)
+                if func != 90:
+                    break
+                plc.actual = tuple(float(v) for v in coords["scan_xyz"])
+            assert func == 91
+            assert cam.exposure_us == 6000.0 and cam.exposure_auto == 1
+            assert ("set", 10000.0, 0) in cam.history
+            assert ("restore", 6000.0, 1) in cam.history
+            views = board.read("tooloffset_session")["triangulation_state"]["views"]
+            assert all(v["exposure_us"] == 10000.0 and v["image_mean"] is not None for v in views)
+    elif exit_case == "fail_blank":
+        cam.blank = True
+        with run_90(plc, cam, cal_bt, backend="legacy", approx_tip_z_mm=12.0) as (request, _):
+            func_err, _ = request(1, 90)
+            assert func_err == 99
+            assert cam.exposure_us == 6000.0 and cam.exposure_auto == 1
+    elif exit_case == "fail_mismatch":
+        cam.mismatch_set = True
+        with run_90(plc, cam, cal_bt, backend="legacy", approx_tip_z_mm=12.0) as (request, _):
+            func_mm, _ = request(1, 90)
+            assert func_mm == 99
+            assert plc.diagnostic["reason_code"] == "TOOLOFFSET-EXPOSURE"
+            assert cam.exposure_us == 6000.0 and cam.exposure_auto == 1
+    elif exit_case == "abort_cmd":
+        with run_90(plc, cam, cal_bt, backend="legacy", approx_tip_z_mm=12.0) as (request, _):
+            func_1, _ = request(1, 90)
+            assert func_1 == 90
+            assert cam.exposure_us == 10000.0
+            send(tmp_path, "tooloffset_abort")
+            func_ab, _ = request(2, 90)
+            assert func_ab == 99
+            assert cam.exposure_us == 6000.0 and cam.exposure_auto == 1
+    else:
+        from nest_clear.flow.tool_offset import ToolOffset
+        cfg = load_config("config/nest_clear.yaml")
+        ev = EventRecorder(tmp_path / "int_ev", run=True)
+        ev.main_camera = cam
+        cam.exposure_us = 10000.0
+        cam.exposure_auto = 0
+        batch = build_batch(WorldBoard(), cfg, [], RequestTracker(0), ev)
+        board = batch.blackboard
+        board.write("mode", Mode.TOOL_OFFSET, "test")
+        board.write("tooloffset_session", {
+            "start_time": ev.clock().isoformat(),
+            "directory": "s1",
+            "exposure_changed": True,
+            "exposure_restored": False,
+            "initial_exposure_us": 6000.0,
+            "initial_exposure_auto": 1,
+        }, "test")
+        node = ToolOffset(SimpleNamespace(config=cfg, events=ev))
+        node._blackboard = board
+        node.interrupt("主程序停止")
+        assert cam.exposure_us == 6000.0 and cam.exposure_auto == 1
+
+
+def test_bt_90_search_roi_and_frame_outlier_rejection(tmp_path, run_90, monkeypatch):
+    """验证第 1 视角中央 80% ROI、后续视角 ±300px ROI 及单视角 >10px 离群帧剔除。"""
+    from nest_clear.tooloffset.ref_tip_top_rings import RefTipTopRingsDetector, RefTipTopRingsResult
+
+    cal, _ = _oblique_calibration()
+    cal = replace(cal, K=np.diag([0.25, 0.25, 1.0]) @ cal.K)
+    plc = _SimPLC()
+    first_pose = plc.actual
+    tip = (92.0, 30.0, 12.0)
+    camera = _SimMainCamera(plc, cal, tip, (1006, 759))
+    camera.blank = True
+    seen_rois: dict[tuple[float, float, float], list[tuple[int, int, int, int]]] = {}
+    calls: dict[tuple[float, float, float], int] = {}
+
+    def detect(_detector, image, roi=None):
+        pose = plc.actual
+        seen_rois.setdefault(pose, []).append(roi)
+        idx = calls[pose] = calls.get(pose, 0) + 1
+        u, v = project_point(tip, pose, cal)
+        # 在第 2 视角注入 2 帧 >10px 离群点（第 3 帧 +18px，第 6 帧 -25px），其余 6 帧正常
+        if pose != first_pose and len(seen_rois) == 2 and idx in (3, 6):
+            u += 18.0 if idx == 3 else -25.0
+        return RefTipTopRingsResult(point_uv=(u, v), focused=True, quality=1.0, extrap_rms_px=0.1)
+
+    monkeypatch.setattr(RefTipTopRingsDetector, "detect", detect)
+    with run_90(plc, camera, cal, approx_tip_z_mm=12.0) as (request, _):
+        for task in range(1, 7):
+            func, coords = request(task, 90)
+            if func != 90:
+                break
+            plc.actual = tuple(coords["scan_xyz"])
+        assert func == 91
+        record = json.loads(next(tmp_path.glob("**/session_record.json")).read_text())
+        views = record["triangulation"]["views"]
+        # 第 1 视角：中央 80% ROI
+        assert seen_rois[first_pose][0] == (101, 76, 905, 683)
+        # 后续视角：预测点 ±300px ROI（截断到 1006x759）
+        for v in views[1:]:
+            pred = v["predicted_uv"]
+            expected_roi = (
+                max(0, int(round(pred[0] - 300))),
+                max(0, int(round(pred[1] - 300))),
+                min(1006, int(round(pred[0] + 300))),
+                min(759, int(round(pred[1] + 300))),
+            )
+            assert v["search_roi"] == list(expected_roi)
+        # 第 2 视角应剔除 2 个离群帧，保留 6 帧且 std_uv 为 0
+        v2 = views[1]
+        assert v2["success_count"] == 6
+        assert [f["frame"] for f in v2["frames"] if f["outlier"]] == [3, 6]
+        assert v2["std_uv"] == pytest.approx([0.0, 0.0])
