@@ -1,5 +1,5 @@
 """对刀相机（front/side）下方标定尖检测与双目标（工具尖+标定尖）叠加诊断。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 import math
 
@@ -8,11 +8,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from nest_clear.baseline.runout import FRAME_COUNT, measure_frames
+from nest_clear.tooltip.ref_cone import RefConeConfig, RefConeDetector, RefConeResult
 
 
 @dataclass(frozen=True)
 class RefTipSideConfig:
-    """对刀相机标定尖检测参数；现场实拍图确定后微调。"""
+    """对刀相机标定尖检测参数；默认使用 T99 RefConeDetector，可切换 legacy 后端。"""
 
     min_contrast: float = 25.0
     contrast_ratio: float = 0.22
@@ -22,6 +23,8 @@ class RefTipSideConfig:
     max_edge_rms_px: float = 1.5
     border_margin_px: int = 2
     max_tip_offset_px: float = 6.0
+    backend: str = "ref_cone"
+    ref_cone: dict | RefConeConfig | None = None
 
 
 @dataclass
@@ -38,6 +41,58 @@ class RefTipSideResult:
     area_px: int | None = None
     flank_segments: tuple[tuple[tuple[float, float], tuple[float, float]], ...] = ()
     elapsed_ms: float = 0.0
+    gap_resolvable: bool | None = None
+    platform_width_px: float | None = None
+
+
+def _coerce_ref_cone_config(raw: dict | RefConeConfig | None) -> RefConeConfig:
+    """将 dict 或 RefConeConfig 转为 RefConeConfig（缺省沿用 T99 默认）。"""
+    if isinstance(raw, RefConeConfig):
+        return raw
+    if not isinstance(raw, dict) or not raw:
+        return RefConeConfig()
+    filtered = {k: v for k, v in raw.items() if k in RefConeConfig.__dataclass_fields__}
+    if filtered.get("roi") is not None:
+        filtered["roi"] = tuple(int(v) for v in filtered["roi"])
+    return RefConeConfig(**filtered)
+
+
+def resolve_ref_tip_side_config(
+    ref_tip_side_cfg: RefTipSideConfig | dict | None,
+    *ref_cone_layers: dict | RefConeConfig | None,
+) -> RefTipSideConfig | dict | None:
+    """按优先级合并 ref_cone 覆盖层，同时保留原有 ref_tip_side 后端与旧参数。"""
+    merged: dict = {}
+    explicit_obj: RefConeConfig | None = None
+    for layer in ref_cone_layers:
+        if isinstance(layer, RefConeConfig):
+            explicit_obj = layer
+        elif isinstance(layer, dict) and layer:
+            merged.update(layer)
+    if isinstance(ref_tip_side_cfg, RefTipSideConfig):
+        if isinstance(ref_tip_side_cfg.ref_cone, RefConeConfig):
+            return ref_tip_side_cfg
+        if isinstance(ref_tip_side_cfg.ref_cone, dict) and ref_tip_side_cfg.ref_cone:
+            merged.update(ref_tip_side_cfg.ref_cone)
+        if explicit_obj is not None and not merged:
+            return replace(ref_tip_side_cfg, ref_cone=explicit_obj)
+        return replace(ref_tip_side_cfg, ref_cone=merged) if merged else ref_tip_side_cfg
+    if isinstance(ref_tip_side_cfg, dict):
+        side_rc = ref_tip_side_cfg.get("ref_cone")
+        if isinstance(side_rc, RefConeConfig):
+            return ref_tip_side_cfg
+        if isinstance(side_rc, dict) and side_rc:
+            merged.update(side_rc)
+        if merged:
+            return {**ref_tip_side_cfg, "ref_cone": merged}
+        if explicit_obj is not None:
+            return {**ref_tip_side_cfg, "ref_cone": explicit_obj}
+        return ref_tip_side_cfg
+    if merged:
+        return {"ref_cone": merged}
+    if explicit_obj is not None:
+        return {"ref_cone": explicit_obj}
+    return ref_tip_side_cfg
 
 
 def _fit_edge_line(ys: np.ndarray, us: np.ndarray) -> tuple[float, float, float] | None:
@@ -98,7 +153,7 @@ def _row_crossing(row: np.ndarray, x0: int, x1: int, *, left: bool, min_contrast
 
 
 class RefTipSideDetector:
-    """对刀相机标定尖检测器（图像上下翻转后以顶边进入暗色区域定位顶点，再映射回原图坐标）。"""
+    """对刀相机标定尖检测器（默认 T99 RefConeDetector 平台锥尖，保留 legacy 后端可选）。"""
 
     def __init__(self, config: RefTipSideConfig | dict | None = None) -> None:
         if isinstance(config, RefTipSideConfig):
@@ -107,13 +162,15 @@ class RefTipSideDetector:
             self.config = RefTipSideConfig(**{k: v for k, v in config.items() if k in RefTipSideConfig.__dataclass_fields__})
         else:
             self.config = RefTipSideConfig()
+        if self.config.backend not in ("ref_cone", "legacy"):
+            raise ValueError(f"未知 ref_tip_side 后端：{self.config.backend!r}")
+        self.backend = self.config.backend
+        self.ref_cone_config = _coerce_ref_cone_config(self.config.ref_cone)
+        self._ref_cone_detector = RefConeDetector(self.ref_cone_config) if self.backend == "ref_cone" else None
 
     def detect(self, image: np.ndarray) -> RefTipSideResult:
         """检测视野底部朝上的标定锥尖，返回原图亚像素 (u, v) 与诊断指标。"""
         started = perf_counter()
-
-        def done(**kw) -> RefTipSideResult:
-            return RefTipSideResult(elapsed_ms=(perf_counter() - started) * 1000.0, **kw)
 
         arr = np.asarray(image)
         if arr.ndim == 3:
@@ -124,6 +181,83 @@ class RefTipSideDetector:
             raise ValueError("需要二维灰度图或三通道 BGR 图像")
         if gray.dtype != np.uint8 or not gray.size:
             raise ValueError("需要非空 uint8 图像")
+
+        if self.backend == "ref_cone":
+            return self._detect_ref_cone(gray, started)
+        return self._detect_legacy(gray, started)
+
+    def _detect_ref_cone(self, gray: np.ndarray, started: float) -> RefTipSideResult:
+        """适配 T99 RefConeDetector，输出下游期望字段并在间隙不可分辨时视为不可靠。"""
+
+        def done(**kw) -> RefTipSideResult:
+            return RefTipSideResult(elapsed_ms=(perf_counter() - started) * 1000.0, **kw)
+
+        h, w = gray.shape
+        cone = self._ref_cone_detector.detect(gray)
+        rms = float(math.hypot(*cone.side_rms_px) / math.sqrt(2.0)) if cone.side_rms_px is not None else None
+        angle_deg = float(2.0 * cone.half_angle_deg) if cone.half_angle_deg is not None else None
+
+        flank_segments: tuple[tuple[tuple[float, float], tuple[float, float]], ...] = ()
+        anchor = cone.point_uv or cone.vertex_uv
+        if cone.left_side is not None and cone.right_side is not None and anchor is not None:
+            v_top = float(anchor[1])
+            v_bot = float(h - 1)
+            ml, bl = cone.left_side
+            mr, br = cone.right_side
+            flank_segments = (
+                ((float(ml * v_bot + bl), v_bot), (float(ml * v_top + bl), v_top)),
+                ((float(mr * v_bot + br), v_bot), (float(mr * v_top + br), v_top)),
+            )
+
+        if not cone.ok or not cone.gap_resolvable or cone.point_uv is None:
+            return done(
+                quality=0.0,
+                focused=False,
+                diagnostic=cone.diagnostic or "未识别到对刀标定尖",
+                contrast=cone.contrast,
+                edge_rms_px=rms,
+                cone_angle_deg=angle_deg,
+                flank_segments=flank_segments,
+                gap_resolvable=bool(cone.gap_resolvable) if cone.ok else False,
+                platform_width_px=cone.platform_width_px,
+            )
+
+        u_tip, v_tip = float(cone.point_uv[0]), float(cone.point_uv[1])
+        if not (0.0 <= u_tip < w and 0.0 <= v_tip < h):
+            return done(
+                quality=0.0,
+                focused=False,
+                diagnostic="对刀标定尖顶点超出图像范围",
+                contrast=cone.contrast,
+                edge_rms_px=rms,
+                cone_angle_deg=angle_deg,
+                flank_segments=flank_segments,
+                gap_resolvable=False,
+                platform_width_px=cone.platform_width_px,
+            )
+
+        rms_val = rms if rms is not None else 0.0
+        rms_score = max(0.0, 1.0 - rms_val / max(self.ref_cone_config.max_fit_rms_px, 1e-6))
+        contrast_score = min(1.0, (cone.contrast or 0.0) / 120.0)
+        quality = float(np.clip(0.6 * rms_score + 0.4 * contrast_score, 0.05, 1.0))
+        return done(
+            point_uv=(u_tip, v_tip),
+            quality=quality,
+            focused=True,
+            diagnostic=cone.diagnostic or "标准尖识别成功",
+            contrast=cone.contrast,
+            edge_rms_px=rms,
+            cone_angle_deg=angle_deg,
+            flank_segments=flank_segments,
+            gap_resolvable=True,
+            platform_width_px=cone.platform_width_px,
+        )
+
+    def _detect_legacy(self, gray: np.ndarray, started: float) -> RefTipSideResult:
+        """旧版标定尖检测实现（保留作 legacy 对比后端）。"""
+
+        def done(**kw) -> RefTipSideResult:
+            return RefTipSideResult(elapsed_ms=(perf_counter() - started) * 1000.0, **kw)
 
         cfg = self.config
         h, w = gray.shape
@@ -290,6 +424,8 @@ def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | dict | None,
                 "edge_rms_px": res.edge_rms_px,
                 "cone_angle_deg": res.cone_angle_deg,
                 "contrast": res.contrast,
+                "gap_resolvable": res.gap_resolvable,
+                "platform_width_px": res.platform_width_px,
                 "diagnostic": res.diagnostic,
                 "reason": reason,
             })
@@ -311,7 +447,7 @@ def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | dict | None,
             "accepted": not view_reasons,
             "reasons": view_reasons,
         }
-    return representatives, {"views": views, "std_max_px": std_max, "rejected": bool(reasons), "reason": "；".join(reasons)}
+    return representatives, {"backend": detector.backend, "views": views, "std_max_px": std_max, "rejected": bool(reasons), "reason": "；".join(reasons)}
 
 
 def measure_dual_tips(frames: dict, tool_detection_cfg: dict, ref_cfg: RefTipSideConfig | dict | None, *, std_max: float = 0.3, capture_times: dict | None = None) -> dict:

@@ -64,7 +64,7 @@ def rig(tmp_path: Path, monkeypatch):
         for view in VIEWS:
             camera = app.calib_camera.cameras[view.name]
             camera.position = lambda: app.io.read_real32_block(plc.contract["actual_x"].address, 3)
-            camera.config.update(target_uv=[320, 240], p0=P0, jacobian=view.jacobian, tip_offset=[0, 0, 0])
+            camera.config.update(target_uv=[320, 240], p0=P0, jacobian=view.jacobian, tip_offset=[0, 0, 0], ref_tip_uv=[320, 400])
         stop = threading.Event()
         errors = []
 

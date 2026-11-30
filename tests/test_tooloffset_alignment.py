@@ -76,16 +76,18 @@ def _render_backlit_scene(
         pts_p = np.array([p0 - 1.6 * n, p0 + 1.6 * n, p1 + 1.6 * n, p1 - 1.6 * n])
         cv2.fillPoly(hi, [np.round(pts_p * ss + shift).astype(np.int32)], 30.0, lineType=cv2.LINE_AA)
 
-    # 画底部向上伸入的标定锥
+    # 画底部向上伸入的平顶标定锥（平台半宽 6 px，半锥角 28°，与现场标定尖一致）
     for cone_uv in [ref_tip_uv, extra_cone]:
         if cone_uv is None:
             continue
         rx, ry = cone_uv
-        base_half_w = max(8.0, (h - ry) * math.tan(math.radians(16.0)))
+        flat_half_w = 6.0
+        base_half_w = flat_half_w + max(6.0, (float(h + 2) - ry) * math.tan(math.radians(28.0)))
         cone_poly = np.array([
-            [rx, ry],
-            [rx - base_half_w, float(h + 2)],
+            [rx - flat_half_w, ry],
+            [rx + flat_half_w, ry],
             [rx + base_half_w, float(h + 2)],
+            [rx - base_half_w, float(h + 2)],
         ])
         cv2.fillPoly(hi, [np.round(cone_poly * ss + shift).astype(np.int32)], 25.0, lineType=cv2.LINE_AA)
 
@@ -117,8 +119,10 @@ def test_ref_tip_side_detector_cone_pin_and_errors():
 
     res_t = t_det.detect(img)
     res_r = det.detect(img)
+    assert det.backend == "ref_cone"
     assert res_t.point_uv is not None and res_t.focused
     assert res_r.point_uv is not None and res_r.focused
+    assert res_r.gap_resolvable is True
     assert res_r.quality > 0.4
     assert math.hypot(res_r.point_uv[0] - ref_true[0], res_r.point_uv[1] - ref_true[1]) < 0.7
 
@@ -137,7 +141,7 @@ def test_ref_tip_side_detector_cone_pin_and_errors():
     # 仅工具无标定锥 -> 识别失败
     img_no_ref = _render_backlit_scene((325.0, 210.0), None)
     assert det.detect(img_no_ref).point_uv is None
-    assert "未识别到对刀标定尖" in det.detect(img_no_ref).diagnostic
+    assert not det.detect(img_no_ref).focused
 
     # 双标定锥 -> 不唯一报错
     img_two = _render_backlit_scene((325.0, 210.0), (220.0, 390.0), extra_cone=(420.0, 395.0))
@@ -145,10 +149,13 @@ def test_ref_tip_side_detector_cone_pin_and_errors():
     assert r_dup.point_uv is None
     assert "不唯一" in r_dup.diagnostic
 
-    # 平行直柱销（无锥角）回退中心线穿越检测
+    # legacy 后端仍可选：支持旧版平行直柱销中心线回退及无锥提示
+    det_legacy = RefTipSideDetector({"backend": "legacy"})
+    assert det_legacy.detect(img_no_ref).point_uv is None
+    assert "未识别到对刀标定尖" in det_legacy.detect(img_no_ref).diagnostic
     pin = np.full((480, 640), 235, dtype=np.uint8)
     cv2.rectangle(pin, (315, 420), (325, 479), 20, -1)
-    r_pin = det.detect(pin)
+    r_pin = det_legacy.detect(pin)
     assert r_pin.point_uv is not None
     assert abs(r_pin.point_uv[0] - 320.0) < 0.6
     assert abs(r_pin.point_uv[1] - 420.0) < 1.2
@@ -276,7 +283,7 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
     main_cal, main_size = _oblique_main_cal()
     tip_true = (92.0, 30.0, 12.0)
     tool_offsets = {1: (10.5, -5.2), 2: (-8.3, 6.4)}
-    ref_uv = {"front": (320.0, 430.0), "side": (320.0, 430.0)}
+    ref_uv = {"front": (320.0, 415.0), "side": (320.0, 415.0)}
     j_front, j_side = _tilted_jacobians(tilt_deg=3.0, scale_px_per_mm=50.0)
     # 标定尖高度对应的工具尖理论重合 Z=-10.0；工具停在 Z=-6.8 时间隙 3.2mm（Z+2 到 5.2mm 仍够针身，Z-2 到 1.2mm 安全）
     tip_z_contact = -10.0
@@ -534,3 +541,170 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             thread.join(3)
             app.close()
             assert not errors
+
+
+def test_real_formal2_captures_ref_cone_and_legacy_regression():
+    """实拍图回归（只读）：formal2 10 组两路全部识别成功并与 T99 RefConeDetector 一致 ≤0.01px；legacy 仍可选。"""
+    from pathlib import Path
+    from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames
+    from nest_clear.tooltip.ref_cone import RefConeDetector
+
+    formal2 = Path("/home/shuow/nest-clear-field/20261130_cone_capture/formal2")
+    if not formal2.is_dir():
+        pytest.skip("实拍目录 /home/shuow/nest-clear-field/20261130_cone_capture/formal2 不存在")
+
+    # 10 组（含必测 24/69/121/138/150 及 142–175 无针组）
+    prefixes = ("000001", "000024", "000045", "000069", "000090", "000121", "000138", "000150", "000160", "000175")
+    adapter_det = RefTipSideDetector()
+    t99_det = RefConeDetector()
+    legacy_det = RefTipSideDetector({"backend": "legacy"})
+
+    for prefix in prefixes:
+        group_frames = {}
+        for view in ("front", "side"):
+            matches = sorted(formal2.glob(f"{prefix}_*_{view}.png"))
+            assert len(matches) == 1, f"{prefix} {view} 缺失"
+            gray = cv2.imread(str(matches[0]), cv2.IMREAD_GRAYSCALE)
+            assert gray is not None
+
+            res_t99 = t99_det.detect(gray)
+            res_new = adapter_det.detect(gray)
+            assert res_t99.ok and res_t99.gap_resolvable and res_t99.point_uv is not None
+            assert res_new.point_uv is not None and res_new.focused and res_new.gap_resolvable is True
+            assert res_new.quality > 0.4
+            assert math.hypot(res_new.point_uv[0] - res_t99.point_uv[0], res_new.point_uv[1] - res_t99.point_uv[1]) <= 0.01
+
+            # 旧 legacy 后端仍可选，且在实拍平顶锥上按预期失败
+            res_old = legacy_det.detect(gray)
+            assert res_old.point_uv is None
+            assert not res_old.focused
+
+            group_frames[view] = [gray] * 5
+
+        reps, meas = measure_ref_tip_frames(group_frames, {"backend": "ref_cone"}, std_max=0.3)
+        assert meas["backend"] == "ref_cone"
+        assert not meas["rejected"], meas["reason"]
+        for view in ("front", "side"):
+            assert meas["views"][view]["accepted"]
+            assert math.hypot(
+                meas["views"][view]["median_uv"][0] - reps[view].point_uv[0],
+                meas["views"][view]["median_uv"][1] - reps[view].point_uv[1],
+            ) <= 0.01
+
+
+def test_gap_resolvable_false_rejected_in_tooloffset_and_tooltip_change(tmp_path):
+    """gap_resolvable=False（针尖与锥影像相连）→ 工具偏移标定回 99，换针对刀按原规则回 131。"""
+    from types import SimpleNamespace
+    from autoweaver.motion_policy.nodes.node import Status
+    from nest_clear.flow.calibration import CalibrationFailed, DetectTips, _check_tooltip_collision
+    from nest_clear.flow.modes import Mode
+    from nest_clear.flow.tool_offset import ToolOffset
+    from nest_clear.record.events import EventRecorder
+    from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames
+    from nest_clear.workers.calib_camera import CaptureImages
+    from nest_clear.workers.tooloffset import ToolOffsetWorker
+    from test_ref_cone import make_scene
+    from test_tooltip_change import Board, Events
+
+    touching_img, _, _ = make_scene(-2, 0.6)
+    res = RefTipSideDetector().detect(touching_img)
+    assert res.point_uv is None
+    assert res.focused is False
+    assert res.gap_resolvable is False
+    assert "相连" in res.diagnostic
+
+    frames = {"front": [touching_img] * 5, "side": [touching_img] * 5}
+    _, ref_meas = measure_ref_tip_frames(frames, None, std_max=0.3)
+    assert ref_meas["rejected"] is True
+    assert "相连" in ref_meas["reason"]
+
+    dual = measure_dual_tips(frames, {"front": {"method": "trident"}, "side": {"method": "trident"}}, None)
+    assert dual["ok"] is False
+    assert "相连" in dual["reason"]
+
+    # 1) 换针对刀（40905=2）：DetectTips 记录 tooltip_ref_error -> 防撞检查触发 CalibrationFailed -> 回 131
+    cfg = load_config("config/nest_clear.yaml")
+    for settings in cfg.tool_calibration.detection.values():
+        settings["method"] = "silhouette"
+    cfg = replace(cfg, tool_calibration=replace(cfg.tool_calibration, enabled=True, directory=str(tmp_path)))
+    baseline = ToolTipBaseline(
+        "tool1",
+        (0.0, 0.0, 0.0),
+        (ViewCalib("front", (252.0, 200.0), ((20, 0, 0), (0, 0, 20))), ViewCalib("side", (252.0, 200.0), ((0, 20, 0), (0, 0, 20)))),
+    )
+    images = CaptureImages()
+    images.frames = {"front": [touching_img] * 5, "side": [touching_img] * 5}
+    images["front"] = touching_img
+    images["side"] = touching_img
+    bb = Board(
+        task_id=11,
+        request_func=100,
+        plc_tool_id=2,
+        mode=Mode.CALIBRATING_1,
+        tooltip_baseline=baseline,
+        tooltip_images=images,
+        tooltip_session={"tool": 1, "images": [{"raw": {}, "overlay": {}, "iteration": 1}], "rounds": [], "task_ids": [11]},
+    )
+    ctx = SimpleNamespace(config=cfg, events=Events(tmp_path))
+    det_node = DetectTips(ctx)
+    det_node._blackboard = bb
+    det_node.on_start()
+    assert bb.read("tooltip_ref_points") is None
+    assert "相连" in bb.read("tooltip_ref_error")
+
+    with pytest.raises(Exception, match="对刀标定尖不可识别"):
+        _check_tooltip_collision(ctx, bb, {"front": (252.0, 200.0), "side": (252.0, 200.0)})
+    bb.write("error", "对刀标定尖不可识别：针尖与锥影像相连", "test")
+    fail_node = CalibrationFailed(ctx)
+    fail_node._blackboard = bb
+    fail_node.perform()
+    assert bb.read("reply_func") == 131
+
+    # 2) 工具偏移标定（40905=1）：Worker 执行 align_step 后由 ToolOffset._handle_tool_align 统一回 99
+    worker = ToolOffsetWorker()
+    align_sess = ToolAlignmentSession(1, (100.0, 50.0), ((-50.0, 250.0), (-50.0, 200.0), (-20.0, 20.0)))
+    align_images = CaptureImages()
+    align_images.frames = {"front": [touching_img] * 5, "side": [touching_img] * 5}
+    align_images["front"] = touching_img
+    align_images["side"] = touching_img
+    events = EventRecorder(tmp_path / "runs", run=True)
+    to_ctx = SimpleNamespace(config=cfg, events=events)
+    step_res = worker.execute({
+        "operation": "align_step",
+        "images": align_images,
+        "actual": (100.0, 50.0, -5.0),
+        "step_index": 1,
+        "context": to_ctx,
+        "session": {"directory": "s1", "tool": 1, "shots": 0},
+        "align_session": align_sess,
+        "task_id": 12,
+    })
+    assert step_res["ok"] is False
+    assert "相连" in step_res["reason"]
+
+    to_node = ToolOffset(to_ctx)
+    to_bb = Board(
+        task_id=12,
+        request_func=100,
+        plc_tool_id=1,
+        mode=Mode.TOOL_OFFSET,
+        tooloffset_session={
+            "tool": 1,
+            "plc_tool_id": 1,
+            "path": tmp_path / "tool_offset.yaml",
+            "hash": "abc",
+            "shots": 0,
+            "commands": [],
+            "requests": [],
+            "replies": [],
+            "start_time": events.clock().isoformat(),
+            "directory": "s1",
+            "align_session": align_sess,
+            "p0": None,
+        },
+        tooloffset_align_step=step_res,
+    )
+    to_node._blackboard = to_bb
+    to_node.actual = (100.0, 50.0, -5.0)
+    assert to_node._handle_tool_align() == Status.SUCCESS
+    assert to_bb.read("reply_func") == 99

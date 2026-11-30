@@ -52,7 +52,7 @@ def setup(rig, tool=1, pending=False, offset=(0.,0.,0.)):
     bb.write('mode', Mode.CALIBRATING_1 if tool == 1 else Mode.CALIBRATING_2, 'test')
     cameras = {}
     for name, jac in J.items():
-        c = CalibCamera(name, {'backend':'mock','target_uv':[320,240], 'p0':P0, 'jacobian':jac, 'tip_offset':offset}, lambda: bb.read('actual'))
+        c = CalibCamera(name, {'backend':'mock','target_uv':[320,240], 'p0':P0, 'jacobian':jac, 'tip_offset':offset, 'ref_tip_uv':[320,400]}, lambda: bb.read('actual'))
         c.open(); cameras[name] = c
     return bb, cameras
 

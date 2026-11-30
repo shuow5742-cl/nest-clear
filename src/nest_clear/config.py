@@ -120,6 +120,7 @@ class ToolCalibrationConfig:
     frame_std_max_px: float = 0.3
     auto_baseline: AutoBaselineConfig = field(default_factory=AutoBaselineConfig)
     tip_display: TipDisplayConfig = field(default_factory=TipDisplayConfig)
+    ref_cone: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,42 @@ def _travel_bounds(value: Any, path: str) -> tuple[tuple[float, float], ...]:
         if lo >= hi:
             _fail(f"{path}.{axis}", "最小值必须小于最大值")
     return bounds
+
+
+_REF_CONE_DEFAULTS = {
+    "roi": None,
+    "background_radius_px": 25,
+    "min_contrast": 45.0,
+    "min_body_height_px": 35,
+    "min_half_angle_deg": 7.0,
+    "max_half_angle_deg": 55.0,
+    "max_platform_width_px": 48.0,
+    "max_fit_rms_px": 2.5,
+}
+
+
+def _ref_cone_overrides(value: Any, path: str) -> dict[str, Any]:
+    """校验 RefConeDetector 覆盖参数，保留显式配置键以便上层合并 T99 默认值。"""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        _fail(path, "应为映射")
+    merged = _mapping({**_REF_CONE_DEFAULTS, **value}, path, list(_REF_CONE_DEFAULTS))
+    if merged["roi"] is not None:
+        roi = merged["roi"]
+        if not isinstance(roi, (list, tuple)) or len(roi) != 4 or any(type(v) is not int for v in roi):
+            _fail(f"{path}.roi", "须为 4 个整数 [x0, y0, x1, y1] 或 null")
+        if roi[0] < 0 or roi[1] < 0 or roi[0] >= roi[2] or roi[1] >= roi[3]:
+            _fail(f"{path}.roi", "须满足 0 <= x0 < x1 且 0 <= y0 < y1")
+        merged["roi"] = tuple(roi)
+    for key in ("background_radius_px", "min_body_height_px"):
+        if type(merged[key]) is not int or merged[key] < 1:
+            _fail(f"{path}.{key}", "须为正整数")
+    for key in ("min_contrast", "min_half_angle_deg", "max_half_angle_deg", "max_platform_width_px", "max_fit_rms_px"):
+        merged[key] = _number(merged[key], f"{path}.{key}", True)
+    if not 0 < merged["min_half_angle_deg"] < merged["max_half_angle_deg"] < 90:
+        _fail(path, "半锥角范围须满足 0 < min_half_angle_deg < max_half_angle_deg < 90")
+    return {key: merged[key] for key in value}
 
 
 def _depth_config(value, global_travel, square_mm: float = 5.0):
@@ -492,6 +529,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "position_tolerance_mm": 0.1,
         },
         "ref_tip_side": {
+            "backend": "ref_cone",
             "min_contrast": 25.0,
             "contrast_ratio": 0.22,
             "min_area_px": 40,
@@ -499,7 +537,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "min_cone_angle_deg": 4.0,
             "max_edge_rms_px": 1.5,
             "border_margin_px": 2,
+            "ref_cone": {},
         },
+        "ref_cone": {},
         "align": {
             "probe_step_xy_mm": 0.2,
             "probe_step_z_mm": 2.0,
@@ -568,7 +608,10 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
                 parsed_sb[axis] = list(vec)
         tri_cfg["station_bounds_mm"] = parsed_sb
     offset["triangulation"] = tri_cfg
-    side_cfg = _mapping({**new_offset_defaults["ref_tip_side"], **(offset["ref_tip_side"] if isinstance(offset["ref_tip_side"], dict) else _fail("tool_offset.ref_tip_side", "应为映射"))}, "tool_offset.ref_tip_side", list(new_offset_defaults["ref_tip_side"]))
+    side_raw = offset["ref_tip_side"] if isinstance(offset["ref_tip_side"], dict) else _fail("tool_offset.ref_tip_side", "应为映射")
+    side_cfg = _mapping({**new_offset_defaults["ref_tip_side"], **side_raw}, "tool_offset.ref_tip_side", list(new_offset_defaults["ref_tip_side"]))
+    if side_cfg["backend"] not in ("ref_cone", "legacy"):
+        _fail("tool_offset.ref_tip_side.backend", "应为 ref_cone 或 legacy")
     for key in ("min_area_px", "min_height_px"):
         if type(side_cfg[key]) is not int or side_cfg[key] < 1:
             _fail("tool_offset.ref_tip_side." + key, "须为正整数")
@@ -578,7 +621,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         side_cfg[key] = _number(side_cfg[key], "tool_offset.ref_tip_side." + key, True)
     if not 0 < side_cfg["contrast_ratio"] < 1:
         _fail("tool_offset.ref_tip_side.contrast_ratio", "应在 0 到 1 之间")
+    side_cfg["ref_cone"] = _ref_cone_overrides(side_raw.get("ref_cone"), "tool_offset.ref_tip_side.ref_cone")
     offset["ref_tip_side"] = side_cfg
+    offset["ref_cone"] = _ref_cone_overrides(root["tool_offset"].get("ref_cone") if isinstance(root["tool_offset"], dict) else None, "tool_offset.ref_cone")
     align_cfg = _mapping({**new_offset_defaults["align"], **(offset["align"] if isinstance(offset["align"], dict) else _fail("tool_offset.align", "应为映射"))}, "tool_offset.align", list(new_offset_defaults["align"]))
     if type(align_cfg["max_align_iterations"]) is not int or align_cfg["max_align_iterations"] < 1:
         _fail("tool_offset.align.max_align_iterations", "须为正整数")
@@ -797,12 +842,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))
     tc_data = root["tool_calibration"]
+    raw_tc_ref_cone = tc_data.get("ref_cone") if isinstance(tc_data, dict) else None
     if isinstance(tc_data, dict):
-        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, **tc_data}
+        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, **tc_data}
     tc = _mapping(tc_data, "tool_calibration", [
         "directory", "cameras", "detection", "position_tolerance_mm", "tip_tolerance_mm",
         "consistency_tolerance_mm", "max_iterations", "max_residual_mm", "max_condition",
-        "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_total_mm", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display",
+        "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_total_mm", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display", "ref_cone",
     ])
     if type(tc["enabled"]) is not bool or type(tc["quality_hard_fail"]) is not bool:
         _fail("tool_calibration.enabled", "应为布尔值")
@@ -919,6 +965,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         common_controls, ae, exposure_scan,
         _number(tc["frame_std_max_px"], "tool_calibration.frame_std_max_px", True),
         auto_baseline, tip_display,
+        _ref_cone_overrides(raw_tc_ref_cone, "tool_calibration.ref_cone"),
     )
     ensure_calibration_files(directory)
     tools_path = Path(directory) / "tools.yaml"

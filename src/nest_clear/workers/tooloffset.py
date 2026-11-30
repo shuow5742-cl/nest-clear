@@ -183,7 +183,11 @@ class ToolOffsetWorker(AsyncRequestWorker):
     def _execute_align_step(self, payload):
         """在后台线程保存对刀原始图像、同时检测五帧工具尖与标定尖，并计算本轮对准/防撞结果。"""
         from nest_clear.tooloffset.alignment import predict_collision_gap_mm, solve_view_delta
-        from nest_clear.tooloffset.ref_tip_side import measure_dual_tips, render_tooloffset_side_overlay
+        from nest_clear.tooloffset.ref_tip_side import (
+            measure_dual_tips,
+            render_tooloffset_side_overlay,
+            resolve_ref_tip_side_config,
+        )
 
         ctx, session = payload['context'], payload['session']
         images = payload['images']
@@ -191,7 +195,11 @@ class ToolOffsetWorker(AsyncRequestWorker):
         align_session = payload['align_session']
         actual = tuple(float(v) for v in payload['actual'])
         align_cfg = ctx.config.tool_offset['align']
-        ref_cfg = ctx.config.tool_offset['ref_tip_side']
+        ref_cfg = resolve_ref_tip_side_config(
+            ctx.config.tool_offset.get('ref_tip_side'),
+            getattr(ctx.config.tool_calibration, 'ref_cone', None),
+            ctx.config.tool_offset.get('ref_cone'),
+        )
 
         raw_paths = {}
         rep_images = {}

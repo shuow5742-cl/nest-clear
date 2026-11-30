@@ -351,10 +351,15 @@ class DetectTips(Instant):
         try:
             ds, measurement = measure_frames(images.frames, cfg.detection, cfg.frame_std_max_px,
                                              rms_max=2.0, capture_times=images.capture_times)
-            from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames
+            from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, resolve_ref_tip_side_config
+            ref_cfg = resolve_ref_tip_side_config(
+                self.ctx.config.tool_offset.get("ref_tip_side"),
+                self.ctx.config.tool_offset.get("ref_cone"),
+                getattr(cfg, "ref_cone", None),
+            )
             _, ref_measurement = measure_ref_tip_frames(
                 images.frames,
-                self.ctx.config.tool_offset.get("ref_tip_side"),
+                ref_cfg,
                 std_max=cfg.frame_std_max_px,
             )
         except Exception as exc:

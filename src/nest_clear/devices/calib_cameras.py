@@ -141,7 +141,12 @@ class CalibCamera:
                 if not self.config.get("ref_tip_undetectable", False):
                     h_img, w_img = image.shape
                     rx, ry = np.rint(self.config.get("ref_tip_uv", [w_img * 0.5, h_img - 30])).astype(int)
-                    poly = np.array([[rx, ry], [rx - 4, h_img - 1], [rx + 4, h_img - 1]], dtype=np.int32)
+                    half_top = 6
+                    half_bot = half_top + max(4, int(round((h_img - 1 - ry) * 0.55)))
+                    poly = np.array(
+                        [[rx - half_top, ry], [rx + half_top, ry], [rx + half_bot, h_img - 1], [rx - half_bot, h_img - 1]],
+                        dtype=np.int32,
+                    )
                     cv2.fillPoly(image, [poly], 0)
                 return image
             if self.backend == "uvc":

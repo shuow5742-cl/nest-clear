@@ -232,7 +232,8 @@ tool_offset:
     station_bounds_mm: null  # 对刀站附近可去范围 {x: [lo, hi], y: [lo, hi]}；null 默认 X >= 第1位置 X
     center_margin_frac: 0.10  # 画面中央 80%
     position_tolerance_mm: 0.1
-  ref_tip_side:  # 对刀相机标定尖检测（以下参数待实拍图确定）
+  ref_tip_side:  # 对刀相机标定尖检测（backend: ref_cone 为 T99 实拍平台锥尖识别；legacy 保留旧参数）
+    backend: ref_cone
     min_contrast: 25.0
     contrast_ratio: 0.22
     min_area_px: 40
