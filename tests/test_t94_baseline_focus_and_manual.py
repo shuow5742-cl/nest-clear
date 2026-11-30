@@ -78,7 +78,9 @@ def test_trident_coarse_frame_reports_edge_width_without_entering_peak_tracker()
     side_img = _blurry_side_scene()
     detector = TridentTipDetector()
     front_det = detector.detect(front_img)
-    side_det = detector.detect(side_img)
+    assert detector.detect(side_img).status == "精定位"
+    # The explicitly configured device threshold can still reject this frame.
+    side_det = TridentTipDetector({"max_axis_rms_px": 0.70}).detect(side_img)
     assert front_det.status == "精定位"
     assert side_det.status == "粗定位"
     assert side_det.edge_width_px is not None and side_det.edge_width_px > 2.5
@@ -105,10 +107,10 @@ def test_ui_model_and_headless_display_live_focus_when_preview_off(tmp_path, mon
     assert baseline_focus_status({"detection_status": "未识别", "edge_width_px": 1.5})["badge"] == "未检出"
     good = baseline_focus_status({"detection_status": "精定位", "edge_width_px": 1.42, "edge_width_um": 19.2, "contrast": 223, "axis_rms_px": 0.30})
     assert (good["color_key"], good["badge"]) == ("green", "✔ 已对焦")
-    assert "1.42 px（19.2 µm）" in good["summary"] and "门限 0.7" in good["summary"] and "精定位" in good["summary"]
+    assert "1.42 px（19.2 µm）" in good["summary"] and "门限 1.2" in good["summary"] and "精定位" in good["summary"]
     warn = baseline_focus_status({"detection_status": "精定位", "edge_width_px": 2.50, "edge_width_um": 33.8, "contrast": 160, "axis_rms_px": 0.50})
     assert (warn["color_key"], warn["badge"]) == ("yellow", "⚠ 稍虚")
-    bad = baseline_focus_status({"detection_status": "粗定位", "edge_width_px": 3.51, "edge_width_um": 47.4, "contrast": 113, "axis_rms_px": 0.72})
+    bad = baseline_focus_status({"detection_status": "粗定位", "edge_width_px": 3.51, "edge_width_um": 47.4, "contrast": 113, "axis_rms_px": 0.72, "axis_rms_limit": 0.7})
     assert (bad["color_key"], bad["badge"]) == ("red", "✖ 未对焦")
     assert "3.51 px（47.4 µm）" in bad["summary"] and "0.72 px（门限 0.7）" in bad["summary"] and "粗定位" in bad["summary"]
 

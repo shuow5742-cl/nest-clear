@@ -11,6 +11,7 @@ import time
 import cv2
 import numpy as np
 
+from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.devices.calib_cameras import enumerate_capture_devices
 from nest_clear.devices.tooltip_camera_store import load_settings, save_measurement, measurement_for_device
 from nest_clear.devices.tooltip_exposure import auto_exposure, measure
@@ -128,7 +129,7 @@ def build_preview_camera_payload(
 ):
     """构造单路写入 tooltip_preview.json 的标准化实时清晰度字典。"""
     method = (detector_cfg or {}).get('method', 'trident')
-    axis_rms_limit = detector_cfg.get('max_axis_rms_px', 0.7) if method == 'trident' else None
+    axis_rms_limit = detector_cfg.get('max_axis_rms_px', TRIDENT_MAX_AXIS_RMS_PX) if method == 'trident' else None
     focus_cfg = resolve_focus_config(ui_config, ui_config)
     peak_edge_um = (
         tracked['best'] * scale

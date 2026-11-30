@@ -1,5 +1,6 @@
 """T97 闭环仿真。机械坐标、倾斜焦平面与针尖图可独立注入噪声。"""
 
+import csv
 from dataclasses import replace
 import json
 import math
@@ -16,7 +17,6 @@ from autoweaver.worker.clock import BTClock
 from nest_clear.baseline.auto_capture import FocusCapture
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS
-from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
 from nest_clear.comm import load_contract
 from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.handshake import Handshake
@@ -242,6 +242,7 @@ class MemoryCamera(AsyncRequestWorker):
         self.shift = 0
         self.error = None
         self.cone_rows = None
+        self.missing_tip = None
         self.targets = []
 
     def execute(self, payload):
@@ -253,12 +254,20 @@ class MemoryCamera(AsyncRequestWorker):
         for n in VIEWS:
             frame = np.full((8, 8), 225, np.uint8)
             if self.cone_rows:
-                frame = np.full((1080, 96), 225, np.uint8)
-                tip = round(images.sample.views[n]['uv'][1])
-                cv2.line(frame, (18, 0), (18, tip), 15, 4)
-                y = self.cone_rows[n]
-                # Flat top and widening sides distinguish the fixed cone from the hanging tool.
-                cv2.fillConvexPoly(frame, np.array([(45, y), (55, y), (69, 1079), (31, 1079)]), 15)
+                frame = np.full((1080, 1440), 225, np.uint8)
+                view = images.sample.views[n]
+                view['size'] = [1440, 1080]
+                view['guard_uvs'] = [view['uv'] if n != self.missing_tip else None] * payload['frames_per_view']
+                tip_x, tip_y = map(round, view['uv'])
+                if n != self.missing_tip:
+                    cv2.rectangle(frame, (tip_x-35, 0), (tip_x+35, 64), 35, -1)
+                    cv2.line(frame, (tip_x, 60), (tip_x, tip_y), 25, 9)
+                y = self.cone_rows.get(n)
+                if y is not None:
+                    u = 960
+                    half = round(8 + (1079-y)*.57)
+                    cv2.fillConvexPoly(frame, np.array([(u-8, y), (u+8, y), (u+half, 1079),
+                                                       (u-half, 1079)]), 35)
             images.frames[n] = [frame] * payload['frames_per_view']
         images.camera_settings = {n: {'backend': 'mock'} for n in VIEWS}
         return images
@@ -269,7 +278,8 @@ def plc_loop(tmp_path, monkeypatch, request):
     guard_mode = getattr(request, 'param', 'off')
     raw = load_config('config/nest_clear.yaml')
     automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001,
-                        arrival_timeout_s=.025, max_rounds=3, ref_cone_guard=guard_mode)
+                        arrival_timeout_s=.15 if guard_mode == 'required' else .025,
+                        max_rounds=3, ref_cone_guard=guard_mode)
     config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic))
     registers = MemoryRegisters()
     board = WorldBoard()
@@ -392,17 +402,6 @@ class GuardFocusPlanes(FocusPlanes):
         return np.array((u, center[1] - xyz[2] / .0135))
 
 
-def simulated_cone(frames, tips, mm_per_px):
-    gaps = {}
-    for name in VIEWS:
-        frame = frames[name][len(frames[name]) // 2]
-        rows = np.flatnonzero(frame[:, 50] < 50)
-        tip = tips[name]['uv']
-        gaps[name] = (ConeGap((float(rows[0]) - tip[1])*mm_per_px[name]) if tip and len(rows)
-                      else ConeGap(None, '合成标准尖不在画面内'))
-    return ConeClearance(**gaps)
-
-
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
 def test_missing_guard_interlocks_before_target_registers(plc_loop):
     request, registers, _, batch, events, config = plc_loop
@@ -410,19 +409,24 @@ def test_missing_guard_interlocks_before_target_registers(plc_loop):
     assert request(100, START) == 131
     assert registers.writes == [40935, 40934, 40933]
     assert batch.blackboard.read('mode') is Mode.IDLE
-    assert '标准尖识别未就绪' in events.status.data['auto_baseline']['message']
+    assert '未找到可靠的底部锥形轮廓' in events.status.data['auto_baseline']['message']
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
 @pytest.mark.parametrize('limited', [False, True])
-def test_simulated_standard_cone_and_jacobian_return(plc_loop, monkeypatch, limited):
+def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
     request, registers, camera, batch, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
     camera.cone_rows = {name: 504 if limited else 950 for name in VIEWS}
-    monkeypatch.setattr('nest_clear.flow.auto_baseline.ref_cone_guard.measure_ref_cone', simulated_cone)
     p0 = run_plc_search(plc_loop, 1, start=(*START[:2], 2.0))
     session = batch.blackboard.read('auto_baseline_session')
     assert session.search.stage == 'wait_confirm'
+    with (session.directory / 'auto_trace.csv').open() as stream:
+        trace = list(csv.DictReader(stream))
+    assert trace[0]['front_gap_mode'] == '比例尺模式'
+    assert trace[-1]['front_gap_mode'] == '雅可比模式'
+    assert trace[-1]['guard_decision'] == '通过'
+    assert float(trace[-1]['guard_predicted_mm']) >= .5
     assert session.search.best.xyz[2] == pytest.approx(p0[2], abs=1e-7)
     assert camera.targets[-2][2] > p0[2] and all(point[2] >= p0[2] for point in camera.targets[-2:])
     if limited:
@@ -436,17 +440,16 @@ def test_simulated_standard_cone_and_jacobian_return(plc_loop, monkeypatch, limi
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
-def test_disagreeing_cone_blocks_next_target(plc_loop, monkeypatch):
+def test_disagreeing_cone_blocks_next_target(plc_loop):
     request, registers, camera, _, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
     camera.cone_rows = {name: 950 for name in VIEWS}
-    monkeypatch.setattr('nest_clear.flow.auto_baseline.ref_cone_guard.measure_ref_cone', simulated_cone)
     assert request(110, (*START[:2], 2.0)) == 110
     target = registers.read_real32_block(40954, 3)
-    camera.cone_rows['side'] += 3
+    camera.cone_rows['side'] += 6
     assert request(110, target) == 131
     assert registers.writes == [40935, 40934, 40933]
-    assert '两路标准尖间隙不一致' in events.status.data['auto_baseline']['message']
+    assert '两路间隙不一致' in events.status.data['auto_baseline']['message']
 
 
 def test_xy_guard_uses_first_plc_read_even_when_window_moves(plc_loop):
@@ -480,3 +483,48 @@ def test_upper_clip_uses_more_restrictive_camera_and_never_writes_beyond_it():
     assert 50 - 100 * target[2] >= 40
     assert search.z_constraints[-1]['reason'] == '两路相机图像上边缘'
     search.check_target(target)
+
+
+@pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
+def test_scale_mode_extra_margin_blocks_lateral_probe(plc_loop):
+    request, registers, camera, batch, events, _ = plc_loop
+    camera.model = GuardFocusPlanes(15)
+    camera.cone_rows = {name: 497 for name in VIEWS}
+    start = (*START[:2], 1.)
+    assert request(100, start) == 131  # predicted ~0.62 mm clears 0.50, but not 0.65
+    assert registers.writes == [40935, 40934, 40933]
+    state = events.status.data['auto_baseline']
+    assert '0.65mm（比例尺模式）' in state['message']
+    assert .5 < state['cone_clearance']['front']['mm'] + .2 < .65
+
+
+@pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
+def test_missing_needle_with_valid_cones_blocks(plc_loop):
+    request, registers, camera, _, events, _ = plc_loop
+    camera.model = GuardFocusPlanes(15)
+    camera.cone_rows = {name: 950 for name in VIEWS}
+    camera.missing_tip = 'side'
+    assert request(100, (*START[:2], 2.)) == 131
+    assert registers.writes == [40935, 40934, 40933]
+    state = events.status.data['auto_baseline']
+    assert state['cone_clearance']['side']['cone']['ok']
+    assert '侧面：未识别到可靠针尖' in state['message']
+
+
+@pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
+def test_saved_measured_jacobian_is_available_before_probe(plc_loop):
+    from nest_clear.tooltip import ToolTipBaseline, ViewCalib
+    from nest_clear.tooltip.schema import save_baseline
+
+    request, registers, camera, batch, events, config = plc_loop
+    camera.model = GuardFocusPlanes(15)
+    camera.cone_rows = dict.fromkeys(VIEWS, 950)
+    matrices = {name: np.array([J[name][0], [0, 0, -1 / .0135]]) for name in VIEWS}
+    baseline = ToolTipBaseline('tool1', START, tuple(ViewCalib(name, (960, 540), matrices[name])
+                                                  for name in VIEWS), jacobian_measured_at='simulation')
+    save_baseline(baseline, Path(config.tool_calibration.directory) / 'tool1_baseline.yaml')
+    assert request(100, (*START[:2], 2.)) == 100
+    assert events.status.data['auto_baseline']['cone_clearance']['mode'] == '雅可比模式'
+    target = registers.read_real32_block(40948, 3)
+    assert request(100, target) == 100
+    assert registers.read_real32_block(40948, 3)[:2] == target[:2]

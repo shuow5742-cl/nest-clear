@@ -5,6 +5,7 @@ import os
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
+from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.display import format_number
 from nest_clear.paths import tooltip_preview_file
 from nest_clear.baseline.focus_rules import (
@@ -79,7 +80,7 @@ def read_tooltip_preview(root, *, now=None, stale_seconds=TOOLTIP_PREVIEW_STALE_
     return result
 
 
-def baseline_focus_status(live, *, good_px=2.0, warn_px=3.0, axis_rms_limit=0.7):
+def baseline_focus_status(live, *, good_px=2.0, warn_px=3.0, axis_rms_limit=TRIDENT_MAX_AXIS_RMS_PX):
     """根据边缘宽度判断对焦状态，并格式化对焦状态条摘要（不依赖 cv2/numpy/yaml）。"""
     try:
         good = float(good_px)
@@ -124,7 +125,7 @@ def baseline_focus_status(live, *, good_px=2.0, warn_px=3.0, axis_rms_limit=0.7)
     edge_um_txt = f'{float(edge_um):.1f} µm' if isinstance(edge_um, (int, float)) and not isinstance(edge_um, bool) and math.isfinite(edge_um) else '— µm'
     contrast_txt = f'{float(contrast):.0f}' if isinstance(contrast, (int, float)) and not isinstance(contrast, bool) and math.isfinite(contrast) else '—'
     rms_txt = f'{float(axis_rms):.2f} px' if isinstance(axis_rms, (int, float)) and not isinstance(axis_rms, bool) and math.isfinite(axis_rms) else '— px'
-    lim_txt = f'{float(lim_val):g}' if isinstance(lim_val, (int, float)) and math.isfinite(lim_val) else '0.7'
+    lim_txt = f'{float(lim_val):g}' if isinstance(lim_val, (int, float)) and math.isfinite(lim_val) else f'{TRIDENT_MAX_AXIS_RMS_PX:g}'
     summary = f'清晰度 {pct_txt}（相对本次峰值）· 边缘 {edge_px_txt}（{edge_um_txt}）· 对比度 {contrast_txt} · 轴残差 {rms_txt}（门限 {lim_txt}）· {det_txt}'
     return {
         'level': level,

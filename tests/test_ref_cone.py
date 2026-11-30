@@ -56,7 +56,7 @@ def test_unresolved_gap_uses_shoulders(gap, sigma):
     assert cone.ok and np.linalg.norm(cone.point_uv - tip) <= 1, cone
     assert not cone.gap_resolvable and '相连' in cone.diagnostic
     result = measure_gap(TridentResult(point_uv=(252, 225), status='精定位'), cone, .0135)
-    assert not result.ok and result.gap_mm is None
+    assert not result.ok and result.gap_z_mm is None
 
 
 def test_off_axis_contact_is_rejected_for_gap():
@@ -77,12 +77,14 @@ def test_gap_projection_scales_and_consistency():
     tip = TridentResult(point_uv=(13, 14), status='精定位')
     front = measure_gap(tip, cone, vertical_scale_from_dv_dz(-75))
     side = measure_gap(tip, cone, .014)
-    assert front.gap_px == pytest.approx(6.6)
-    assert front.gap_mm == pytest.approx(.088)
-    assert measure_gap(TridentResult(point_uv=(10, 25), status='精定位'), cone, .01).gap_px == -4
+    assert front.axis_gap_px == pytest.approx(6.6)
+    assert front.axis_gap_mm == pytest.approx(.088)
+    assert front.gap_z_mm == pytest.approx(.08)
+    assert front.mode == '比例尺模式'
+    assert measure_gap(TridentResult(point_uv=(10, 25), status='精定位'), cone, .01).axis_gap_px == -4
     pair = RefConeGapPair(front, side)
-    assert pair.difference_mm == pytest.approx(-.0044)
-    assert pair.agrees(.005) and not pair.agrees(.004)
+    assert pair.difference_mm == pytest.approx(-.004)
+    assert pair.agrees(.005) and not pair.agrees(.003)
     rejected = measure_gap(TridentResult(point_uv=(13, 14), status='粗定位'), cone, .014)
     assert not rejected.ok and RefConeGapPair(front, rejected).difference_mm is None
 
@@ -97,3 +99,36 @@ def test_real_cone_smoke(view):
     assert cone.ok and cone.gap_resolvable, cone
     expected = {'front': (962, 814), 'side': (807, 830)}[view]
     assert cone.point_uv == pytest.approx(expected, abs=3)
+
+
+@pytest.mark.parametrize('view,column', [('front', 0), ('side', 1)])
+def test_jacobian_observable_subblock_removes_lateral_motion(view, column):
+    j = np.array([[68., 4., 9.], [7., 0., -72.]])
+    j[:, column] = (76., 12.)
+    cone = RefConeResult(ok=True, gap_resolvable=True, point_uv=(300, 410), axis_direction=(0, -1))
+    for lateral in (-1.5, 1.5):
+        uv = np.asarray(cone.point_uv) + j[:, (column, 2)] @ (lateral, .7)
+        tip = TridentResult(point_uv=tuple(uv), status='精定位')
+        gap = measure_gap(tip, cone, 1/72, view=view, jacobian=j)
+        assert gap.mode == '雅可比模式'
+        assert gap.gap_z_mm == pytest.approx(.7)
+        assert abs(gap.axis_gap_mm - gap.gap_z_mm) > .2
+    j[:, column] = j[:, 2]
+    assert not measure_gap(tip, cone, 1/72, view=view, jacobian=j).ok
+
+
+def test_guard_rejects_contact_on_the_middle_frame():
+    from nest_clear.baseline.ref_cone_guard import measure_ref_cone
+
+    open_image, _, _ = make_scene(20, .6)
+    touching_image, _, _ = make_scene(-2, .6)
+    cameras = {'front': [open_image, touching_image, open_image], 'side': [open_image] * 3}
+    tips = {
+        'front': {'guard_uvs': [(252., 208.4), (252., 230.4), (252., 208.4)]},
+        'side': {'guard_uvs': [(252., 208.4)] * 3},
+    }
+    result = measure_ref_cone(cameras, tips, {'front': .0135, 'side': .0135})
+    assert result.front.cone.ok and result.front.mm is None
+    assert result.side.mm == pytest.approx(.27, abs=.005)
+    with pytest.raises(ValueError, match='相连'):
+        result.minimum(.05)

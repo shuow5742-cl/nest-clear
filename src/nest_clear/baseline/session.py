@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import yaml
 
+from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.store import _read, save_mapping
 from nest_clear.tooltip import SilhouetteTipDetector, ToolTipBaseline, ViewCalib
@@ -182,7 +183,7 @@ def _view_quality_summary(
     """提取视图的代表性轴拟合残差、边缘宽度与轴残差门限。"""
     cfg = detection_item or {}
     method = cfg.get("method", "trident")
-    rms_limit = float(cfg.get("max_axis_rms_px", 0.7)) if method == "trident" else None
+    rms_limit = float(cfg.get("max_axis_rms_px", TRIDENT_MAX_AXIS_RMS_PX)) if method == "trident" else None
     frames = (view or {}).get("frames") or []
     rms_vals = [
         float(f["axis_rms_px"])

@@ -28,9 +28,10 @@ class FocusCapture:
         else:
             hit = detector.detect(frame)
         if hit.point_uv is None or not np.all(np.isfinite(hit.point_uv)):
-            return None, None, None, hit.diagnostic
+            return None, None, None, hit.diagnostic, None
         if '工具在动或画面畸变' in hit.diagnostic:
-            return None, None, None, hit.diagnostic
+            return None, None, None, hit.diagnostic, None
+        guard_uv = hit.point_uv if hit.focused and not hit.coarse else None
         if name in self.trident:
             focus = (hit.sharpness or {}).get('band_gradient_p995')
             edge = hit.edge_width_px
@@ -41,8 +42,8 @@ class FocusCapture:
             contrast = metrics['contrast']
             focus = 1.0 / edge if edge else None
         if contrast is None or contrast < self.config.min_focus_contrast or not focus or not edge:
-            return hit.point_uv, None, None, '针尖附近清晰度或对比度不足'
-        return hit.point_uv, focus, edge, ''
+            return hit.point_uv, None, None, '针尖附近清晰度或对比度不足', guard_uv
+        return hit.point_uv, focus, edge, '', guard_uv
 
     def measure(self, images, xyz):
         views = {}
@@ -60,6 +61,7 @@ class FocusCapture:
                 'edge': float(np.median([r[2] for r in measured])) if len(measured) >= minimum else None,
                 'size': list(frames[0].shape[:2][::-1]),
                 'frame_uvs': [list(map(float, row[0])) if row[0] is not None else None for row in rows],
+                'guard_uvs': [list(map(float, row[4])) if row[4] is not None else None for row in rows],
                 'identified_frames': len(points),
                 'measured_frames': len(measured),
                 'reasons': list(dict.fromkeys(row[3] for row in rows if row[3])),
@@ -94,6 +96,15 @@ def publish_images(root, images, sample, search, *, mark_baseline=False, holds=N
             x, y = point
             cv2.rectangle(image, (x-34, y-34), (x+34, y+34), color, 3)
             cv2.drawMarker(image, point, color, cv2.MARKER_CROSS, 25, 3)
+        cone = getattr(sample.clearance, name).cone if sample.clearance is not None else None
+        if cone is not None and cone.ok:
+            u, v = cone.point_uv
+            orange = (0, 135, 255)
+            bottom = image.shape[0] - 1
+            for slope, intercept in (cone.left_side, cone.right_side):
+                cv2.line(image, (round(slope*v+intercept), round(v)),
+                         (round(slope*bottom+intercept), bottom), orange, 1, cv2.LINE_AA)
+            cv2.drawMarker(image, (round(u), round(v)), orange, cv2.MARKER_CROSS, 34, 3)
         if mark_baseline and search.best:
             x, y = map(round, search.best.views[name]['uv'])
             color = (20, 140, 30) if search.grade == 'pass' else (0, 155, 225)

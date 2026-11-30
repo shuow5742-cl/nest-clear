@@ -15,9 +15,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 from nest_clear.tooltip.ref_cone import RefConeDetector, RefConeResult
 from nest_clear.tooltip.ref_cone_gap import (
-    RefConeGap, RefConeGapPair, measure_gap, vertical_scale_from_dv_dz,
+    RefConeGap, RefConeGapPair, measure_gap, observable_jacobian, vertical_scale_from_dv_dz,
 )
-from nest_clear.tooltip.trident import TridentResult, TridentTipDetector
+from nest_clear.tooltip.trident import TridentConfig, TridentResult, TridentTipDetector
 
 
 CAPTURE = Path('/home/shuow/nest-clear-field/20261130_cone_capture')
@@ -42,6 +42,7 @@ class Frame:
 class Observation:
     frame: Frame
     tip: TridentResult
+    tip_before: TridentResult
     cone: RefConeResult
     upper_dark_pixels: int
     gap: RefConeGap = RefConeGap()
@@ -100,6 +101,7 @@ def read_gray(path):
 
 def collect(frames):
     tips, cones = TridentTipDetector(), RefConeDetector()
+    before = TridentTipDetector(TridentConfig(max_axis_rms_px=.70, min_tip_contrast=40))
     result = {}
     for view in VIEWS:
         result[view] = []
@@ -108,8 +110,9 @@ def collect(frames):
             h, w = gray.shape
             upper = gray[:max(1, h // 22), int(.20*w):int(.75*w)]
             tip = tips.detect(gray)
-            tip.tool_mask = None
-            result[view].append(Observation(frame, tip, cones.detect(gray),
+            legacy = before.detect(gray)
+            tip.tool_mask = legacy.tool_mask = None
+            result[view].append(Observation(frame, tip, legacy, cones.detect(gray),
                                             int(np.count_nonzero(upper < 110))))
     return result
 
@@ -126,7 +129,7 @@ def fit_calibration(observations):
     # Use one mean per visit so that long holds do not dominate the fit.
     poses, pixels = [], []
     for group in station_groups(observations).values():
-        good = [obs for obs in group if obs.tip.focused]
+        good = [obs for obs in group[1:-1] if obs.tip.focused]
         if len(good) >= 2:
             poses.append(np.mean([obs.frame.xyz for obs in good], axis=0))
             pixels.append(np.mean([obs.tip.point_uv for obs in good], axis=0))
@@ -165,6 +168,7 @@ def uv_fields(prefix, uv):
 def observation_fields(obs):
     tip, cone = obs.tip, obs.cone
     return dict(tip_ok=tip.focused, tip_status=tip.status, tip_diagnostic=tip.diagnostic,
+                tip_ok_before=obs.tip_before.focused, tip_diagnostic_before=obs.tip_before.diagnostic,
                 **uv_fields('tip', tip.point_uv), tip_edge_width_px=tip.edge_width_px,
                 tip_axis_rms_px=tip.axis_rms_px, tip_contrast_gray=tip.tip_contrast,
                 tool_visible=obs.needle_visible, upper_dark_pixels=obs.upper_dark_pixels,
@@ -174,7 +178,8 @@ def observation_fields(obs):
                 cone_left_rms_px=cone.side_rms_px[0] if cone.side_rms_px else None,
                 cone_right_rms_px=cone.side_rms_px[1] if cone.side_rms_px else None,
                 cone_edge_width_px=cone.edge_width_px, cone_contrast_gray=cone.contrast,
-                cone_elapsed_ms=cone.elapsed_ms, gap_px=obs.gap.gap_px, gap_mm=obs.gap.gap_mm,
+                cone_elapsed_ms=cone.elapsed_ms, axis_gap_px=obs.gap.axis_gap_px,
+                axis_gap_mm=obs.gap.axis_gap_mm, gap_z_mm=obs.gap.gap_z_mm, gap_mode=obs.gap.mode,
                 gap_diagnostic=obs.gap.diagnostic)
 
 
@@ -193,7 +198,9 @@ def write_frames(output, observations):
         row = frame_fields(front.frame)
         for view, obs in zip(VIEWS, (front, side)):
             row.update({f'{view}_{key}': value for key, value in observation_fields(obs).items()})
-        row['front_minus_side_mm'] = RefConeGapPair(front.gap, side.gap).difference_mm
+        row['front_minus_side_gap_z_mm'] = RefConeGapPair(front.gap, side.gap).difference_mm
+        row['front_minus_side_axis_mm'] = (front.gap.axis_gap_mm - side.gap.axis_gap_mm
+                                           if front.gap.ok and side.gap.ok else None)
         rows.append(row)
     dump_csv(output / 'per_frame.csv', rows, list(rows[0]))
 
@@ -208,7 +215,7 @@ def station_statistics(output, observations):
             xyz = np.mean([obs.frame.xyz for obs in group], axis=0)
             tip_uv = np.array([obs.tip.point_uv for obs in group if obs.tip.focused])
             available_uv = np.array([obs.tip.point_uv for obs in group if obs.tip.point_uv is not None])
-            gap_mm = np.array([obs.gap.gap_mm for obs in group if obs.gap.ok])
+            gap_mm = np.array([obs.gap.gap_z_mm for obs in group if obs.gap.ok])
             uv_std = tip_uv.std(axis=0) if len(tip_uv) >= 2 else (None, None)
             available_std = available_uv.std(axis=0) if len(available_uv) >= 2 else (None, None)
             if len(tip_uv) >= 2:
@@ -219,7 +226,7 @@ def station_statistics(output, observations):
             core = [obs for obs in group[1:-1] if obs.gap.ok]
             if len(core) >= 2:
                 core_tip = np.array([obs.tip.point_uv for obs in core])
-                core_gap = np.array([obs.gap.gap_mm for obs in core])
+                core_gap = np.array([obs.gap.gap_z_mm for obs in core])
                 core_tip_residuals.extend(core_tip - core_tip.mean(axis=0))
                 core_gap_residuals.extend(core_gap - core_gap.mean())
             rows.append(dict(view=view, station=station, first_sequence=group[0].frame.sequence,
@@ -238,14 +245,15 @@ def station_statistics(output, observations):
     return results
 
 
-def z_analysis(observations, calibration):
+def z_analysis(observations, calibration, *, field='gap_z_mm', trim=False):
     # Changes in X/Y also move the axial projection. Use lateral-origin holds
     # for the direct change-in-Z check and all holds for the XYZ Jacobian.
-    z_obs = [obs for obs in observations if obs.gap.ok and obs.frame.station is not None
+    samples = [obs for group in station_groups(observations).values() for obs in group[1:-1]] if trim else observations
+    z_obs = [obs for obs in samples if obs.gap.ok and obs.frame.station is not None
              and np.max(abs(obs.frame.xyz[:2] - ORIGIN[:2])) <= POSITION_BAND_MM]
     z = np.array([obs.frame.xyz[2] for obs in z_obs])
-    gap = np.array([obs.gap.gap_mm for obs in z_obs])
-    means = np.array([np.mean([[obs.frame.xyz[2], obs.gap.gap_mm] for obs in group], axis=0)
+    gap = np.array([getattr(obs.gap, field) for obs in z_obs])
+    means = np.array([np.mean([[obs.frame.xyz[2], getattr(obs.gap, field)] for obs in group], axis=0)
                       for group in station_groups(z_obs).values()])
     slope, intercept = np.polyfit(*means.T, 1)
     fixed_offset = np.mean(means[:, 1] - means[:, 0])
@@ -267,12 +275,12 @@ def z_analysis(observations, calibration):
 
 def cone_statistics(items):
     uv = np.array([obs.cone.point_uv for obs in items if obs.cone.ok])
-    accepted = sorted((obs for obs in items if obs.gap.ok), key=lambda obs: obs.gap.gap_mm)
+    accepted = sorted((obs for obs in items if obs.gap.ok), key=lambda obs: obs.gap.gap_z_mm)
     n = max(1, len(accepted) // 4)
     close, far = accepted[:n], accepted[-n:]
     shift = (np.mean([obs.cone.point_uv for obs in close], axis=0) -
              np.mean([obs.cone.point_uv for obs in far], axis=0))
-    d = [obs.gap.gap_mm for obs in accepted]
+    d = [obs.gap.gap_z_mm for obs in accepted]
     p = np.array([obs.cone.point_uv for obs in accepted])
     slopes = np.polyfit(d, p, 1)[0]
     return uv, shift, slopes, (d[0], d[n-1], d[-n], d[-1])
@@ -295,16 +303,6 @@ def seq_ranges(items):
         else:
             runs.append([sequence])
     return ', '.join(str(run[0]) if len(run) == 1 else f'{run[0]}–{run[-1]}' for run in runs) or '无'
-
-
-def may_relax(obs):
-    """Replay the two final Trident gates while keeping all other rejections."""
-    if obs.tip.focused:
-        return True
-    diag = obs.tip.diagnostic.split('；')
-    return (obs.tip.point_uv is not None and
-            set(diag) <= {'针身轴拟合残差过大', '末端对比度不足'} and
-            obs.tip.axis_rms_px <= 1.2 and obs.tip.tip_contrast >= 36)
 
 
 def boundary_displacements(items, calibration):
@@ -380,8 +378,17 @@ def failure_details(items):
     lines.append(f'- 停留段内滑动 5 帧共 {len(windows)} 窗，其中 {rejected} 窗含单帧失败。'
                  f'有坐标的 {len(complete)} 窗中 {jitter} 窗超过 0.30 px 总体标准差。'
                  '这是约 1 Hz 存盘样本的离线重放。')
-    lines.append(f'- 离线把对比度门限改为 36 灰度级、轴 RMS 精定位门限改为 1.20 px，'
-                 f'其余诊断保留，有针影可通过 {sum(may_relax(obs) for obs in visible)}/{len(visible)} 帧。')
+    old_failed = Counter(obs.tip_before.diagnostic for obs in visible if not obs.tip_before.focused)
+    old_count = sum(old_failed.values())
+    lines.append(f'- 同图重放旧默认值（对比度 40 / 轴 RMS 0.70 px），有针影失败 '
+                 f'{old_count}/{len(visible)}（{old_count/len(visible):.1%}），'
+                 f'新默认值（25 / 1.20 px）失败 {len(failures)}/{len(visible)}（{len(failures)/len(visible):.1%}）。')
+    if old_failed:
+        lines.append('- 旧门限的有针影失败诊断为 ' + '，'.join(
+            f'{reason} {count} 帧（组 {seq_ranges(obs for obs in visible if not obs.tip_before.focused and obs.tip_before.diagnostic == reason)}）'
+            for reason, count in old_failed.items()) + '。')
+    lines.append(f'- 无针影旧门限误报 {sum(obs.tip_before.point_uv is not None for obs in absent)}/{len(absent)}，'
+                 f'新门限误报 {sum(obs.tip.point_uv is not None for obs in absent)}/{len(absent)}。')
     return lines
 
 
@@ -418,7 +425,7 @@ def overlay(path, view, obs):
     xyz = fmt_vec(obs.frame.xyz)
     text = [f'{LABEL[view]}  组 {obs.frame.sequence}  XYZ {xyz} mm',
             f'工具针 {tip.status} · {tip.diagnostic}',
-            f'标准尖 {cone.diagnostic}' + (f' · 间隙 {obs.gap.gap_mm:.4f} mm' if obs.gap.ok else '')]
+            f'标准尖 {cone.diagnostic}' + (f' · 间隙 {obs.gap.gap_z_mm:.4f} mm' if obs.gap.ok else '')]
     for i, line in enumerate(text):
         draw.text((32, 26+i*37), line, font=font(24), fill='white')
     image.save(path)
@@ -426,7 +433,7 @@ def overlay(path, view, obs):
 
 def plots(output, observations, view, analysis):
     items = observations[view]
-    accepted = sorted((obs for obs in items if obs.gap.ok), key=lambda obs: obs.gap.gap_mm)
+    accepted = sorted((obs for obs in items if obs.gap.ok), key=lambda obs: obs.gap.gap_z_mm)
     for label, obs in zip(('near', 'middle', 'far'), (accepted[0], accepted[len(accepted)//2], accepted[-1])):
         overlay(output / f'{view}_cone_{label}.png', view, obs)
     failures = [obs for obs in items if not obs.tip.focused]
@@ -458,7 +465,7 @@ def plots(output, observations, view, analysis):
 
     z, gap, slope, intercept, *_ = analysis
     all_z = [obs.frame.xyz[2] for obs in accepted]
-    all_gaps = [obs.gap.gap_mm for obs in accepted]
+    all_gaps = [obs.gap.gap_z_mm for obs in accepted]
     x0, x1, y0, y1 = 100, 855, 440, 95
     xmin, xmax = min(all_z) - .15, max(all_z) + .15
     ymin, ymax = min(all_gaps) - .15, max(all_gaps) + .15
@@ -531,11 +538,65 @@ def report_annotations(capture, output, command):
     destination.write_text(head + '\n'.join(lines), encoding='utf-8')
 
 
+def paired_station_comparison(output, observations, calibrations):
+    rows, differences = [], []
+    fronts = station_groups(observations['front'])
+    sides = station_groups(observations['side'])
+    for station, front_group in fronts.items():
+        pairs = [(f, s) for f, s in zip(front_group[1:-1], sides[station][1:-1], strict=True)
+                 if f.gap.ok and s.gap.ok]
+        if not pairs:
+            continue
+        old_front, old_side, new_front, new_side = np.array([
+            (f.gap.axis_gap_mm, s.gap.axis_gap_mm, f.gap.gap_z_mm, s.gap.gap_z_mm) for f, s in pairs
+        ]).T
+        old_delta, new_delta = old_front - old_side, new_front - new_side
+        differences.extend(zip(old_delta, new_delta))
+        xyz = np.mean([f.frame.xyz for f, _ in pairs], axis=0)
+        rows.append(dict(station=station, pairs=len(pairs), actual_x_mm=xyz[0], actual_y_mm=xyz[1], actual_z_mm=xyz[2],
+                         front_axis_mm=old_front.mean(), side_axis_mm=old_side.mean(),
+                         front_gap_z_mm=new_front.mean(), side_gap_z_mm=new_side.mean(),
+                         axis_difference_mm=old_delta.mean(), gap_z_difference_mm=new_delta.mean()))
+    dump_csv(output / 'station_gap_comparison.csv', rows, list(rows[0]))
+    deltas = np.asarray(differences)
+    lines = [
+        '### 按停留位置比较轴向法和 Z 间隙', '',
+        '去掉停留段首尾，在两种算法中使用同一组有效图像、针尖坐标和比例。'
+        '差值为正面减侧面。首行统计逐帧配对，随后列出每次停留的均值。'
+        '完整数值见 [station_gap_comparison.csv](station_gap_comparison.csv)。', '',
+        '| 样本 | 轴向差均值 / σ / 最大绝对差 (mm) | Z 间隙差均值 / σ / 最大绝对差 (mm) |',
+        '|---|---:|---:|',
+    ]
+    for label, values in ((f'{len(deltas)} 对帧', deltas),
+                          (f'{len(rows)} 个等权停留段', np.array([[r['axis_difference_mm'], r['gap_z_difference_mm']] for r in rows]))):
+        cells = [' / '.join(f'{v:.5f}' for v in (a.mean(), a.std(), max(abs(a)))) for a in values.T]
+        lines.append(f'| {label} | {cells[0]} | {cells[1]} |')
+    old_above, new_above = (int(np.count_nonzero(abs(column) > .05)) for column in deltas.T)
+    lines.extend(['', f'按守卫默认的 0.05 mm 阈值，此样本中轴向法超差 {old_above}/{len(deltas)} 对，'
+                      f'雅可比法仍超差 {new_above}/{len(deltas)} 对。'
+                      '横向串扰下降，双路零点和视线方向串扰仍有影响。', '',
+                  '| 段首序号 | XYZ (mm) | 帧数 | 轴向正/侧 (mm) | Z 间隙正/侧 (mm) | 轴向差 → Z 差 (mm) |',
+                  '|---:|---|---:|---:|---:|---:|'])
+    for r in rows:
+        xyz = fmt_vec([r[f'actual_{axis}_mm'] for axis in 'xyz'])
+        lines.append(f'| {r["station"]} | {xyz} | {r["pairs"]} | {r["front_axis_mm"]:.4f} / {r["side_axis_mm"]:.4f} | '
+                     f'{r["front_gap_z_mm"]:.4f} / {r["side_gap_z_mm"]:.4f} | '
+                     f'{r["axis_difference_mm"]:+.4f} → {r["gap_z_difference_mm"]:+.4f} |')
+    lines.extend(['', '| 去段首尾的 Z 停留 | 轴向 Δgap 对 ΔZ RMS / 最大 (mm) | Z 间隙 Δgap 对 ΔZ RMS / 最大 (mm) |',
+                  '|---|---:|---:|'])
+    for view in VIEWS:
+        errors = [z_analysis(observations[view], calibrations[view], field=field, trim=True)[4]
+                  for field in ('axis_gap_mm', 'gap_z_mm')]
+        lines.append(f'| {LABEL[view]} | {rms(errors[0]):.5f} / {max(abs(errors[0])):.5f} | '
+                     f'{rms(errors[1]):.5f} / {max(abs(errors[1])):.5f} |')
+    return lines
+
+
 def write_report(output, observations, calibrations, repeatability, analyses, boundary):
     both = [RefConeGapPair(front.gap, side.gap)
             for front, side in zip(*(observations[view] for view in VIEWS), strict=True)]
     deltas = np.array([pair.difference_mm for pair in both if pair.difference_mm is not None])
-    nearest = min(obs.gap.gap_mm for items in observations.values() for obs in items if obs.gap.ok)
+    nearest = min(obs.gap.gap_z_mm for items in observations.values() for obs in items if obs.gap.ok)
     noise_std = max(repeatability[view][2] for view in VIEWS)
     noise_max = max(repeatability[view][3] for view in VIEWS)
     z_max = max(np.max(np.abs(analyses[view][4])) for view in VIEWS)
@@ -544,7 +605,7 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
     # Illustrative one-sided allowance for the observed random scatter alone.
     random_allowance = max(3 * noise_std, noise_max)
     lines = [
-        '# T99-A 标准尖与间隙实拍分析', '',
+        '# T99-B 标准尖 Z 间隙与针尖门限实拍分析', '',
         '## 结论', '',
         f'- 任务描述的最近间隙约 3.7 mm，本分析按逐路新拟合比例换算的最小读数为 **{nearest:.3f} mm**。'
         '两者都属于毫米级间隙，绝对零点待外部标定。固定标准尖达到亚像素重复性，'
@@ -556,13 +617,13 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
         f'**{random_allowance:.4f} mm**，对应读数至少 **{.05+random_allowance:.4f} mm**。'
         '还须加上近距标定得到的单向系统误差上界和控制余量。现有数据无法给出总余量，也无法验证 0.05 mm 阈值。',
         '- 第 142–175 组双路均无可见针影，可直接对照第 141、142 组叠加图。'
-        '有针影期间，正面末端对比度与轴残差门限引起精定位状态切换，侧面保持精定位。'
+        '新门限消除了有针影帧中由旧对比度及轴残差门限触发的粗定位。'
         '近距与接触行为只有合成测试证据。', '',
         '## 样本、比例与间隙', '',
         f'共 {len(both)} 组双路图像。连续至少 3 组 XYZ 各轴极差 ≤ {POSITION_BAND_MM:.3f} mm 归为停留段，'
         '其余归为过渡或短段。坐标来自 index.csv 的实际位置，约每秒一次，无法确认帧曝光瞬间状态。'
-        '精定位是 Trident 默认单帧精定位。每次停留至少 2 张精定位时，用停留段均值等权拟合 '
-        '`(u, v) = b + J·(XYZ − XYZ原点)`。锥尖按两侧夹角平分线和磨平顶面交点计算，间隙取指向锥尖的中轴投影乘以 1/|dv/dZ|。'
+        '精定位是 Trident 默认单帧精定位。每段去首尾后至少有 2 张精定位时，用停留段均值等权拟合 '
+        '`(u, v) = b + J·(XYZ − XYZ原点)`。锥尖按两侧夹角平分线和磨平顶面交点计算。正面取 J 的 X/Z 两列，侧面取 Y/Z 两列，对针尖减锥尖的 uv 差解出 ΔZ。轴向投影乘以 1/|dv/dZ| 保存在对照字段。'
         '负投影保留符号，影像间隙不可分辨时拒绝输出间隙值。', '',
         '| 相机 | 停留段数 | 雅可比 u 行 [X, Y, Z] (px/mm) | 雅可比 v 行 [X, Y, Z] (px/mm) | 竖直比例 (mm/px) | 留一停留段 v 残差 RMS / 最大 (mm) |',
         '|---|---:|---|---|---:|---:|',
@@ -580,14 +641,14 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
                   '|---|---:|---:|---:|---:|---:|---:|'])
     for view in VIEWS:
         z, _, slope, _, fixed, fit, held, _ = analyses[view]
-        values = [obs.gap.gap_mm for obs in observations[view] if obs.gap.ok]
+        values = [obs.gap.gap_z_mm for obs in observations[view] if obs.gap.ok]
         lines.append(f'| {LABEL[view]} | {len(values)} / {min(values):.3f}–{max(values):.3f} | '
                      f'{len(z)} | {slope:.6f} | {rms(fixed):.5f} / {max(abs(fixed)):.5f} | '
                      f'{rms(fit):.5f} / {max(abs(fit)):.5f} | {rms(held):.5f} / {max(abs(held)):.5f} |')
     for view in VIEWS:
         z, gap, _, _, fixed, *_ = analyses[view]
         offset = gap[0] - z[0] - fixed[0]
-        transitions = [(obs.frame.sequence, obs.gap.gap_mm - obs.frame.xyz[2] - offset)
+        transitions = [(obs.frame.sequence, obs.gap.gap_z_mm - obs.frame.xyz[2] - offset)
                        for obs in observations[view] if obs.gap.ok and obs.frame.station is None
                        and np.max(abs(obs.frame.xyz[:2] - ORIGIN[:2])) <= POSITION_BAND_MM]
         if transitions:
@@ -595,17 +656,22 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
             lines.append(f'\n{LABEL[view]}横向原点附近另有 {len(transitions)} 张过渡或短段帧。'
                          f'使用同一固定斜率模型，最大绝对残差见组 {seq}（带符号 {error:+.4f} mm）。'
                          '跨时刻的位置和图像偏差可大于停留精度，应在联动验证时核对时间配对。')
+    lines.extend(['', *paired_station_comparison(output, observations, calibrations)])
     lines.extend([
         '', f'双路同帧配对 {len(deltas)} 组。正面减侧面，平均 {deltas.mean():+.4f} mm，'
         f'总体标准差 {deltas.std():.4f} mm，RMS {rms(deltas):.4f} mm，'
         f'范围 {deltas.min():+.4f} 至 {deltas.max():+.4f} mm，最大绝对差 {pair_max:.4f} mm。',
         '', '### 系统误差与用途',
-        '', '中轴投影及成像视角把横向运动混入间隙。以下为将每路像素雅可比投影至本路平均锥轴后乘以竖直比例所得的灵敏度。'
-        f'本次横向灵敏度最大值为 {lateral:.4f} mm/mm。侧向对准后再比较，两路差值仍无法量出共同零点偏差。',
+        '', '轴向法把横向运动混入间隙。雅可比法消除了各路可观测横向分量，'
+        '视线方向的运动仍会通过成像交叉项进入本路 Z。双路差值无法量出共同零点偏差。',
+        f'轴向法的最大横向灵敏度为 {lateral:.4f} mm/mm。',
         '',
     ])
     for view in VIEWS:
-        lines.append(f'- {LABEL[view]} Δgap 对 [ΔX, ΔY, ΔZ] 的灵敏度 {fmt_vec(analyses[view][-1], 5)} mm/mm。')
+        j = calibrations[view].jacobian
+        sensitivities = np.linalg.solve(observable_jacobian(j, view), j)[1]
+        lines.append(f'- {LABEL[view]}轴向 / 雅可比法对 [ΔX, ΔY, ΔZ] 的灵敏度 '
+                     f'{fmt_vec(analyses[view][-1], 5)} / {fmt_vec(sensitivities, 5)} mm/mm。')
     centered = [pair.difference_mm for pair, obs in zip(both, observations['front'], strict=True)
                 if pair.difference_mm is not None and
                 np.max(abs(obs.frame.xyz[:2] - ORIGIN[:2])) <= POSITION_BAND_MM]
@@ -663,10 +729,10 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
         '', '正面小对比度样本的针仍可见，粗定位帧保有坐标。预览对粗定位使用黄色标记，对精定位使用绿色，'
         '且自动焦点跟踪采用精定位质量门。离线重放支持质量状态切换这一解释。若现场看到十字标记完全消失，'
         '需同时记录预览原帧、时间、诊断及跟踪状态，才能定位其触发条件。',
-        '', '可以先对比同位置针尖候选剖面的对比度与跨帧坐标变化。建议用相邻可靠剖面的对比度和连贯性选取最远齿候选，'
-        '并以 36 灰度级作为对照实验。轴 RMS 的 1.20 px 可用来回放静止样本，'
-        '在线调整前需采集运动样本和检查误检，保留 2.0 px 运动畸变门。'
-        '也可对预览状态使用短时滞回，使边界帧平稳过渡，同时保留正式测量的精定位门。'
+        '', '设备配置的正面和侧面 max_axis_rms_px 仍显式为 0.70 px。'
+        '该配置加载时覆盖代码 1.20 px 默认值，保留正面 3 帧轴残差失败。'
+        '末端剖面支持仍要求至少 30 灰度级，'
+        '最终状态的对比度门限改为 25 灰度级，运动畸变门保持 2.0 px。'
         '边缘宽度在 Trident 中仅为观测量。若用于标定，应优先配对每路曝光时刻与位置采样，'
         '并以停止后确认静稳的帧重算重复性和坐标映射。', '',
         '## 数据与图', '',
@@ -692,15 +758,17 @@ def main():
     parser.add_argument('--capture', type=Path, default=CAPTURE, help='包含 formal2 和 annotate 的目录')
     parser.add_argument('--annotations-only', action='store_true', help='只重跑标注比较并更新报告末节')
     args = parser.parse_args()
-    output = args.capture / 'analysis'
-    output.mkdir(exist_ok=True)
+    output = args.capture / 'analysis' / 't99b'
+    output.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(1)
     if not args.annotations_only:
         observations = collect(read_frames(args.capture / 'formal2'))
         calibrations = {view: fit_calibration(items) for view, items in observations.items()}
         for view, items in observations.items():
             for obs in items:
-                obs.gap = measure_gap(obs.tip, obs.cone, calibrations[view].mm_per_px)
+                calibration = calibrations[view]
+                obs.gap = measure_gap(obs.tip, obs.cone, calibration.mm_per_px,
+                                      view=view, jacobian=calibration.jacobian)
         write_frames(output, observations)
         repeatability = station_statistics(output, observations)
         analyses = {view: z_analysis(items, calibrations[view]) for view, items in observations.items()}

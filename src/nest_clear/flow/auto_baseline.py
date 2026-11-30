@@ -17,12 +17,12 @@ from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Samp
 from nest_clear.baseline import ref_cone_guard
 from nest_clear.baseline.tip_display import TipDisplay, display_frames
 from nest_clear.baseline.session import persist_baseline, refresh_existing
-from nest_clear.guard import diagnostic
+from nest_clear.guard import GuardError, diagnostic
 from nest_clear.paths import live_image_file
 from nest_clear.preview.control import close_previews_for
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import detector_identity
-from nest_clear.tooltip.store import load_tools
+from nest_clear.tooltip.store import load_baseline, load_tools
 from .calibration import change_mode, view_settings
 from .modes import Mode
 from .sampling import DeviceSampling
@@ -36,7 +36,10 @@ STAGES = {'prepare': '准备', 'z_center': 'Z 居中', 'scan_y': '扫Y', 'scan_x
 TRACE_COLUMNS = ['task_id', 'stage', 'round', 'step', 'target_x', 'target_y', 'target_z',
                  'actual_x', 'actual_y', 'actual_z', 'wait_s', 'arrival', 'window', *(
                      f'{name}_{key}' for name in VIEWS for key in ('focus', 'edge', 'u', 'v', 'detected',
-                                                                    'identified_frames', 'measured_frames', 'reason'))]
+                                                                    'identified_frames', 'measured_frames', 'reason')),
+                 'front_gap_z_mm', 'side_gap_z_mm', 'front_axis_gap_mm', 'side_axis_gap_mm',
+                 'front_gap_mode', 'side_gap_mode', 'gap_difference_mm', 'guard_decision',
+                 'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason']
 
 
 def handles_auto(bb):
@@ -80,7 +83,21 @@ class AutoSession:
         with (self.directory / 'events.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
 
-    def trace(self, task, stage, target, sample, arrival):
+    def load_guard_calibration(self):
+        path = Path(self.ctx.config.tool_calibration.directory) / f'tool{self.tool}_baseline.yaml'
+        if not path.is_file():
+            return
+        try:
+            baseline = load_baseline(path)
+            matrices = {v.name: v.jacobian for v in baseline.views if v.jacobian is not None}
+            if (baseline.tool_name == f'tool{self.tool}' and not baseline.jacobian_pending
+                    and baseline.jacobian_measured_at and set(matrices) == set(VIEWS)):
+                self.search.set_guard_jacobians(matrices)
+                self.event('ref_cone_calibration', source=str(path))
+        except (GuardError, ValueError) as exc:
+            self.event('ref_cone_calibration', source=str(path), reason=str(exc))
+
+    def trace(self, task, stage, target, sample, arrival, *, decision='', reason=''):
         s = self.search
         row = [task, stage, s.round, s.moves, *(target or (None,) * 3), *sample.xyz,
                arrival['wait_s'], arrival['status'], json.dumps(arrival['window'])]
@@ -88,6 +105,13 @@ class AutoSession:
             v = sample.views[name]
             row.extend([v['focus'], v['edge'], *(v['uv'] or (None, None)), v['uv'] is not None,
                         v['identified_frames'], v['measured_frames'], '；'.join(v['reasons'])])
+        gap = sample.clearance
+        if gap is not None:
+            row.extend([gap.front.mm, gap.side.mm, gap.front.axis_gap_mm, gap.side.axis_gap_mm,
+                        gap.front.mode, gap.side.mode, gap.difference_mm])
+        else:
+            row.extend([None] * 7)
+        row.extend([decision, s.guard_target_z, s.guard_predicted_mm, reason])
         path = self.directory / 'auto_trace.csv'
         new = not path.exists()
         with path.open('a', newline='', encoding='utf-8') as stream:
@@ -122,7 +146,9 @@ class AutoSession:
                              p0=best.xyz if best else None, jacobian=bool(s.jacobian),
                              views=current.views if current else {}, ratios=s.ratios(current) if current else {},
                              curves=curves, scan_axis=('Y' if scans[-1]['view'] == 'front' else 'X') if scans else None,
-                             curve_peaks=curve_peaks, tip_holds=self.holds, **details)
+                             curve_peaks=curve_peaks, tip_holds=self.holds,
+                             cone_clearance=self.latest.clearance.status()
+                             if self.latest and self.latest.clearance else None, **details)
 
     def result(self, conclusion, reason=None):
         s = self.search
@@ -227,6 +253,8 @@ class AutoBaseline(DeviceSampling):
                 for name in VIEWS:
                     live_image_file(self.ctx.events.directory, f'auto_baseline_{name}').unlink(missing_ok=True)
                 self.session.capture = FocusCapture(cfg.detection, self.session.cfg)
+                if self.session.cfg.ref_cone_guard == 'required':
+                    self.session.load_guard_calibration()
                 bb.write('auto_baseline_session', self.session, self.name)
                 self.ctx.events.abort_auto_baseline = self.interrupted
                 close_previews_for(self.ctx.events, VIEWS, 'plc_request', task, func, mode=mode.value)
@@ -324,29 +352,54 @@ class AutoBaseline(DeviceSampling):
         session, search = self.session, self.session.search
         images = bb.read('auto_images')
         bb.write('auto_images', None, self.name)
+        stage = 'confirm' if self.confirming else search.stage
+        task = bb.read('task_id')
+        guarded = session.cfg.ref_cone_guard == 'required'
+        search.guard_target_z = search.guard_predicted_mm = None
+        missing = [name for name in VIEWS if len(images.frames.get(name, ())) != session.cfg.frames_per_view]
+        if guarded and missing:
+            self.fail_capture('缺少完整双路对刀图像（' + '、'.join(missing) + '）')
         sample = session.capture.measure(images, self.arrival['actual'])
         session.latest = sample
         session.update_tip_display(sample, images)
-        stage = 'confirm' if self.confirming else search.stage
-        session.trace(bb.read('task_id'), stage, self.expected, sample, self.arrival)
+        limits = len(search.z_constraints)
+        decision = '通过' if guarded else '已关闭'
+        reason = ''
         try:
-            if self.confirming:
+            if guarded:
+                clearance = ref_cone_guard.measure_ref_cone(
+                    images.frames, sample.views, session.mm_per_px, search.guard_jacobians)
+                sample = session.latest = replace(sample, clearance=clearance)
+                if not self.arrival['stable']:
+                    raise AutoBaselineFailed('模组实际位置仍不稳定，无法确认标准尖间隙')
+            if self.confirming or search.best is not None:
+                search.current = sample
+                search.constrain_z(sample.xyz)
                 publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds)
-                return self.confirm(sample, images)
-            if search.best is not None:
+                if self.confirming:
+                    return self.confirm(sample, images)
                 if not search.at_position(sample, search.best.xyz):
                     raise AutoBaselineFailed('工具已偏离最佳点，请重新建立对刀基准')
-                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds)
                 return self.reply(111 if session.tool == 1 else 121)
-            if session.cfg.ref_cone_guard == 'required':
-                clearance = ref_cone_guard.measure_ref_cone(images.frames, sample.views, session.mm_per_px)
-                sample = replace(sample, clearance=clearance)
-                session.event('ref_cone_clearance', task_id=bb.read('task_id'), actual=sample.xyz,
-                              gap=asdict(clearance), difference_mm=clearance.difference_mm)
             target = search.step(sample)
-        except AutoBaselineFailed:
+            sample = search.current
+            if guarded and len(search.z_constraints) > limits:
+                decision = '通过（限幅）'
+        except AutoBaselineFailed as exc:
+            if search.current is not None and search.current.views is sample.views:
+                sample = search.current
+            session.latest = sample
+            decision = '拦截' if guarded else '已关闭'
+            reason = str(exc)
             publish_images(self.ctx.events.directory, images, sample, search, holds=session.holds)
             raise
+        finally:
+            session.latest = sample
+            session.trace(task, stage, self.expected, sample, self.arrival, decision=decision, reason=reason)
+            if sample.clearance is not None:
+                session.event('ref_cone_clearance', task_id=task, actual=sample.xyz,
+                              gap=sample.clearance.status(), difference_mm=sample.clearance.difference_mm,
+                              decision=decision, reason=reason)
         publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None, holds=session.holds)
         session.state()
         if target is not None:
@@ -354,6 +407,25 @@ class AutoBaseline(DeviceSampling):
         archive_images(session.directory, images, 'best')
         session.result('wait_confirm')
         return self.reply(111 if session.tool == 1 else 121)
+
+    def fail_capture(self, reason):
+        session, search = self.session, self.session.search
+        view = dict(uv=None, edge=None, focus=None, identified_frames=0, measured_frames=0, reasons=[reason])
+        sample = Sample(self.arrival['actual'], {name: view for name in VIEWS})
+        stage = 'confirm' if self.confirming else search.stage
+        guarded = session.cfg.ref_cone_guard == 'required'
+        search.guard_target_z = search.guard_predicted_mm = None
+        if guarded:
+            clearance = ref_cone_guard.measure_ref_cone({}, {}, session.mm_per_px, search.guard_jacobians)
+            sample = replace(sample, clearance=clearance)
+        session.latest = sample
+        session.trace(self._blackboard.read('task_id'), stage, self.expected, sample, self.arrival,
+                      decision='拦截' if guarded else '已关闭', reason=reason)
+        for name in VIEWS:
+            live_image_file(self.ctx.events.directory, f'auto_baseline_{name}').unlink(missing_ok=True)
+        if guarded:
+            raise AutoBaselineFailed(reason)
+        raise RuntimeError(reason)
 
     def on_running(self):
         try:
@@ -364,12 +436,7 @@ class AutoBaseline(DeviceSampling):
             if status == Status.RUNNING:
                 return status
             if status == Status.FAILURE:
-                reason = '双路采图失败：' + str(self._blackboard.read('error'))
-                view = dict(uv=None, edge=None, focus=None, identified_frames=0, measured_frames=0, reasons=[reason])
-                sample = Sample(self.arrival['actual'], {name: view for name in VIEWS})
-                stage = 'confirm' if self.confirming else self.session.search.stage
-                self.session.trace(self._blackboard.read('task_id'), stage, self.expected, sample, self.arrival)
-                raise RuntimeError(reason)
+                self.fail_capture('双路采图失败：' + str(self._blackboard.read('error')))
             return self.process_capture()
         except Exception as exc:
             return self.fail(exc)

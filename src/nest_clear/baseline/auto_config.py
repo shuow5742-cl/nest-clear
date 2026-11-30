@@ -28,7 +28,8 @@ class AutoBaselineConfig:
     # off only bypasses the reference cone for simulations and tests. Production must use required.
     ref_cone_guard: str = 'required'
     min_clearance_mm: float = 0.5
-    cone_agreement_mm: float = 0.02
+    cone_agreement_mm: float = 0.05
+    safety_margin_fallback_mm: float = 0.15
     approach_mm: float = 0.3
     convergence_mm: float = 0.02
     max_rounds: int = 4

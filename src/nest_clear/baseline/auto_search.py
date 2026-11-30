@@ -1,6 +1,6 @@
 """PLC 逐点推进的对刀基准搜索。拟合只使用采样时的实际模组坐标。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
@@ -10,6 +10,7 @@ from nest_clear.baseline.focus_rules import CAMERA_AXES, is_near_edge
 from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip import fit_view_jacobian
+from nest_clear.tooltip.ref_cone_gap import SCALE_MODE, observable_jacobian
 
 VIEWS = ('front', 'side')
 
@@ -81,6 +82,9 @@ class AutoSearch:
         self.current = None
         self.mm_per_px = mm_per_px or {n: .0135 for n in VIEWS}
         self.vertical_slopes = {}
+        self.guard_jacobians = {}
+        self.guard_target_z = None
+        self.guard_predicted_mm = None
         self.z_constraints = []
         self.origin = None
         self.z_travel_mm = 0.0
@@ -98,6 +102,7 @@ class AutoSearch:
 
     def step(self, sample):
         self.current = sample
+        self.guard_target_z = self.guard_predicted_mm = None
         try:
             self.target = self.generator.send(sample)
         except StopIteration:
@@ -130,19 +135,31 @@ class AutoSearch:
         if self.cfg.ref_cone_guard == 'off':
             return None
         if self.current.clearance is None:
-            raise AutoBaselineFailed('标准尖识别未就绪，请确认标准尖检测后重新发起')
+            raise AutoBaselineFailed('缺少本次标准尖采样，请确认两路相机画面')
         try:
             return self.current.clearance.minimum(self.cfg.cone_agreement_mm)
         except ValueError as exc:
             raise AutoBaselineFailed(f'{exc}，请检查两路标准尖视野和识别状态') from exc
 
+    def set_guard_jacobians(self, matrices):
+        for name in VIEWS:
+            observable_jacobian(matrices[name], name)
+        self.guard_jacobians = matrices
+        if self.current is not None and self.current.clearance is not None:
+            self.current = replace(self.current, clearance=self.current.clearance.reproject(self.mm_per_px, matrices))
+
     def constrain_z(self, target, *, center=False, clip_upper=False):
         current = self.current
         z = current.xyz[2]
         want = float(target[2])
+        self.guard_target_z = want
         clearance = self.cone_gap()
         if clearance is not None:
-            floor = z + self.cfg.min_clearance_mm - clearance
+            threshold = self.cfg.min_clearance_mm
+            if current.clearance.mode == SCALE_MODE:
+                threshold += self.cfg.safety_margin_fallback_mm
+            floor = z + threshold - clearance
+            self.guard_predicted_mm = clearance + min(want, float(np.float32(want))) - z
             if min(want, float(np.float32(want))) < floor - 1e-9:
                 if center and want < z and floor <= z:
                     allowed = min(z, self.wire_inside(floor, lower=True))
@@ -150,7 +167,7 @@ class AutoSearch:
                     want = allowed
                 else:
                     raise AutoBaselineFailed(f'预测标准尖间隙 {clearance + want - z:.3f}mm 低于 '
-                                             f'{self.cfg.min_clearance_mm:g}mm，请抬高工具或检查标准尖')
+                                             f'{threshold:g}mm（{current.clearance.mode}），请抬高工具或检查标准尖')
         if want > z:
             ceilings = []
             for name in VIEWS:
@@ -171,6 +188,8 @@ class AutoSearch:
                     want = allowed
                 else:
                     raise AutoBaselineFailed('目标 Z 超出两路相机上边缘允许范围，请调整针尖起始位置')
+        if clearance is not None:
+            self.guard_predicted_mm = clearance + min(want, float(np.float32(want))) - z
         return axis_point(target, 2, want)
 
     @staticmethod
@@ -223,6 +242,45 @@ class AutoSearch:
         if distance > self.cfg.z_limit_mm + 1e-8:
             raise AutoBaselineFailed(f'Z 居中累计行程超过 {self.cfg.z_limit_mm:g}mm，请先将针尖点动到主相机画面中央')
 
+    def measure_guard_jacobians(self, first, z_probe):
+        # One Z displacement supplies only the Z column. Without a measured
+        # prior calibration, obtain two independent lateral displacements while
+        # the scale-mode guards still apply. Keep the elevated probe height.
+        if self.guard_jacobians:
+            delta = np.subtract(z_probe.xyz, first.xyz)
+            matrices = {}
+            for name, saved in self.guard_jacobians.items():
+                matrix = np.array(saved, dtype=float)
+                uv_delta = np.subtract(z_probe.views[name]['uv'], first.views[name]['uv'])
+                matrix[:, 2] = (uv_delta - matrix[:, :2] @ delta[:2]) / delta[2]
+                matrices[name] = matrix
+        else:
+            samples = [z_probe]
+            for axis in (0, 1):
+                lo, hi = self.travel[axis]
+                start = z_probe.xyz[axis]
+                step = min(self.cfg.z_probe_mm, self.cfg.xy_hard_limit_mm / 2)
+                direction = 1 if hi - start >= start - lo else -1
+                target = axis_point(z_probe.xyz, axis, start + direction * step)
+                sample = yield from self.move(target)
+                self.require_detection(sample, '标准尖雅可比横向探测')
+                if not self.at_position(sample, target):
+                    raise AutoBaselineFailed('标准尖雅可比横向探测到位超差，请检查 PLC 到位信号')
+                samples.append(sample)
+            try:
+                matrices = {name: fit_view_jacobian([
+                    (np.subtract(sample.xyz, first.xyz), np.subtract(sample.views[name]['uv'], first.views[name]['uv']))
+                    for sample in samples]).jacobian for name in VIEWS}
+            except GuardError as exc:
+                raise AutoBaselineFailed('标准尖雅可比探测位移不足，请重新建立') from exc
+        try:
+            self.set_guard_jacobians(matrices)
+        except ValueError as exc:
+            raise AutoBaselineFailed(str(exc)) from exc
+        if self.current.xyz[:2] != first.xyz[:2]:
+            return (yield from self.move((*first.xyz[:2], z_probe.xyz[2])))
+        return self.current
+
     def center_z(self, first):
         self.stage = 'z_center'
         probe = yield from self.move_center_z(first, axis_point(first.xyz, 2, first.xyz[2] + self.cfg.z_probe_mm))
@@ -237,6 +295,9 @@ class AutoSearch:
                         'dv_dz_by_view': self.vertical_slopes, 'delta_uv': {n: [b-a for a, b in zip(first.views[n]['uv'], probe.views[n]['uv'])]
                                      for n in VIEWS}}
         current = probe
+        if self.cfg.ref_cone_guard == 'required' and abs(displacement) > self.cfg.arrival_tol_mm:
+            current = yield from self.measure_guard_jacobians(first, probe)
+            self.require_detection(current, '标准尖雅可比探测回位')
         if abs(displacement) <= self.cfg.arrival_tol_mm and self.z_constraints:
             return current
         for iteration in range(self.cfg.z_center_iterations + 1):
@@ -469,5 +530,11 @@ class AutoSearch:
         if not self.accepted(returned, threshold):
             raise AutoBaselineFailed('雅可比探测后返回最佳点时清晰度下降，请检查模组重复定位和镜头对焦')
         self.fit_jacobians(best, probe, returned)
+        if self.cfg.ref_cone_guard == 'required':
+            try:
+                self.set_guard_jacobians({name: self.jacobian[name]['matrix'] for name in VIEWS})
+            except ValueError as exc:
+                raise AutoBaselineFailed(str(exc)) from exc
+            self.constrain_z(returned.xyz)
         self.best, self.grade = returned, grade
         self.stage = 'wait_confirm'

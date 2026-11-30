@@ -39,6 +39,9 @@ class AutoBaselinePanel:
         self.progress = app.label(header, fg='#475569')
         self.progress.grid(row=1, column=0, sticky='ew', pady=(4, 0))
 
+        self.clearance = app.label(header, fg='#9a4a09')
+        self.clearance.grid(row=2, column=0, sticky='ew', pady=(4, 0))
+
         self.pictures = {}
         self.plots = {}
         self.metrics = {}
@@ -104,6 +107,14 @@ class AutoBaselinePanel:
         if active and message and not state.get('abort_requested'):
             progress += f'    |    {message}'
         self.progress.config(text=progress)
+        clearance = state.get('cone_clearance') or {}
+        if clearance:
+            gaps = [(clearance.get(name) or {}).get('mm') for name in LABELS]
+            front, side = (f'{gap:.2f}' if gap is not None else '—' for gap in gaps)
+            self.clearance.config(text=f'与标准尖间隙  正面 {front} / 侧面 {side} mm（{clearance["mode"]}）')
+            self.clearance.grid()
+        else:
+            self.clearance.grid_remove()
         color_bg, color_fg, badge = ACCENTS.get(state.get('outcome'), RUNNING)
         if state.get('saved'):
             badge += '  ·  已保存'

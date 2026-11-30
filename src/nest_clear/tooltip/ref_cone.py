@@ -11,7 +11,7 @@ import numpy as np
 @dataclass(frozen=True)
 class RefConeConfig:
     # (left, top, right, bottom), exclusive right/bottom. Bottom must cut the cone.
-    # By default use the lower 45% of the image, across its full width.
+    # By default use the lower 65% of the image, across its full width.
     roi: tuple[int, int, int, int] | None = None
     # Subtract the silhouette from a local bright envelope of this radius.
     background_radius_px: int = 25
@@ -184,7 +184,7 @@ class RefConeDetector:
             raise ValueError('需要非空 uint8 灰度图')
         h, w = gray.shape
         cfg = self.config
-        x0, y0, x1, y1 = cfg.roi or (0, int(h * .55), w, h)
+        x0, y0, x1, y1 = cfg.roi or (0, int(h * .35), w, h)
         if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
             raise ValueError('标准尖 ROI 超出图像或为空')
         crop = gray[y0:y1, x0:x1]

@@ -4,6 +4,8 @@ from time import perf_counter
 import cv2
 import numpy as np
 
+from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX, TRIDENT_MIN_TIP_CONTRAST
+
 DETECTOR_VERSION = "trident-3"
 
 
@@ -11,10 +13,10 @@ DETECTOR_VERSION = "trident-3"
 class TridentConfig:
     x_range: tuple[int, int] | None = None
     min_height: int = 100
-    max_axis_rms_px: float = 0.7
+    max_axis_rms_px: float = TRIDENT_MAX_AXIS_RMS_PX
     # 逐行曝光时运动会造成明显畸变；与精定位门限分别配置。
     max_distortion_axis_rms_px: float = 2.0
-    min_tip_contrast: float = 40.0
+    min_tip_contrast: float = TRIDENT_MIN_TIP_CONTRAST
     max_sequence_std_px: float = 0.1
 
 @dataclass

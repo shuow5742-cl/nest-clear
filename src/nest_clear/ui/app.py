@@ -15,6 +15,7 @@ from tkinter import font as tkfont, ttk, messagebox
 
 from PIL import Image, ImageGrab, ImageTk
 
+from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.baseline.tip_display import HOLD_FG, HOLD_TEXT, active_hold, hold_image_path, hold_state_path
 from nest_clear.depthcal.exposure import validate_depthcal_exposure
 from nest_clear.paths import live_image_file, main_alive_file, main_status_file, supervisor_state_file, ui_command_file, tooltip_preview_file
@@ -914,7 +915,7 @@ class App:
             focus_bar.columnconfigure(1, weight=1)
             focus_badge = label(focus_bar, '未检出', bg='#e2e8f0', fg='#475569', font=(small[0], 10, 'bold'), padx=6)
             focus_badge.grid(row=0, column=0, sticky='w', padx=(0, 6))
-            focus_summary = label(focus_bar, '清晰度 —%（相对本次峰值）· 边缘 — px（— µm）· 对比度 — · 轴残差 — px（门限 0.7）· 未检出', bg='#f1f5f9', fg='#475569', width=1)
+            focus_summary = label(focus_bar, f'清晰度 —%（相对本次峰值）· 边缘 — px（— µm）· 对比度 — · 轴残差 — px（门限 {TRIDENT_MAX_AXIS_RMS_PX:g}）· 未检出', bg='#f1f5f9', fg='#475569', width=1)
             focus_summary.grid(row=0, column=1, sticky='ew')
             focus_graph = tk.Canvas(focus_bar, width=96, height=16, bg='#f1f5f9', highlightthickness=0)
             focus_graph.grid(row=0, column=2, sticky='e', padx=(4, 0))
