@@ -106,7 +106,13 @@ def test_tilted_planes_center_z_and_converge(angle):
     assert math.dist(search.best.xyz, (0, 0, 0)) < .05
     assert search.origin[2] == pytest.approx(0, abs=.001)
     assert search.z_probe['delta_uv']['side'][1] == pytest.approx(14.8)
-    assert search.rounds[-1]['intersection_delta_mm'] < .02
+    assert search.rounds[-1]['passed'] is True
+    assert '合格→结束' in search.rounds[-1]['verify_reason']
+    if angle == 0:
+        assert len(search.rounds) == 1
+    else:
+        assert len(search.rounds) == 2
+        assert '不合格→下一轮' in search.rounds[0]['verify_reason']
     assert search.grade == 'pass'
     assert all(np.allclose(search.jacobian[name]['matrix'], J[name]) for name in VIEWS)
 
@@ -205,7 +211,8 @@ def test_search_finds_intersection_from_rendered_frames(angle, monkeypatch):
     search = drive_search(model, start=(*START[:2], 1.5), config=cfg, sample=render_position)
     assert math.dist(search.best.xyz, (0, 0, 0)) < .05
     assert search.grade == 'pass'
-    assert search.rounds[-1]['intersection_delta_mm'] < .02
+    assert search.rounds[-1]['passed'] is True
+    assert '合格→结束' in search.rounds[-1]['verify_reason']
 
 
 class MemoryRegisters:
@@ -799,7 +806,10 @@ def test_focus_axis_config_and_cross_axis_isolation():
     assert search.peaks['side']['stage'] == 'scan_x' and search.peaks['side']['axis'] == 'x'
     assert search.peaks['front']['value'] < 5.0 and search.peaks['side']['value'] < 5.0
     assert search.scans[0]['samples'] == 16
-    assert search.scans[2]['samples'] == 17
+    r2_scan = search.scans[2]
+    assert r2_scan['samples'] >= 17
+    r2_half = (r2_scan['range'][1] - r2_scan['range'][0]) / 2
+    assert r2_half >= 0.75 * search.dof_widths['front'] - 1e-6
     with pytest.raises(ValueError, match='景深方向'):
         next(search.scan((0.0, 0.0, 0.0), 0, 'front'))
 
@@ -909,3 +919,136 @@ def test_replay_autobase5_trace_picks_focus_axis_and_passes_round3_verify():
     assert verify_r3['accepted'] is True
     assert verify_r3['views']['front']['ratio'] == pytest.approx(164.12 / 164.60, abs=0.005)
     assert verify_r3['views']['side']['ratio'] >= cfg.pass_ratio
+
+
+def test_replay_autobase8_passes_at_round1_verify():
+    """T115 现场回放：20261130_autobase8 第 1 轮验证（step 40）两路 ≥ 90% 立即判合格结束，不进第 2 轮。"""
+    trace_path = Path('/home/shuow/nest-clear-field/20261130_autobase8/auto_trace.csv')
+    if not trace_path.is_file():
+        pytest.skip(f'现场回放日志不存在：{trace_path}')
+    with trace_path.open(encoding='utf-8') as stream:
+        rows = list(csv.DictReader(stream))
+
+    def to_sample(row):
+        xyz = (float(row['actual_x']), float(row['actual_y']), float(row['actual_z']))
+        return Sample(xyz, {
+            'front': {
+                'uv': [float(row['front_u']), float(row['front_v'])],
+                'edge': float(row['front_edge']),
+                'focus': float(row['front_focus']),
+                'size': [1920, 1080],
+                'identified_frames': int(row['front_identified_frames']),
+                'measured_frames': int(row['front_measured_frames']),
+                'reasons': [],
+            },
+            'side': {
+                'uv': [float(row['side_u']), float(row['side_v'])],
+                'edge': float(row['side_edge']),
+                'focus': float(row['side_focus']),
+                'size': [1920, 1080],
+                'identified_frames': int(row['side_identified_frames']),
+                'measured_frames': int(row['side_measured_frames']),
+                'reasons': [],
+            },
+        })
+
+    # 跳过仅在 ref_cone_guard='required' 模式下执行的标准尖雅可比横向探测（step 3/4/5）。
+    replay_rows = [r for r in rows if int(r['step']) in (1, 2) or 6 <= int(r['step']) <= 40]
+    cfg = AutoBaselineConfig(ref_cone_guard='off')
+    search = AutoSearch(cfg, ((-30, 30), (200, 250), (-50, 0)))
+    target = None
+    for row in replay_rows:
+        target = search.step(to_sample(row))
+        if row['step'] == '40':
+            break
+
+    # 第 1 轮验证（step 40）两路比值均 ≥ 0.90 且边缘宽度合格，立即判合格结束并进入雅可比 Z 探测。
+    assert search.stage == 'jacobian'
+    assert len(search.rounds) == 1
+    r1 = search.rounds[0]
+    assert r1['passed'] is True
+    assert r1['verify_reason'] == '合格→结束'
+    assert r1['ratios']['front'] >= cfg.pass_ratio
+    assert r1['ratios']['side'] >= cfg.pass_ratio
+    assert search.last_verify['passed'] is True
+    assert search.last_verify['reason'] == '合格→结束'
+    # 实测景深宽度（FWHM）已从第 1 轮拟合抛物线估计，后续轮细扫半宽满足 ≥ 0.75×FWHM。
+    assert search.dof_widths['front'] > 1.0
+    assert search.dof_widths['side'] > 1.0
+    assert search.fine_scan_half_mm('side') >= 0.75 * search.dof_widths['side'] - 1e-9
+
+    # 补全雅可比 Z 探测与回位，验证第 1 轮直接合格后雅可比拟合也能顺利完成。
+    best_row = replay_rows[-1]
+    best_sample = to_sample(best_row)
+    assert target is not None
+    dz = target[2] - best_sample.xyz[2]
+    probe_views = {}
+    for name in VIEWS:
+        v = dict(best_sample.views[name])
+        slope = search.vertical_slopes[name]
+        v['uv'] = [v['uv'][0], v['uv'][1] + slope * dz]
+        probe_views[name] = v
+    return_target = search.step(Sample(target, probe_views))
+    assert return_target is not None
+    done_target = search.step(replace(best_sample, xyz=return_target))
+    assert done_target is None
+    assert search.stage == 'wait_confirm'
+    assert search.grade == 'pass'
+    assert set(search.jacobian) == set(VIEWS)
+
+
+def test_round2_flat_top_reuses_previous_peak_and_logs(caplog):
+    """T115 合成：第 2 轮细扫处于平顶区找不到峰时不判失败，沿用上一轮峰继续验证，且细扫半宽 ≥ 0.75×FWHM。"""
+    caplog.set_level('INFO', logger='nest_clear.baseline.auto_search')
+    model = FocusPlanes(15)
+    # 强制第 1 轮验证不通过（angle=15），且第 2 轮 scan_x 返回平顶噪声曲线（无明显峰）
+    flat_values = [154.45, 159.0, 163.82, 159.82, 164.45, 165.64, 171.36, 169.54,
+                   167.09, 160.43, 174.91, 169.82, 175.45, 167.54, 164.18, 151.91, 155.91]
+    flat_idx = {'n': 0}
+
+    def sample(search, xyz):
+        s = model.sample(xyz)
+        if search.round == 2 and search.stage == 'scan_x':
+            val = flat_values[flat_idx['n'] % len(flat_values)]
+            flat_idx['n'] += 1
+            # 交替振荡/平顶：fit_peak 返回 (None, 0)
+            s.views['side']['focus'] = 1.0 + (0.002 if flat_idx['n'] % 2 == 0 else -0.002)
+        return s
+
+    search = drive_search(model, config=SIM_CONFIG, sample=sample)
+    assert search.grade == 'pass'
+    assert len(search.rounds) == 2
+    assert '不合格→下一轮' in search.rounds[0]['verify_reason']
+    assert search.rounds[1]['passed'] is True
+    assert search.rounds[1]['verify_reason'] == '合格→结束'
+    r2_side_scans = [sc for sc in search.scans if sc['round'] == 2 and sc['view'] == 'side']
+    assert r2_side_scans
+    r2_side = r2_side_scans[-1]
+    assert r2_side.get('flat_top') is True
+    assert '平顶，沿用上一轮峰' in r2_side.get('note', '')
+    assert search.peaks['side']['round'] == 1
+    # 细扫半宽不得小于 0.75×第 1 轮拟合半高宽
+    assert search.fine_scan_half_mm('side') >= 0.75 * search.dof_widths['side'] - 1e-9
+    # 日志包含“平顶，沿用上一轮峰”
+    assert any('平顶，沿用上一轮峰' in rec.getMessage() for rec in caplog.records)
+
+    # 无法估计景深宽度时，细扫半宽兜底 1.0mm
+    fresh = AutoSearch(SIM_CONFIG, TRAVEL)
+    assert fresh.fine_scan_half_mm('front') == pytest.approx(1.0)
+    assert fresh.fine_scan_half_mm('side') == pytest.approx(1.0)
+
+
+def test_round1_no_peak_still_fails_with_131():
+    """T115 合成：只有第 1 轮（大范围扫描）找不到可拟合峰时仍报 AutoBaselineFailed（PLC 回 131）。"""
+    model = FocusPlanes(0)
+    idx = {'n': 0}
+
+    def sample(search, xyz):
+        s = model.sample(xyz)
+        if search.round == 1 and search.stage == 'scan_x':
+            idx['n'] += 1
+            s.views['side']['focus'] = 1.0 + (0.002 if idx['n'] % 2 == 0 else -0.002)
+        return s
+
+    with pytest.raises(AutoBaselineFailed, match='侧面找不到可拟合的清晰度峰'):
+        drive_search(model, start=(0, 0, 0), config=SIM_CONFIG, sample=sample)

@@ -1,6 +1,7 @@
 """PLC 逐点推进的对刀基准搜索。拟合只使用采样时的实际模组坐标。"""
 
 from dataclasses import dataclass, replace
+import logging
 import math
 
 import numpy as np
@@ -15,6 +16,8 @@ from nest_clear.tooltip.ref_cone_gap import (
     OnlineJacobianEstimator,
     observable_jacobian,
 )
+
+logger = logging.getLogger(__name__)
 
 VIEWS = ('front', 'side')
 AXIS_INDEX = {'x': 0, 'y': 1}
@@ -77,6 +80,21 @@ def fit_peak(points, count):
             'center': center, 'coefficients': [a, b, c], 'points': points[start:stop]}, 0
 
 
+def estimate_peak_fwhm(peak):
+    """根据拟合抛物线估计半高宽（FWHM，mm）；无法估计时返回 None。"""
+    if not peak:
+        return None
+    coeffs = peak.get('coefficients')
+    value = peak.get('value')
+    if not coeffs or len(coeffs) != 3 or value is None or value <= 0:
+        return None
+    a = float(coeffs[0])
+    if a >= 0 or not math.isfinite(a):
+        return None
+    fwhm = math.sqrt(-2.0 * float(value) / a)
+    return fwhm if math.isfinite(fwhm) and fwhm > 0 else None
+
+
 def _missing_tip_details(sample, names=VIEWS):
     """格式化未识别到可靠针尖的相机及多帧成功数说明。"""
     parts = []
@@ -117,6 +135,7 @@ class AutoSearch:
         self.z_travel_mm = 0.0
         self.peak_samples = {name: [] for name in VIEWS}
         self.peaks = {}
+        self.dof_widths = {}
         self.scans = []
         self.rounds = []
         self.curves = {}
@@ -125,6 +144,7 @@ class AutoSearch:
         self.grade = None
         self.jacobian = {}
         self.last_verify = None
+        self.last_scan_event = None
         self.verifications = []
         self.generator = self.search()
         self.target = next(self.generator)
@@ -140,6 +160,7 @@ class AutoSearch:
         self.guard_evaluation = None
         self.guard_error_kind = ''
         self.last_verify = None
+        self.last_scan_event = None
         sample = self.update_guard_jacobians(sample)
         self.current = sample
         try:
@@ -454,12 +475,48 @@ class AutoSearch:
                     self.curves[name].append([sample.xyz[axis], focus])
         return rows
 
+    def fine_scan_half_mm(self, name):
+        """后续轮细扫半宽不得小于 0.75×实测景深宽度（第 1 轮拟合半高宽；估计不到时用 1.0mm）。"""
+        dof_width = self.dof_widths.get(name)
+        min_half = 0.75 * dof_width if dof_width is not None else 1.0
+        return max(self.cfg.next_half_mm, min_half)
+
+    def _reuse_previous_peak(self, info, name, label, detail=''):
+        prev_peak = self.peaks[name]
+        prev_point = self.peak_samples[name][-1]
+        note = f'{label}细扫平顶，沿用上一轮峰'
+        if detail:
+            note = f'{note}（{detail}）'
+        info.update(
+            flat_top=True,
+            reused_peak=dict(prev_peak),
+            point=prev_point,
+            note=note,
+        )
+        self.last_scan_event = {
+            'round': int(self.round),
+            'view': name,
+            'stage': self.stage,
+            'axis': info['axis'],
+            'flat_top': True,
+            'peak_position_mm': float(prev_peak['position']),
+            'peak_value': float(prev_peak['value']),
+            'reused_from_round': int(prev_peak['round']),
+            'reason': note,
+        }
+        logger.info(
+            '自动对刀细扫 round=%s stage=%s view=%s %s（峰位=%.3fmm 峰值=%.2f 来源=round#%s）',
+            self.round, self.stage, name, note,
+            prev_peak['position'], prev_peak['value'], prev_peak['round'],
+        )
+        return prev_point
+
     def scan(self, center, axis, name):
         expected_axis = self.focus_axis_index(name)
         if axis != expected_axis:
             raise ValueError(f'{name} 参考峰必须来自其景深方向 {self.focus_axis_name(name)}，不能来自 {AXIS_NAME[axis]}')
         self.stage = 'scan_y' if axis == 1 else 'scan_x'
-        half = self.cfg.first_half_mm if self.round == 1 else self.cfg.next_half_mm
+        half = self.cfg.first_half_mm if self.round == 1 else self.fine_scan_half_mm(name)
         step = self.cfg.first_step_mm if self.round == 1 else self.cfg.next_step_mm
         center = self.scan_anchor(center, axis, name)
         low_limit, high_limit = self.axis_bounds(center, axis)
@@ -490,17 +547,26 @@ class AutoSearch:
                     fit_rows = sorted((s.xyz for s in complete), key=lambda p: p[axis])
                     point = tuple(float(np.interp(peak['position'], [p[axis] for p in fit_rows],
                                                   [p[i] for p in fit_rows])) for i in range(3))
+                    fwhm = estimate_peak_fwhm(peak)
+                    if self.round == 1 and fwhm is not None:
+                        self.dof_widths[name] = fwhm
                     peak_record = {**peak, 'round': self.round, 'stage': self.stage,
                                    'axis': AXIS_NAME[axis], 'attempt': attempt}
+                    if fwhm is not None:
+                        peak_record['fwhm_mm'] = fwhm
                     info.update(peak=peak_record, point=point)
                     self.peaks[name] = peak_record
                     self.peak_samples[name].append(point)
                     return point
                 if not direction:
+                    if self.round > 1 and name in self.peaks and self.peak_samples[name]:
+                        return self._reuse_previous_peak(info, name, label, '曲线平坦或噪声起伏无明显峰')
                     raise AutoBaselineFailed(f'{label}找不到可拟合的清晰度峰，请检查镜头对焦和背光')
                 endpoint = lo if direction < 0 else hi
                 end = max(low_limit, endpoint - self.cfg.extension_mm) if direction < 0 else min(high_limit, endpoint + self.cfg.extension_mm)
                 if extended or abs(endpoint - end) < 1e-8:
+                    if self.round > 1 and name in self.peaks and self.peak_samples[name]:
+                        return self._reuse_previous_peak(info, name, label, '延伸后仍在平顶/边缘')
                     limit = low_limit if direction < 0 else high_limit
                     suffix = '，已到 XY 搜索范围或行程边界' if abs(end - limit) < 1e-8 else ''
                     if extended:
@@ -597,7 +663,7 @@ class AutoSearch:
             'threshold': float(threshold),
             'accepted': accepted,
             'passed': accepted if passed is None else bool(passed),
-            'reason': reason or ('合格' if accepted else self.focus_failure(sample, threshold)),
+            'reason': reason or ('合格→结束' if accepted else f'不合格：{self.focus_failure(sample, threshold)}'),
             'intersection_delta_mm': float(delta) if delta is not None else None,
             'views': views,
         }
@@ -628,15 +694,15 @@ class AutoSearch:
             self.rounds.append(record)
             validation = yield from self.approach(target, 'verify')
             accepted = self.accepted(validation, self.cfg.pass_ratio)
-            converged = (delta is not None and delta < self.cfg.convergence_mm) or self.round == self.cfg.max_rounds
-            passed = accepted and converged
-            if not accepted:
-                reason = self.focus_failure(validation, self.cfg.pass_ratio)
-            elif not converged:
-                reason = ('首次求交点，继续下一轮收敛' if delta is None
-                          else f'交点变化 {delta:.3f}mm ≥ {self.cfg.convergence_mm:g}mm，继续下一轮')
+            passed = accepted
+            if passed:
+                reason = '合格→结束'
             else:
-                reason = '合格'
+                detail = self.focus_failure(validation, self.cfg.pass_ratio)
+                if self.round < self.cfg.max_rounds:
+                    reason = f'不合格→下一轮：{detail}'
+                else:
+                    reason = f'不合格→已达最大轮次（{self.cfg.max_rounds}），尝试降级：{detail}'
             verify_record = self.evaluate_verify(
                 validation, 'verify', self.cfg.pass_ratio, target=target, delta=delta, passed=passed, reason=reason,
             )
@@ -667,17 +733,32 @@ class AutoSearch:
         return best, 'low'
 
     def fit_jacobians(self, best, probe, returned):
-        local = [s for s in self.samples if s.detected and math.dist(s.xyz, best.xyz) <= self.cfg.jacobian_radius_mm + 1e-8
-                 and abs(s.xyz[2] - best.xyz[2]) <= self.cfg.arrival_tol_mm]
-        local.append(probe)
-        for name in VIEWS:
+        radii = [self.cfg.jacobian_radius_mm]
+        fallback_radius = max(self.cfg.jacobian_radius_mm, self.cfg.approach_mm) + 0.05
+        if fallback_radius > radii[0] + 1e-8:
+            radii.append(fallback_radius)
+        if 0.5 > radii[-1] + 1e-8:
+            radii.append(0.5)
+        last_exc = None
+        for radius in radii:
+            local = [s for s in self.samples if s.detected and math.dist(s.xyz, best.xyz) <= radius + 1e-8
+                     and abs(s.xyz[2] - best.xyz[2]) <= self.cfg.arrival_tol_mm]
+            local.append(probe)
+            fitted = {}
             try:
-                fit = fit_view_jacobian([(np.subtract(s.xyz, returned.xyz), np.subtract(s.views[name]['uv'], returned.views[name]['uv']))
-                                         for s in local])
+                for name in VIEWS:
+                    fit = fit_view_jacobian([
+                        (np.subtract(s.xyz, returned.xyz), np.subtract(s.views[name]['uv'], returned.views[name]['uv']))
+                        for s in local
+                    ])
+                    fitted[name] = {'matrix': fit.jacobian.tolist(), 'rms_px': fit.rms_px,
+                                    'condition': fit.condition_number, 'samples_xyz': [s.xyz for s in local]}
             except GuardError as exc:
-                raise AutoBaselineFailed('最佳点附近的样本不足以拟合雅可比，请调整针尖位置后重新建立') from exc
-            self.jacobian[name] = {'matrix': fit.jacobian.tolist(), 'rms_px': fit.rms_px,
-                                   'condition': fit.condition_number, 'samples_xyz': [s.xyz for s in local]}
+                last_exc = exc
+                continue
+            self.jacobian.update(fitted)
+            return
+        raise AutoBaselineFailed('最佳点附近的样本不足以拟合雅可比，请调整针尖位置后重新建立') from last_exc
 
     def search(self):
         first = yield None

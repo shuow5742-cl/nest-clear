@@ -429,7 +429,7 @@ class AutoBaseline(DeviceSampling):
             f"各轴差 {[round(d, 4) for d in pos_diffs]} mm，"
             f"允差 {final_tol:g} mm（{format_settle_diagnostic(self.arrival)}）"
         )
-        verify_reason = '合格'
+        verify_reason = '合格→结束'
         if not pos_ok:
             verify_reason = f'130 复测时工具已偏离最佳点：{pos_detail}'
         elif not px_ok:
@@ -540,6 +540,8 @@ class AutoBaseline(DeviceSampling):
                 return self.reply(111 if session.tool == 1 else 121)
             with timed(timings, 'guard_s' if guarded else 'search_s'):
                 target = search.step(sample)
+            if search.last_scan_event is not None:
+                session.event('scan_flat_top', task_id=task, step=search.moves, **search.last_scan_event)
             if search.last_verify is not None:
                 self.record_verify(task, search.last_verify)
             sample = search.current

@@ -169,10 +169,11 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         camera.cone_rows = physical_cone_rows(950)
         start = (STATION_ORIGIN[0] - 0.5, STATION_ORIGIN[1] + 0.4, STATION_ORIGIN[2] + 1.0)
         p0 = run_plc_search((request, registers, camera, batch, events, config), 1, start=start)
-        assert math.dist(p0, STATION_ORIGIN) < 0.08
+        assert math.dist(p0, STATION_ORIGIN) < 0.20
         assert request(130, p0) == 130
         saved = load_baseline(Path(config.tool_calibration.directory) / "tool1_baseline.yaml")
-        assert math.dist(saved.p0, STATION_ORIGIN) < 0.08
+        assert math.dist(saved.p0, STATION_ORIGIN) < 0.20
+        assert all(v.focus_percent >= 90.0 for v in saved.views)
 
         # 2) Z 向下仍被标准尖守卫拦截（工具 2 尚未测雅可比走比例尺模式 0.65mm 门限，回 131 且不写目标寄存器）
         camera.cone_rows = physical_cone_rows(497)
