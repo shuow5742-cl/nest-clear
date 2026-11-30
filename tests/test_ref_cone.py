@@ -117,21 +117,37 @@ def test_jacobian_observable_subblock_removes_lateral_motion(view, column):
     assert not measure_gap(tip, cone, 1/72, view=view, jacobian=j).ok
 
 
-def test_guard_rejects_contact_on_the_middle_frame():
+def test_guard_aggregates_tip_and_cone_across_frames():
     from nest_clear.baseline.ref_cone_guard import measure_ref_cone
 
     open_image, _, _ = make_scene(20, .6)
     touching_image, _, _ = make_scene(-2, .6)
-    cameras = {'front': [open_image, touching_image, open_image], 'side': [open_image] * 3}
-    tips = {
-        'front': {'guard_uvs': [(252., 208.4), (252., 230.4), (252., 208.4)]},
-        'side': {'guard_uvs': [(252., 208.4)] * 3},
+
+    # 5 帧中仅有 1 帧异常（第 3 帧或第 5 帧），不误拦，仍按多帧汇总结果通过
+    cameras_single_glitch = {'front': [open_image, open_image, touching_image, open_image, open_image], 'side': [open_image] * 5}
+    tips_single_glitch = {
+        'front': {'uv': [252.0, 208.4], 'identified_frames': 4, 'frame_uvs': [[252., 208.4]] * 4 + [None]},
+        'side': {'uv': [252.0, 208.4], 'identified_frames': 5, 'frame_uvs': [[252., 208.4]] * 5},
     }
-    result = measure_ref_cone(cameras, tips, {'front': .0135, 'side': .0135})
-    assert result.front.cone.ok and result.front.mm is None
-    assert result.side.mm == pytest.approx(.27, abs=.005)
+    ok_result = measure_ref_cone(cameras_single_glitch, tips_single_glitch, {'front': .0135, 'side': .0135})
+    assert ok_result.front.cone.ok and ok_result.front.mm == pytest.approx(.27, abs=.005)
+    assert ok_result.side.mm == pytest.approx(.27, abs=.005)
+
+    # 3/5 帧相连则拦截并报告原因
+    cameras_touching = {'front': [open_image, touching_image, touching_image, touching_image, open_image], 'side': [open_image] * 5}
+    bad_result = measure_ref_cone(cameras_touching, tips_single_glitch, {'front': .0135, 'side': .0135})
+    assert bad_result.front.cone.ok and bad_result.front.mm is None
     with pytest.raises(ValueError, match='相连'):
-        result.minimum(.05)
+        bad_result.minimum(.05)
+
+    # 仅 2/5 帧针尖成功时，守卫返回包含成功帧数的原因
+    tips_2_of_5 = {
+        'front': {'uv': None, 'identified_frames': 2, 'frame_uvs': [[252., 208.4], [252., 208.4], None, None, None]},
+        'side': {'uv': [252.0, 208.4], 'identified_frames': 5, 'frame_uvs': [[252., 208.4]] * 5},
+    }
+    insufficient = measure_ref_cone({'front': [open_image] * 5, 'side': [open_image] * 5}, tips_2_of_5, {'front': .0135, 'side': .0135})
+    assert insufficient.front.mm is None
+    assert '未识别到可靠针尖' in insufficient.front.reason and '2/5' in insufficient.front.reason
 
 
 def test_platform_highest_preserves_wide_bump_and_rejects_single_column():

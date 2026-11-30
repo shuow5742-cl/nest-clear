@@ -95,7 +95,15 @@ class MainStatus:
                 d['tooltip'].update(row)
                 if e in ('tooltip_detect','tooltip_offset','tooltip_reliability'): d['tooltip'].setdefault('history', []).append(dict(row))
             now = time.monotonic()
-            if now - self.last >= .2 or (e == 'request' and row.get('plc_tool_id') is not None):
+            urgent = (
+                (e == 'request' and row.get('plc_tool_id') is not None)
+                or (e == 'mode_change' and row.get('mode') == '对刀基准自动建立中')
+                or (e == 'auto_baseline_state' and row.get('phase') in ('prepare', 'failed', 'saved'))
+            )
+            if now - self.last >= .2 or urgent:
+                if self.timer is not None:
+                    self.timer.cancel()
+                    self.timer = None
                 self.write(); self.last = now
             elif self.timer is None:
                 self.timer = threading.Timer(.2 - (now - self.last), self.flush)

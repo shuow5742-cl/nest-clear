@@ -1,7 +1,9 @@
 """Measure both cameras on the same capture used for each PLC move decision."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
+
+import numpy as np
 
 from nest_clear.tooltip.ref_cone import RefConeDetector, RefConeResult
 from nest_clear.tooltip.ref_cone_gap import (
@@ -64,8 +66,49 @@ def _project(cone, uv, scale, view, jacobian):
                    tuple(uv) if uv is not None else None)
 
 
+def _resolve_tip_uv(tip, total_frames, minimum):
+    """获取多帧汇总针尖坐标及识别成功帧数；优先使用与搜索一致的汇总结果 uv。"""
+    if 'uv' in tip:
+        uv = tip['uv']
+        identified = tip.get('identified_frames')
+        if identified is None:
+            frame_uvs = tip.get('frame_uvs') or ()
+            if frame_uvs:
+                identified = sum(1 for item in frame_uvs if item is not None)
+            else:
+                identified = total_frames if uv is not None else 0
+        return (tuple(float(v) for v in uv) if uv is not None else None), int(identified)
+    guard_uvs = tip.get('guard_uvs', ())
+    valid = [p for p in guard_uvs if p is not None]
+    identified = len(valid)
+    if len(guard_uvs) == total_frames and identified >= minimum:
+        return tuple(float(v) for v in np.median(valid, axis=0)), identified
+    return None, identified
+
+
+def _aggregate_cones(cones, minimum):
+    """汇总多帧标准尖检测结果；要求至少半数以上帧有效且间隙可分辨。"""
+    total = len(cones)
+    valid = [c for c in cones if c.ok and c.gap_resolvable and c.point_uv is not None]
+    if len(valid) >= minimum:
+        point_uv = tuple(float(v) for v in np.median([c.point_uv for c in valid], axis=0))
+        med_pts = [c.median_point_uv for c in valid if c.median_point_uv is not None]
+        median_point_uv = tuple(float(v) for v in np.median(med_pts, axis=0)) if med_pts else None
+        rep = min(valid, key=lambda c: math.hypot(c.point_uv[0] - point_uv[0], c.point_uv[1] - point_uv[1]))
+        return replace(rep, point_uv=point_uv, median_point_uv=median_point_uv)
+    invalid = [c for c in cones if not (c.ok and c.gap_resolvable and c.point_uv is not None)]
+    touching = [c for c in invalid if c.ok and not c.gap_resolvable]
+    rep = touching[0] if touching else invalid[0]
+    base_diag = rep.diagnostic or '标准尖识别失败'
+    return replace(
+        rep,
+        gap_resolvable=False,
+        diagnostic=f'{base_diag}（识别成功 {len(valid)}/{total} 帧，要求至少 {minimum}/{total} 帧）',
+    )
+
+
 def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None) -> ConeClearance:
-    """Measure a synchronized tip and cone from each camera's middle frame."""
+    """基于多帧汇总后的针尖与标准尖中位数测量双路竖直间隙。"""
     detector = RefConeDetector()
     gaps = {}
     for name in ('front', 'side'):
@@ -74,10 +117,16 @@ def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None) -> ConeC
         if not len(camera_frames):
             gaps[name] = ConeGap(None, '缺少对刀图像', SCALE_MODE if j is None else JACOBIAN_MODE)
             continue
-        index = len(camera_frames) // 2
-        cone = detector.detect(camera_frames[index])
+        total_frames = len(camera_frames)
+        minimum = total_frames // 2 + 1
+        cone = _aggregate_cones([detector.detect(frame) for frame in camera_frames], minimum)
         tip = tip_detections.get(name, {})
-        guard_uvs = tip.get('guard_uvs', ())
-        uv = guard_uvs[index] if len(guard_uvs) == len(camera_frames) else None
-        gaps[name] = _project(cone, uv, mm_per_px[name], name, j)
+        uv, identified = _resolve_tip_uv(tip, total_frames, minimum)
+        gap = _project(cone, uv, mm_per_px[name], name, j)
+        if cone.ok and cone.gap_resolvable and uv is None:
+            gap = replace(
+                gap,
+                reason=f'未识别到可靠针尖（识别成功 {identified}/{total_frames} 帧，要求至少 {minimum}/{total_frames} 帧）',
+            )
+        gaps[name] = gap
     return ConeClearance(**gaps)

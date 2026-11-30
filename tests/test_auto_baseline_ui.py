@@ -140,6 +140,47 @@ try:
     assert '753.40' in app.tip_readouts['front'].cget('text') and app.tip_readouts['front'].cget('fg') == HOLD_FG
     app.update_tip({'tip_readings': {'front': hit}})
     assert '已识别' in app.tip_readouts['front'].cget('text') and app.tip_readouts['front'].cget('fg') != HOLD_FG
+
+    # 验证收到 100+40905=3 进入准备阶段时：立即切页、显示准备提示、并在准备阶段即展示画面，失败后保留画面
+    app.select_page('主页')
+    prep_state = {
+        'session': 't103-prep',
+        'active': True,
+        'tool': 1,
+        'phase': 'prepare',
+        'stage': '准备',
+        'message': '准备中：关闭预览、打开相机、采图识别…',
+        'steps': 0,
+        'max_moves': 250,
+    }
+    main_path.write_text(json.dumps({'mode': '空闲', 'request_func': 100, 'plc_tool_id': 3, 'auto_baseline': prep_state}))
+    app.refresh()
+    app.root.update_idletasks()
+    assert app.tabs.select() == str(app.baseline)
+    assert panel.frame.winfo_ismapped()
+    assert '准备中：关闭预览、打开相机、采图识别…' in panel.progress.cget('text')
+    for name in ('front', 'side'):
+        path = live_image_file(directory, f'auto_baseline_{name}')
+        Image.new('RGB', (640, 480), 'white').save(path)
+        wait_image(panel.pictures[name], path)
+        assert panel.pictures[name].image is not None
+
+    prep_fail = {
+        **prep_state,
+        'active': False,
+        'phase': 'failed',
+        'stage': '失败',
+        'outcome': 'failed',
+        'reply_code': 131,
+        'message': '正面：未识别到可靠针尖（识别成功 2/5 帧，要求至少 3/5 帧）',
+    }
+    main_path.write_text(json.dumps({'mode': '空闲', 'auto_baseline': prep_fail}))
+    app.refresh()
+    app.root.update_idletasks()
+    assert panel.visible and '2/5' in panel.result.cget('text')
+    for name in ('front', 'side'):
+        panel.pictures[name].poll()
+        assert panel.pictures[name].image is not None
 finally:
     app.root.destroy()
 ''', str(tmp_path)], cwd=root, env={**os.environ, 'PYTHONPATH': str(root / 'src')},

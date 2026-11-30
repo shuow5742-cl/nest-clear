@@ -257,8 +257,12 @@ class MemoryCamera(AsyncRequestWorker):
                 frame = np.full((1080, 1440), 225, np.uint8)
                 view = images.sample.views[n]
                 view['size'] = [1440, 1080]
-                view['guard_uvs'] = [view['uv'] if n != self.missing_tip else None] * payload['frames_per_view']
-                tip_x, tip_y = map(round, view['uv'])
+                if n == self.missing_tip:
+                    view['uv'] = None
+                    view['identified_frames'] = 0
+                    view['measured_frames'] = 0
+                view['guard_uvs'] = [view['uv']] * payload['frames_per_view']
+                tip_x, tip_y = map(round, view['uv']) if view['uv'] is not None else (0, 0)
                 if n != self.missing_tip:
                     cv2.rectangle(frame, (tip_x-35, 0), (tip_x+35, 64), 35, -1)
                     cv2.line(frame, (tip_x, 60), (tip_x, tip_y), 25, 9)
@@ -353,8 +357,11 @@ def test_wire_protocol_confirm_and_compatibility(plc_loop, tool, shift, reply):
     trace = (directory / 'auto_trace.csv').read_text().splitlines()
     assert 'actual_x' in trace[0] and 'side_u' in trace[0] and ',confirm,' in trace[-1]
     history = [json.loads(row) for row in (directory / 'events.jsonl').read_text().splitlines()]
-    assert all(a['event'] == 'request' and b['event'] == 'reply' and a['task_id'] == b['task_id']
-               for a,b in zip(history[::2], history[1::2]))
+    req_rep = [row for row in history if row['event'] in ('request', 'reply')]
+    assert req_rep and all(a['event'] == 'request' and b['event'] == 'reply' and a['task_id'] == b['task_id']
+               for a, b in zip(req_rep[::2], req_rep[1::2]))
+    assert any(row['event'] == 'tip_frames' for row in history)
+    assert (directory / 'prepare_front_01.png').is_file() and (directory / 'prepare_side_05.png').is_file()
     if reply == 131:
         assert path.read_bytes() == old
         assert '像素偏差' in result['failure_reason']
@@ -539,3 +546,119 @@ def test_saved_measured_jacobian_is_available_before_probe(plc_loop):
     target = registers.read_real32_block(40948, 3)
     assert request(100, target) == 100
     assert registers.read_real32_block(40948, 3)[:2] == target[:2]
+
+
+def _render_trident_with_cone(model, name, xyz, *, size=(720, 960), missing_tip=False, cone_y=560):
+    frame = model.render(name, xyz, size=size, missing=missing_tip)
+    if cone_y is not None:
+        h, w = size
+        u = w // 2
+        half = round(8 + (h - 1 - cone_y) * .57)
+        cv2.fillConvexPoly(frame, np.array([(u - 8, cone_y), (u + 8, cone_y), (u + half, h - 1), (u - half, h - 1)]), 35)
+    return frame
+
+
+@pytest.mark.parametrize('failed_indices,expected_reply', [((4,), 100), ((2,), 100), ((2, 3, 4), 131)])
+def test_real_capture_last_or_middle_dropout_continues_while_2_of_5_fails_with_count(
+        tmp_path, failed_indices, expected_reply):
+    """使用真实 FocusCapture + RefConeDetector：4/5（含末帧或中间帧失败）继续，2/5 拦 131 且写明成功帧数。"""
+    raw = load_config('config/nest_clear.yaml')
+    automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001, arrival_timeout_s=.15,
+                        max_rounds=3, ref_cone_guard='required')
+    config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic,
+                                                                 station_z_max_mm=10.0))
+    registers = MemoryRegisters()
+    board = WorldBoard()
+    clock = BTClock(board)
+    events = EventRecorder(tmp_path, run=True)
+    plc = PlcWorker(Handshake(registers, load_contract('config/plc_contract.yaml'), events=events))
+    model = GuardFocusPlanes(15)
+
+    class RealRenderCamera(AsyncRequestWorker):
+        name = 'calib_camera'
+
+        def execute(self, payload):
+            images = CaptureImages()
+            xyz = payload['actual']
+            for view_name in VIEWS:
+                frames = []
+                for idx in range(payload['frames_per_view']):
+                    miss = (view_name == 'front') and (idx in failed_indices)
+                    frames.append(_render_trident_with_cone(model, view_name, xyz, missing_tip=miss))
+                images.frames[view_name] = frames
+                images[view_name] = frames[0]
+            images.camera_settings = {n: {'backend': 'mock'} for n in VIEWS}
+            return images
+
+    clock.attach_worker(plc)
+    clock.attach_worker(RealRenderCamera())
+    batch = build_batch(board, config, [(0., 0., 0.)], RequestTracker(0), events)
+    handle = clock.submit(batch)
+    try:
+        start = (*START[:2], 1.5)
+        registers.write_real32_block(40911, start)
+        registers.writes.clear()
+        registers.words.update({40903: 1, 40904: 100, 40905: 3})
+        deadline = time.monotonic() + 8
+        reply = None
+        while time.monotonic() < deadline:
+            clock.tick_once()
+            if registers.read_u16(40933) == 1 and not events.request_pending:
+                reply = registers.read_u16(40934)
+                break
+            assert handle.result is None
+            time.sleep(.001)
+        assert reply == expected_reply
+        directory, = (events.run_directory / 'baseline').iterdir()
+        for view_name in VIEWS:
+            for idx in range(1, 6):
+                assert (directory / f'prepare_{view_name}_{idx:02}.png').is_file()
+        with (directory / 'auto_trace.csv').open(encoding='utf-8') as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 1 and rows[0]['stage'] == 'prepare'
+        front_frames = json.loads(rows[0]['front_frames'])
+        assert len(front_frames) == 5
+        assert sum(1 for item in front_frames if item['ok']) == 5 - len(failed_indices)
+        assert all(not front_frames[i]['ok'] and front_frames[i]['reason'] for i in failed_indices)
+        session_events = [json.loads(line) for line in (directory / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
+        tip_events = [row for row in session_events if row['event'] == 'tip_frames']
+        assert len(tip_events) == 1 and len(tip_events[0]['views']['front']['frames']) == 5
+        if expected_reply == 100:
+            assert rows[0]['guard_decision'] == '通过'
+            assert events.status.data['mode'] == Mode.AUTO_BASELINE.value
+            clearance = [row for row in session_events if row['event'] == 'ref_cone_clearance'][0]
+            assert clearance['gap']['front']['tip_uv'] is not None
+        else:
+            result = json.loads((directory / 'auto_result.json').read_text(encoding='utf-8'))
+            assert '正面：未识别到可靠针尖' in result['failure_reason']
+            assert '2/5' in result['failure_reason']
+            assert events.status.data['auto_baseline']['message'] == result['failure_reason']
+            from nest_clear.paths import live_image_file
+            for view_name in VIEWS:
+                assert live_image_file(events.directory, f'auto_baseline_{view_name}').is_file()
+    finally:
+        clock.shutdown()
+
+
+def test_non_prepare_failure_archives_failed_step_frames(plc_loop):
+    request, _, camera, batch, events, _ = plc_loop
+    assert request(100, START) == 100
+    session = batch.blackboard.read('auto_baseline_session')
+    target = session.search.target
+    camera.model = FocusPlanes(15)
+    # 触发 Z 居中探测失败（超出视野），验证保存 failed_z_center_*.png
+    camera.error = None
+    orig_execute = camera.execute
+    def fail_tip(payload):
+        images = orig_execute(payload)
+        for n in VIEWS:
+            images.sample.views[n]['uv'] = None
+            images.sample.views[n]['identified_frames'] = 2
+            images.sample.views[n]['total_frames'] = 5
+        return images
+    camera.execute = fail_tip
+    assert request(100, target) == 131
+    assert any(session.directory.glob('failed_*_front_01.png'))
+    assert any(session.directory.glob('failed_*_side_05.png'))
+    result = json.loads((session.directory / 'auto_result.json').read_text(encoding='utf-8'))
+    assert '2/5' in result['failure_reason']

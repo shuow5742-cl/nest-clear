@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from nest_clear.paths import live_image_file
+from nest_clear.record.live import write_live
 from nest_clear.tooltip.factory import make_tip_detector
 from nest_clear.tooltip.focus_metrics import focus_metrics
 
@@ -64,7 +65,19 @@ class FocusCapture:
                 'guard_uvs': [list(map(float, row[4])) if row[4] is not None else None for row in rows],
                 'identified_frames': len(points),
                 'measured_frames': len(measured),
+                'total_frames': len(rows),
                 'reasons': list(dict.fromkeys(row[3] for row in rows if row[3])),
+                'frames': [
+                    {
+                        'index': idx,
+                        'ok': row[0] is not None,
+                        'measured': row[1] is not None,
+                        'reason': row[3],
+                        'uv': list(map(float, row[0])) if row[0] is not None else None,
+                        'edge_width_px': float(row[2]) if row[2] is not None else None,
+                    }
+                    for idx, row in enumerate(rows, 1)
+                ],
             }
         return Sample(xyz, views)
 
@@ -79,6 +92,17 @@ def write_image(path, frame):
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def publish_raw_images(root, images):
+    """在检测与判定完成前立即发布本组采到的原始画面到实时目录。"""
+    for name in VIEWS:
+        frames = getattr(images, 'frames', {}).get(name, ())
+        if not frames:
+            continue
+        frame = frames[len(frames) // 2]
+        display = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR) if frame.ndim == 2 else frame
+        write_live(root, f'auto_baseline_{name}', display, quality=85)
 
 
 def publish_images(root, images, sample, search, *, mark_baseline=False, holds=None):
@@ -99,12 +123,12 @@ def publish_images(root, images, sample, search, *, mark_baseline=False, holds=N
         cone = getattr(sample.clearance, name).cone if sample.clearance is not None else None
         if cone is not None and cone.ok:
             u, v = cone.point_uv
-            orange = (0, 135, 255)
+            cone_color = (0, 135, 255) if cone.gap_resolvable else (40, 50, 220)
             bottom = image.shape[0] - 1
             for slope, intercept in (cone.left_side, cone.right_side):
                 cv2.line(image, (round(slope*v+intercept), round(v)),
-                         (round(slope*bottom+intercept), bottom), orange, 1, cv2.LINE_AA)
-            cv2.drawMarker(image, (round(u), round(v)), orange, cv2.MARKER_CROSS, 34, 3)
+                         (round(slope*bottom+intercept), bottom), cone_color, 1, cv2.LINE_AA)
+            cv2.drawMarker(image, (round(u), round(v)), cone_color, cv2.MARKER_CROSS, 34, 3)
         if mark_baseline and search.best:
             x, y = map(round, search.best.views[name]['uv'])
             color = (20, 140, 30) if search.grade == 'pass' else (0, 155, 225)

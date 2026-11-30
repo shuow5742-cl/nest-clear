@@ -71,6 +71,22 @@ def fit_peak(points, count):
             'center': center, 'coefficients': [a, b, c], 'points': points[start:stop]}, 0
 
 
+def _missing_tip_details(sample, names=VIEWS):
+    """格式化未识别到可靠针尖的相机及多帧成功数说明。"""
+    parts = []
+    for name in names:
+        view = sample.views[name]
+        if view['uv'] is None:
+            label = CAMERA_AXES[name]['label']
+            total = view.get('total_frames') or len(view.get('frame_uvs') or ())
+            ident = view.get('identified_frames')
+            if total and ident is not None:
+                parts.append(f'{label}（识别成功 {ident}/{total} 帧）')
+            else:
+                parts.append(label)
+    return '、'.join(parts)
+
+
 class AutoSearch:
     def __init__(self, config, travel=None, mm_per_px=None, *, station_xy_half_mm=None, station_z_max_mm=0.0):
         self.cfg = config
@@ -194,7 +210,8 @@ class AutoSearch:
             for name in VIEWS:
                 uv = current.views[name]['uv']
                 if uv is None:
-                    raise AutoBaselineFailed(f'{CAMERA_AXES[name]["label"]}未识别到针尖，无法预测 Z 上限，请调整视野')
+                    detail = _missing_tip_details(current, (name,))
+                    raise AutoBaselineFailed(f'{detail}未识别到针尖，无法预测 Z 上限，请调整视野')
                 # Before the first Z probe, assume motion toward the top edge in
                 # both views at their calibrated pixel/mm scale.
                 slope = self.vertical_slopes.get(name, -1 / self.mm_per_px[name])
@@ -248,9 +265,9 @@ class AutoSearch:
         return all(abs(a - b) <= self.cfg.arrival_tol_mm + 1e-8 for a, b in zip(sample.xyz, target))
 
     def require_detection(self, sample, stage):
-        missing = [CAMERA_AXES[n]['label'] for n in VIEWS if sample.views[n]['uv'] is None]
-        if missing:
-            raise AutoBaselineFailed(f'{stage}时{"、".join(missing)}未识别到针尖，请把针尖移进两路对刀相机视野')
+        detail = _missing_tip_details(sample)
+        if detail:
+            raise AutoBaselineFailed(f'{stage}时{detail}未识别到针尖，请把针尖移进两路对刀相机视野')
 
     def move_center_z(self, previous, target):
         self.check_z_distance(self.z_travel_mm + abs(target[2] - previous.xyz[2]))
@@ -468,7 +485,11 @@ class AutoSearch:
         for name, ratio in ratios.items():
             label = CAMERA_AXES[name]['label']
             if ratio is None:
-                details.append(f'{label}未识别到有效针尖清晰度')
+                view = sample.views[name]
+                if view['uv'] is None:
+                    details.append(f'{_missing_tip_details(sample, (name,))}未识别到可靠针尖')
+                else:
+                    details.append(f'{label}未识别到有效针尖清晰度')
             elif ratio < self.cfg.fallback_ratio:
                 details.append(f'{label}在最佳双路点清晰度只有 {ratio:.0%}')
             elif not self.edge_ok(sample, name):
@@ -532,7 +553,10 @@ class AutoSearch:
             self.set_initial(first.xyz)
         self.check_position(first.xyz)
         self.cone_gap()
-        if not first.detected or any(is_near_edge(v['uv'], v['size'], self.cfg.edge_margin_px) for v in first.views.values()):
+        if not first.detected:
+            detail = _missing_tip_details(first)
+            raise AutoBaselineFailed(f'{detail}未识别到可靠针尖，请把针尖移进两路对刀相机视野，并留出足够边缘距离')
+        if any(is_near_edge(v['uv'], v['size'], self.cfg.edge_margin_px) for v in first.views.values()):
             raise AutoBaselineFailed('请把针尖移进两路对刀相机视野，并留出足够边缘距离')
         centered = yield from self.center_z(first)
         self.origin = centered.xyz

@@ -18,8 +18,16 @@ from autoweaver.sensor.camera.base import CameraBase
 
 from nest_clear.devices.calib_cameras import CalibCamera
 from nest_clear.guard import GuardError
+from nest_clear.record.live import write_live
 from nest_clear.workers.camera import CameraWorker
 from nest_clear.record.images import tray_number
+
+
+def _mean_change_ratio(prev_mean: float, curr_mean: float) -> float:
+    """计算连续两帧整幅均值的相对变化率。"""
+    if prev_mean <= 0:
+        return 0.0 if curr_mean <= 0 else float("inf")
+    return abs(curr_mean - prev_mean) / prev_mean
 
 
 class CaptureImages(dict):
@@ -52,6 +60,8 @@ class CalibCameraWorker(AsyncRequestWorker):
         self.blocked = set()
         self.capture_done = {}
         self.opened = False
+        self._opened_cameras: set[str] = set()
+        self._needs_warmup: set[str] = set()
         self._roles_lock = threading.RLock()
         self._last_roles = None
         for name in ("front", "side"):
@@ -126,11 +136,16 @@ class CalibCameraWorker(AsyncRequestWorker):
         if self.blocked:
             raise self._camera_error(RuntimeError('上次采图超时，底层调用尚未返回，请稍后重试'))
         errors = []
-        for camera in self.cameras.values():
-            if camera.device is not None:
+        for name, camera in self.cameras.items():
+            if camera.device is not None and getattr(camera, 'backend', None) != 'mock':
+                continue
+            if name in self._opened_cameras and getattr(camera, 'backend', None) == 'mock':
                 continue
             try:
                 camera.open()
+                self._opened_cameras.add(name)
+                if getattr(camera, 'backend', None) != 'mock' or camera.config.get('warmup'):
+                    self._needs_warmup.add(name)
             except Exception as exc:
                 errors.append(exc)
         if errors:
@@ -141,6 +156,29 @@ class CalibCameraWorker(AsyncRequestWorker):
             self.on_stop()
             raise self._camera_error(RuntimeError('对刀相机插口在打开期间发生变化，请重试'))
         self.opened = True
+
+    def _warmup_camera(self, name: str, worker: CameraWorker, done: threading.Event, payload: dict[str, Any]) -> None:
+        """相机打开后先丢弃至少 3 帧，再继续丢至连续 2 帧整幅均值变化 <3%（最多再丢 10 帧）。"""
+        means = []
+        for _ in range(3):
+            done.clear()
+            image, _ = worker.execute({"stage": "preview", "task_id": payload.get("task_id")})
+            means.append(float(np.mean(image)))
+        if _mean_change_ratio(means[-2], means[-1]) < 0.03:
+            return
+        prev_mean = means[-1]
+        for _ in range(10):
+            done.clear()
+            image, _ = worker.execute({"stage": "preview", "task_id": payload.get("task_id")})
+            curr_mean = float(np.mean(image))
+            if _mean_change_ratio(prev_mean, curr_mean) < 0.03:
+                return
+            prev_mean = curr_mean
+        label = "正面" if name == "front" else "侧面"
+        reason = f"{label}对刀相机打开后预热 13 帧整幅均值仍未稳定（变化 >= 3%），继续采图"
+        logging.getLogger(__name__).warning(reason)
+        if self.events:
+            self.events.emit("warning", reason=reason, camera=name, task_id=payload.get("task_id"))
 
     def execute(self, payload: dict[str, Any]) -> CaptureImages:
         """取得两视图；五帧请求只返回在该请求之后发起的新取图。"""
@@ -171,7 +209,10 @@ class CalibCameraWorker(AsyncRequestWorker):
                 frame_index = 0
                 if requested is not None and time.monotonic() <= requested:
                     raise ValueError("采图请求时间尚未到达")
-                if count > 1 and camera.backend == "uvc":
+                if name in self._needs_warmup:
+                    self._needs_warmup.discard(name)
+                    self._warmup_camera(name, worker, done, payload)
+                elif count > 1 and camera.backend == "uvc":
                     # The exclusive worker has no continuous preview stream to
                     # drain V4L2. Discard the queued buffers and one in-flight
                     # exposure before collecting count distinct reads.
@@ -191,6 +232,10 @@ class CalibCameraWorker(AsyncRequestWorker):
                 result[name] = frames[0]
                 result.frames[name] = frames
                 result.capture_times[name] = starts
+                if payload.get("stage") == "baseline_auto" and self.events and getattr(self.events, "directory", None) is not None:
+                    rep = frames[len(frames) // 2]
+                    display = cv2.cvtColor(rep, cv2.COLOR_GRAY2BGR) if rep.ndim == 2 else rep
+                    write_live(self.events.directory, f"auto_baseline_{name}", display, quality=85)
                 if str(payload.get("stage", "")).startswith("baseline_"):
                     continue
                 if self.events and self.events.run_directory is not None:
@@ -238,4 +283,6 @@ class CalibCameraWorker(AsyncRequestWorker):
         for name, camera in self.cameras.items():
             if name not in self.blocked:
                 camera.close()
+        self._opened_cameras.clear()
+        self._needs_warmup.clear()
         self.opened = False

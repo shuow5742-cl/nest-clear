@@ -163,3 +163,70 @@ def test_application_camera_preflight(tmp_path: Path, monkeypatch: pytest.Monkey
             assert not calls
         finally:
             app.close()
+
+
+def test_warmup_discards_frames_until_stable_and_warns_on_timeout(tmp_path, caplog):
+    """验证相机打开后至少丢 3 帧并等待连续两帧均值变化 <3%，最多再丢 10 帧且超时告警继续；及立即发布实时图。"""
+    from nest_clear.record.events import EventRecorder
+    from nest_clear.paths import live_image_file
+
+    events = EventRecorder(tmp_path, run=True)
+    worker = CalibCameraWorker({name: {"backend": "mock", "warmup": True} for name in ("front", "side")}, events=events)
+
+    # front: 前 3 帧仍在剧烈变化 (50, 100, 150)，第 4 帧 200，第 5 帧 200 (变化 0% < 3%) -> 丢 5 帧后取正式帧 200
+    front_means = iter([50, 100, 150, 200, 200] + [201] * 10)
+    # side: 一直剧烈振荡 (50 <-> 200)，丢满 3 + 10 = 13 帧后记录告警继续，取第 14 帧起
+    side_seq = [50 if i % 2 == 0 else 200 for i in range(13)] + [180, 181, 182, 183, 184]
+    side_means = iter(side_seq)
+
+    worker.cameras["front"].capture = lambda: np.full((32, 32), next(front_means), dtype=np.uint8)
+    worker.cameras["side"].capture = lambda: np.full((32, 32), next(side_means), dtype=np.uint8)
+
+    try:
+        with caplog.at_level("WARNING"):
+            images = worker.execute({"stage": "baseline_auto", "frames_per_view": 5})
+        assert [int(f[0, 0]) for f in images.frames["front"]] == [201] * 5
+        assert [int(f[0, 0]) for f in images.frames["side"]] == [180, 181, 182, 183, 184]
+        assert any("预热 13 帧" in rec.message for rec in caplog.records)
+        assert live_image_file(tmp_path, "auto_baseline_front").is_file()
+        assert live_image_file(tmp_path, "auto_baseline_side").is_file()
+
+        # 已打开期间再次采图不重复预热
+        front_next = iter([111, 112, 113, 114, 115])
+        side_next = iter([211, 212, 213, 214, 215])
+        worker.cameras["front"].capture = lambda: np.full((32, 32), next(front_next), dtype=np.uint8)
+        worker.cameras["side"].capture = lambda: np.full((32, 32), next(side_next), dtype=np.uint8)
+        second = worker.execute({"stage": "baseline_auto", "frames_per_view": 5})
+        assert [int(f[0, 0]) for f in second.frames["front"]] == [111, 112, 113, 114, 115]
+        assert [int(f[0, 0]) for f in second.frames["side"]] == [211, 212, 213, 214, 215]
+
+        # 关闭后重新打开会重新预热（至少丢 3 帧）
+        worker.on_stop()
+        reopen_front = iter([120, 120, 120, 222, 223, 224, 225, 226])
+        reopen_side = iter([130, 130, 130, 232, 233, 234, 235, 236])
+        worker.cameras["front"].capture = lambda: np.full((32, 32), next(reopen_front), dtype=np.uint8)
+        worker.cameras["side"].capture = lambda: np.full((32, 32), next(reopen_side), dtype=np.uint8)
+        reopened = worker.execute({"stage": "baseline_auto", "frames_per_view": 5})
+        assert [int(f[0, 0]) for f in reopened.frames["front"]] == [222, 223, 224, 225, 226]
+        assert [int(f[0, 0]) for f in reopened.frames["side"]] == [232, 233, 234, 235, 236]
+
+        # 非 mock（如 uvc）默认启用预热
+        worker.on_stop()
+        for name in ("front", "side"):
+            cam = worker.cameras[name]
+            cam.backend = "uvc"
+            cam.config["backend"] = "uvc"
+            cam.config.pop("warmup", None)
+            cam.open = lambda c=cam: setattr(c, "device", type("Dev", (), {"get": lambda self, k: 1})())
+            cam.close = lambda c=cam: setattr(c, "device", None)
+            cam.actual_settings = {"device": f"/dev/video{name}"}
+        worker.resolve_roles = lambda: {"front": "/dev/videofront", "side": "/dev/videoside"}
+        uvc_f = iter([50, 100, 100, 201, 202, 203, 204, 205])
+        uvc_s = iter([60, 110, 110, 211, 212, 213, 214, 215])
+        worker.cameras["front"].capture = lambda: np.full((32, 32), next(uvc_f), dtype=np.uint8)
+        worker.cameras["side"].capture = lambda: np.full((32, 32), next(uvc_s), dtype=np.uint8)
+        uvc_imgs = worker.execute({"stage": "baseline_auto", "frames_per_view": 5})
+        assert [int(f[0, 0]) for f in uvc_imgs.frames["front"]] == [201, 202, 203, 204, 205]
+        assert [int(f[0, 0]) for f in uvc_imgs.frames["side"]] == [211, 212, 213, 214, 215]
+    finally:
+        worker.on_stop()
