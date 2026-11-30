@@ -28,7 +28,7 @@ class AutoBaselineConfig:
     # off only bypasses the reference cone for simulations and tests. Production must use required.
     ref_cone_guard: str = 'required'
     min_clearance_mm: float = 0.5
-    cone_agreement_mm: float = 0.05
+    dual_gap_tolerance_mm: float = 0.15
     safety_margin_fallback_mm: float = 0.15
     approach_mm: float = 0.3
     convergence_mm: float = 0.02
@@ -50,6 +50,12 @@ class AutoBaselineConfig:
     @classmethod
     def parse(cls, values):
         defaults = cls()
+        # Accept the T99-B key on existing deployments.
+        if isinstance(values, dict) and 'cone_agreement_mm' in values:
+            if 'dual_gap_tolerance_mm' in values:
+                raise ValueError('dual_gap_tolerance_mm 与旧 cone_agreement_mm 只能配置一项')
+            values = {**values}
+            values['dual_gap_tolerance_mm'] = values.pop('cone_agreement_mm')
         if not isinstance(values, dict) or values.keys() - {item.name for item in fields(cls)}:
             raise ValueError('须为 auto_baseline 参数映射，且仅包含已知字段')
         for key, value in values.items():

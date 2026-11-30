@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.tooltip.ref_cone import RefConeDetector, RefConeResult
 from nest_clear.tooltip.ref_cone_gap import (
     RefConeGap, RefConeGapPair, measure_gap, observable_jacobian, vertical_scale_from_dv_dz,
@@ -174,6 +175,7 @@ def observation_fields(obs):
                 tool_visible=obs.needle_visible, upper_dark_pixels=obs.upper_dark_pixels,
                 cone_ok=cone.ok, cone_gap_resolvable=cone.gap_resolvable,
                 cone_diagnostic=cone.diagnostic, **uv_fields('cone', cone.point_uv),
+                **uv_fields('cone_median', cone.median_point_uv),
                 cone_half_angle_deg=cone.half_angle_deg, cone_platform_width_px=cone.platform_width_px,
                 cone_left_rms_px=cone.side_rms_px[0] if cone.side_rms_px else None,
                 cone_right_rms_px=cone.side_rms_px[1] if cone.side_rms_px else None,
@@ -507,16 +509,25 @@ def report_annotations(capture, output, command):
         image = capture / 'annotate' / f'{path.stem}.png'
         result = detector.detect(read_gray(image))
         for key, annotated in comparisons:
-            delta = np.asarray(result.point_uv) - annotated if result.ok else (None, None)
+            delta = np.asarray(result.point_uv) - annotated if result.ok else None
+            median_delta = np.asarray(result.median_point_uv) - annotated if result.ok else None
             records.append(dict(image=image.name, view=image.stem.rsplit('_', 1)[-1], reference=key,
                                 cone_ok=result.ok, diagnostic=result.diagnostic,
-                                **uv_fields('detected', result.point_uv), **uv_fields('annotated', annotated),
-                                **uv_fields('delta', delta),
+                                **uv_fields('detected', result.point_uv),
+                                **uv_fields('detected_median', result.median_point_uv), **uv_fields('annotated', annotated),
+                                **uv_fields('delta', delta), **uv_fields('median_delta', median_delta),
                                 distance_px=float(np.linalg.norm(delta)) if result.ok else None))
     lines = ['## 人工标注比较']
     if records:
         dump_csv(output / 'annotation_comparison.csv', records, list(records[0]))
         lines.extend(['', '差值以识别器减标注为正。逐图坐标与误差见 [annotation_comparison.csv](annotation_comparison.csv)。'])
+        lines.extend(['', '| 图像 | 旧中位 Δu / Δv (px) | 新最高点 Δu / Δv (px) |',
+                      '|---|---:|---:|'])
+        for row in records:
+            if row['reference'] == 'tip' and row['cone_ok']:
+                lines.append(f'| {row["image"]} | {row["median_delta_u_px"]:+.3f} / {row["median_delta_v_px"]:+.3f} | '
+                             f'{row["delta_u_px"]:+.3f} / {row["delta_v_px"]:+.3f} |')
+        lines.append('')
         for view in VIEWS:
             for key, label in (('tip', '标注轮廓推导尖'), ('manual_tip', '人工点')):
                 rows = [row for row in records if row['reference'] == key and row['view'] == view]
@@ -536,6 +547,75 @@ def report_annotations(capture, output, command):
     previous = destination.read_text(encoding='utf-8') if destination.exists() else ''
     head = previous.partition('## 人工标注比较')[0]
     destination.write_text(head + '\n'.join(lines), encoding='utf-8')
+
+
+def compare_recheck(capture, output, observations):
+    index = capture / 'recheck' / 'index.csv'
+    if not index.is_file():
+        return ['## 清理后复拍', '', '未找到 recheck/index.csv。']
+    detector = RefConeDetector()
+    references = {}
+    for view in VIEWS:
+        formal = [obs.cone for obs in observations[view] if obs.cone.ok]
+        references[view] = np.mean([cone.point_uv for cone in formal], axis=0), np.mean(
+            [cone.median_point_uv for cone in formal], axis=0)
+    rows = []
+    for frame in read_frames(index.parent):
+        for view in VIEWS:
+            path = frame.images[view]
+            result = detector.detect(read_gray(path))
+            formal, formal_median = references[view]
+            rows.append(dict(sequence=frame.sequence, view=view, image=path.name,
+                             cone_ok=result.ok, diagnostic=result.diagnostic,
+                             **uv_fields('recheck', result.point_uv), **uv_fields('recheck_median', result.median_point_uv),
+                             **uv_fields('formal2_mean', formal), **uv_fields('formal2_median_mean', formal_median),
+                             **uv_fields('delta', np.subtract(result.point_uv, formal) if result.ok else None),
+                             **uv_fields('median_delta', np.subtract(result.median_point_uv, formal_median)
+                                         if result.ok else None)))
+    dump_csv(output / 'recheck_comparison.csv', rows, list(rows[0]))
+    lines = ['## 清理后复拍', '',
+             'recheck 两组均无针。下表差值为每张复拍锥尖减对应相机的 formal2 全部有效帧均值。'
+             'u 向右，v 向下。两次采集未做独立的像素配准，差值表示画面变化。'
+             '完整坐标见 [recheck_comparison.csv](recheck_comparison.csv)。', '',
+             '| 图像 | 新最高点 u / v (px) | 旧中位 Δu / Δv (px) | 新最高点 Δu / Δv (px) |',
+             '|---|---:|---:|---:|']
+    for row in rows:
+        if row['cone_ok']:
+            lines.append(f'| {row["image"]} | {row["recheck_u_px"]:.3f} / {row["recheck_v_px"]:.3f} | '
+                         f'{row["median_delta_u_px"]:+.3f} / {row["median_delta_v_px"]:+.3f} | '
+                         f'{row["delta_u_px"]:+.3f} / {row["delta_v_px"]:+.3f} |')
+        else:
+            lines.append(f'| {row["image"]} | {row["diagnostic"]} | — | — |')
+    return lines
+
+
+def tolerance_report(observations):
+    tol = AutoBaselineConfig().dual_gap_tolerance_mm
+    rows = []
+    groups = {view: station_groups(items) for view, items in observations.items()}
+    for trim in (False, True):
+        pairs = []
+        for station, front in groups['front'].items():
+            side = groups['side'][station]
+            if trim:
+                front, side = front[1:-1], side[1:-1]
+            pairs.extend(RefConeGapPair(f.gap, s.gap) for f, s in zip(front, side, strict=True))
+        valid = [pair for pair in pairs if pair.difference_mm is not None]
+        deltas = np.array([pair.difference_mm for pair in valid])
+        rejects = [sum(not pair.agrees(t) for pair in valid) for t in (.05, tol)]
+        rows.append((trim, len(pairs), deltas, *rejects))
+    lines = ['### 对刀基准两路一致性门限复放', '',
+             '以正面减侧面为正。仅双路均有有效间隙时进入一致性判定。无有效间隙的帧由识别联锁拦截。'
+             '以同一组新 Z 间隙分别重放旧门限和新门限。', '',
+             '| 样本 | 有效 / 总对数 | 均值 / σ (mm) | 最小 / P05 / 中位 / P95 / 最大 (mm) | '
+             f'旧 0.05 mm 拦截 | 新 {tol:.2f} mm 拦截 |',
+             '|---|---:|---:|---|---:|---:|']
+    for trim, total, deltas, old, new in rows:
+        spread = ' / '.join(f'{v:+.5f}' for v in np.percentile(deltas, [0, 5, 50, 95, 100]))
+        label = '停留去首尾' if trim else '全部停留'
+        lines.append(f'| {label} | {len(deltas)}/{total} | {deltas.mean():+.5f} / {deltas.std():.5f} | '
+                     f'{spread} | {old}/{len(deltas)} | {new}/{len(deltas)} |')
+    return lines
 
 
 def paired_station_comparison(output, observations, calibrations):
@@ -571,10 +651,7 @@ def paired_station_comparison(output, observations, calibrations):
                           (f'{len(rows)} 个等权停留段', np.array([[r['axis_difference_mm'], r['gap_z_difference_mm']] for r in rows]))):
         cells = [' / '.join(f'{v:.5f}' for v in (a.mean(), a.std(), max(abs(a)))) for a in values.T]
         lines.append(f'| {label} | {cells[0]} | {cells[1]} |')
-    old_above, new_above = (int(np.count_nonzero(abs(column) > .05)) for column in deltas.T)
-    lines.extend(['', f'按守卫默认的 0.05 mm 阈值，此样本中轴向法超差 {old_above}/{len(deltas)} 对，'
-                      f'雅可比法仍超差 {new_above}/{len(deltas)} 对。'
-                      '横向串扰下降，双路零点和视线方向串扰仍有影响。', '',
+    lines.extend(['', *tolerance_report(observations), '',
                   '| 段首序号 | XYZ (mm) | 帧数 | 轴向正/侧 (mm) | Z 间隙正/侧 (mm) | 轴向差 → Z 差 (mm) |',
                   '|---:|---|---:|---:|---:|---:|'])
     for r in rows:
@@ -592,7 +669,7 @@ def paired_station_comparison(output, observations, calibrations):
     return lines
 
 
-def write_report(output, observations, calibrations, repeatability, analyses, boundary):
+def write_report(capture, output, observations, calibrations, repeatability, analyses, boundary):
     both = [RefConeGapPair(front.gap, side.gap)
             for front, side in zip(*(observations[view] for view in VIEWS), strict=True)]
     deltas = np.array([pair.difference_mm for pair in both if pair.difference_mm is not None])
@@ -605,8 +682,10 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
     # Illustrative one-sided allowance for the observed random scatter alone.
     random_allowance = max(3 * noise_std, noise_max)
     lines = [
-        '# T99-B 标准尖 Z 间隙与针尖门限实拍分析', '',
+        '# T99-C 锥顶最高点与双路间隙实拍分析', '',
         '## 结论', '',
+        '- 取平台内经三列中值滤波的最高半灰度穿越高度，投影回锥轴。旧轴中位数仍随结果输出。'
+        'formal2 标注对照、清理后复拍对照和 0.15 mm 门限复放见下表。',
         f'- 任务描述的最近间隙约 3.7 mm，本分析按逐路新拟合比例换算的最小读数为 **{nearest:.3f} mm**。'
         '两者都属于毫米级间隙，绝对零点待外部标定。固定标准尖达到亚像素重复性，'
         f'停留段间隙散布最大 **{noise_std:.4f} mm（1σ）**，相对段均值最大偏差 **{noise_max:.4f} mm**。'
@@ -623,7 +702,7 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
         f'共 {len(both)} 组双路图像。连续至少 3 组 XYZ 各轴极差 ≤ {POSITION_BAND_MM:.3f} mm 归为停留段，'
         '其余归为过渡或短段。坐标来自 index.csv 的实际位置，约每秒一次，无法确认帧曝光瞬间状态。'
         '精定位是 Trident 默认单帧精定位。每段去首尾后至少有 2 张精定位时，用停留段均值等权拟合 '
-        '`(u, v) = b + J·(XYZ − XYZ原点)`。锥尖按两侧夹角平分线和磨平顶面交点计算。正面取 J 的 X/Z 两列，侧面取 Y/Z 两列，对针尖减锥尖的 uv 差解出 ΔZ。轴向投影乘以 1/|dv/dZ| 保存在对照字段。'
+        '`(u, v) = b + J·(XYZ − XYZ原点)`。锥尖是两侧夹角平分线与平台最高高度线的交点。高度线垂直于锥轴，旧中位点保存在对照字段。正面取 J 的 X/Z 两列，侧面取 Y/Z 两列，对针尖减锥尖的 uv 差解出 ΔZ。轴向投影乘以 1/|dv/dZ| 保存在对照字段。'
         '负投影保留符号，影像间隙不可分辨时拒绝输出间隙值。', '',
         '| 相机 | 停留段数 | 雅可比 u 行 [X, Y, Z] (px/mm) | 雅可比 v 行 [X, Y, Z] (px/mm) | 竖直比例 (mm/px) | 留一停留段 v 残差 RMS / 最大 (mm) |',
         '|---|---:|---|---|---:|---:|',
@@ -750,15 +829,16 @@ def write_report(output, observations, calibrations, repeatability, analyses, bo
             files.append((before, '针影消失前对照'))
         links = ' · '.join(f'[{text}]({file})' for file, text in files)
         lines.append(f'- {LABEL[view]} {links}')
+    lines.extend(['', *compare_recheck(capture, output, observations)])
     (output / 'report.md').write_text('\n'.join(lines) + '\n\n', encoding='utf-8')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--capture', type=Path, default=CAPTURE, help='包含 formal2 和 annotate 的目录')
+    parser.add_argument('--capture', type=Path, default=CAPTURE, help='包含 formal2、annotate 和 recheck 的目录')
     parser.add_argument('--annotations-only', action='store_true', help='只重跑标注比较并更新报告末节')
     args = parser.parse_args()
-    output = args.capture / 'analysis' / 't99b'
+    output = args.capture / 'analysis' / 't99c'
     output.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(1)
     if not args.annotations_only:
@@ -778,7 +858,7 @@ def main():
         for before, tail, after, *_ in boundary:
             for obs in (before, tail, after):
                 overlay(output / f'side_boundary_{obs.frame.sequence}.png', 'side', obs)
-        write_report(output, observations, calibrations, repeatability, analyses, boundary)
+        write_report(args.capture, output, observations, calibrations, repeatability, analyses, boundary)
     capture_option = f' --capture {shlex.quote(str(args.capture))}' if args.capture != CAPTURE else ''
     command = ('PYTHONPATH=src .venv/bin/python -m nest_clear.tools.analyze_cone_capture'
                f'{capture_option} --annotations-only')

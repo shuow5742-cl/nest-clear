@@ -132,3 +132,23 @@ def test_guard_rejects_contact_on_the_middle_frame():
     assert result.side.mm == pytest.approx(.27, abs=.005)
     with pytest.raises(ValueError, match='相连'):
         result.minimum(.05)
+
+
+def test_platform_highest_preserves_wide_bump_and_rejects_single_column():
+    image, nominal, _ = make_scene(90, 0)
+    detector = RefConeDetector()
+    flat = detector.detect(image)
+
+    dusty = image.copy()
+    dusty[227:230, 244:248] = 65  # four columns inside the left edge of the platform
+    raised = detector.detect(dusty)
+    assert raised.ok and raised.gap_resolvable
+    assert raised.median_point_uv[1] == pytest.approx(nominal[1], abs=.35)
+    assert raised.point_uv[1] == pytest.approx(226.5, abs=.35)
+    assert raised.point_uv[0] == pytest.approx(flat.point_uv[0], abs=.03)
+
+    isolated = image.copy()
+    isolated[225:230, 246] = 65
+    single = detector.detect(isolated)
+    assert single.ok and single.gap_resolvable
+    assert single.point_uv == pytest.approx(flat.point_uv, abs=.2)

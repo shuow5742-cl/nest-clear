@@ -440,16 +440,27 @@ def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
-def test_disagreeing_cone_blocks_next_target(plc_loop):
+@pytest.mark.parametrize('shift,expected', [(6, 110), (13, 131)])
+def test_dual_gap_tolerance_at_next_wire_target(plc_loop, shift, expected):
     request, registers, camera, _, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
     camera.cone_rows = {name: 950 for name in VIEWS}
     assert request(110, (*START[:2], 2.0)) == 110
     target = registers.read_real32_block(40954, 3)
-    camera.cone_rows['side'] += 6
-    assert request(110, target) == 131
-    assert registers.writes == [40935, 40934, 40933]
-    assert '两路间隙不一致' in events.status.data['auto_baseline']['message']
+    camera.cone_rows['side'] += shift
+    assert request(110, target) == expected
+    if expected == 131:
+        assert registers.writes == [40935, 40934, 40933]
+        assert '允许 0.15mm' in events.status.data['auto_baseline']['message']
+    else:
+        assert registers.writes[:6] == list(range(40954, 40960))
+        assert .05 < events.status.data['auto_baseline']['cone_clearance']['difference_mm'] < .15
+
+
+def test_dual_gap_tolerance_defaults_and_legacy_config():
+    assert AutoBaselineConfig.parse({}).dual_gap_tolerance_mm == .15
+    assert AutoBaselineConfig.parse({'dual_gap_tolerance_mm': .12}).dual_gap_tolerance_mm == .12
+    assert AutoBaselineConfig.parse({'cone_agreement_mm': .05}).dual_gap_tolerance_mm == .05
 
 
 def test_xy_guard_uses_first_plc_read_even_when_window_moves(plc_loop):

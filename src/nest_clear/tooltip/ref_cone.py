@@ -40,6 +40,7 @@ class RefConeResult:
     contrast: float | None = None  # median local outside-minus-inside gray levels
     gap_resolvable: bool = False
     elapsed_ms: float = 0.0
+    median_point_uv: tuple[float, float] | None = None  # original axis median
 
 
 def _cross(profile, level, center):
@@ -92,6 +93,44 @@ def _fit(samples, config):
     if rms > config.max_fit_rms_px:
         return None
     return (float(slope), float(intercept)), float(rms), samples[keep, 2:]
+
+
+def _highest_platform_level(along, offsets, profiles, bg, level, tangent, crossings, min_contrast):
+    """Find the shallowest locally supported half-contrast platform edge."""
+    half_width = level * tangent
+    plateau = (along >= level + 1) & (along <= level + 2.5)
+    heights = np.full(len(offsets), np.nan)
+    valid = dict(crossings)
+    for col in np.flatnonzero(abs(offsets) <= half_width):
+        offset = offsets[col]
+        if offset not in valid:  # a needle can hide the platform edge
+            continue
+        heights[col] = valid[offset]
+        surface = profiles[plateau, col]
+        contrast = bg - np.median(surface)
+        # A shallow gray plateau reveals a weak top edge before the profile
+        # reaches the darker body. On a blurred ramp keep the deeper estimate.
+        if np.ptp(surface) > .18 * np.median(contrast[plateau]):
+            continue
+        delta = (bg - profiles[:, col]) - .5 * contrast
+        lower = max(0, level - 5, abs(offset) / tangent - 3)
+        candidates = np.flatnonzero((delta[:-1] <= 0) & (delta[1:] > 0)
+                                    & (along[:-1] >= lower) & (along[:-1] <= level + 1)
+                                    & (contrast[:-1] >= min_contrast))
+        for i in candidates:
+            # A one-pixel dark run keeps isolated intensity dips out of the
+            # crossing list before the independent cross-column median.
+            if np.all(delta[i+1:i+5] > 0):
+                height = along[i] - .25 * delta[i] / (delta[i+1] - delta[i])
+                heights[col] = min(heights[col], height)
+                break
+    # A one-column radius median suppresses a single bad column, including
+    # at the platform ends. Do not bridge unknown, potentially occluded columns.
+    windows = np.lib.stride_tricks.sliding_window_view(heights, 3)
+    complete = windows[np.isfinite(windows).all(axis=1)]
+    if not len(complete):
+        return None
+    return min(level, float(np.min(np.median(complete, axis=1))))
 
 
 def _top(gray, vertex, down, half_angle, config):
@@ -158,7 +197,8 @@ def _top(gray, vertex, down, half_angle, config):
     width = 2 * level * tangent
     if not 0 < width <= config.max_platform_width_px:
         return None
-    top = vertex + level * down
+    median_top = vertex + level * down
+    highest = _highest_platform_level(along, offsets, profiles, bg, level, tangent, crossings, config.min_contrast)
     # Assess the bright separation immediately above the top, including the
     # columns hidden by a touching needle. Shoulders may still locate the top.
     center = abs(offsets) <= max(1, width * .45)
@@ -167,7 +207,9 @@ def _top(gray, vertex, down, half_angle, config):
     dark_contrast = np.median((bg[:, None] - profiles)[below][:, center], axis=0)
     bright_gap = np.min((bg[:, None] - profiles)[near][:, center], axis=0)
     resolvable = bool(np.all(bright_gap <= .25 * np.maximum(dark_contrast, config.min_contrast)))
-    return top, width, resolvable
+    if highest is None:
+        return median_top, median_top, width, False
+    return vertex + highest * down, median_top, width, resolvable
 
 
 class RefConeDetector:
@@ -246,7 +288,8 @@ class RefConeDetector:
         geometry, top = candidates[0]
         if top is None:
             return done(diagnostic='标准尖顶面不可分辨（可能与针尖影像相连）', **geometry)
-        point, width, resolvable = top
+        point, median_point, width, resolvable = top
         return done(ok=True, diagnostic='标准尖识别成功' if resolvable else '针尖与锥影像相连或间隙不可分辨',
-                    point_uv=tuple(map(float, point)), platform_width_px=width,
+                    point_uv=tuple(map(float, point)), median_point_uv=tuple(map(float, median_point)),
+                    platform_width_px=width,
                     gap_resolvable=resolvable, **geometry)
