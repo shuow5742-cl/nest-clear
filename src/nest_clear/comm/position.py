@@ -4,8 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
+import statistics
 import time
 from typing import Any
+
+DEFAULT_FINAL_CHECK_TOL_MM = 0.10
 
 DEFAULT_SETTLE_CONFIG: dict[str, float | int] = {
     "sample_interval_s": 0.05,
@@ -92,6 +95,7 @@ class PositionSettler:
         tol_mm: float | None = None,
         axes: tuple[int, ...] = (0, 1, 2),
         max_history: int = 40,
+        timeout_statistic: str = "mean",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if int(samples) < 2:
@@ -102,6 +106,8 @@ class PositionSettler:
             raise ValueError("提供 target 时必须指定 tol_mm")
         if tol_mm is not None and tol_mm < 0:
             raise ValueError("tol_mm 不能为负")
+        if timeout_statistic not in ("mean", "median"):
+            raise ValueError("timeout_statistic 须为 mean 或 median")
         self.interval_s = float(interval_s)
         self.window_size = int(samples)
         self.jitter_mm = float(jitter_mm)
@@ -110,6 +116,7 @@ class PositionSettler:
         self.tol_mm = float(tol_mm) if tol_mm is not None else None
         self.axes = tuple(axes)
         self.max_history = max(int(max_history), self.window_size)
+        self.timeout_statistic = timeout_statistic
         self.clock = clock
 
         self.started: float = 0.0
@@ -161,12 +168,20 @@ class PositionSettler:
 
     def _finalize(self, now: float) -> PositionSettleResult:
         mean, range_mm, stable, in_tol = self._evaluate(now)
+        timed_out = not (stable and in_tol)
+        xyz = mean
+        if timed_out and self.timeout_statistic == "median":
+            window = self.samples[-self.window_size:]
+            xyz = tuple(
+                float(statistics.median(p[i] for _, p in window))
+                for i in range(3)
+            )
         res = PositionSettleResult(
-            xyz=mean,
+            xyz=xyz,
             wait_s=max(0.0, now - self.started),
             sample_count=self.total_samples,
             range_mm=range_mm,
-            timed_out=not (stable and in_tol),
+            timed_out=timed_out,
             stable=stable,
             in_tolerance=in_tol,
             samples=tuple(self.samples),
@@ -213,6 +228,34 @@ def _make_reader(io: Any, contract: Mapping[str, Any] | None) -> Callable[[], An
     raise TypeError(f"不支持的 PLC 读取对象：{type(io).__name__}")
 
 
+def check_final_position(
+    actual: Sequence[float],
+    expected: Sequence[float],
+    tol_mm: float = DEFAULT_FINAL_CHECK_TOL_MM,
+) -> tuple[bool, tuple[float, float, float]]:
+    """逐轴比较 130 实测实时坐标与记录最终位置，返回 (是否通过, 各轴绝对差)。"""
+    act = _validate_xyz(actual, "130 实测坐标")
+    exp = _validate_xyz(expected, "记录最终位置")
+    diffs = tuple(abs(a - b) for a, b in zip(act, exp))
+    ok = all(d <= float(tol_mm) + 1e-9 for d in diffs)
+    return ok, diffs
+
+
+def format_settle_diagnostic(res: PositionSettleResult | Mapping[str, Any] | None) -> str:
+    """将稳定读取诊断格式化为可读文本（等待时长、极差、是否超时）。"""
+    if res is None:
+        return "无稳定读取诊断"
+    rec = res.to_record() if isinstance(res, PositionSettleResult) else res
+    wait_s = float(rec.get("wait_s", 0.0))
+    rng = rec.get("range_mm")
+    if isinstance(rng, (list, tuple)) and len(rng) == 3:
+        rng_text = f"({float(rng[0]):.4f}, {float(rng[1]):.4f}, {float(rng[2]):.4f}) mm"
+    else:
+        rng_text = f"{float(rec.get('max_range_mm', 0.0)):.4f} mm"
+    timed_out = "是" if rec.get("timed_out") else "否"
+    return f"等待 {wait_s:.3f}s，极差 {rng_text}，超时={timed_out}"
+
+
 def read_stable_position(
     io: Any,
     contract: Mapping[str, Any] | None = None,
@@ -224,12 +267,13 @@ def read_stable_position(
     target: Sequence[float] | None = None,
     tol_mm: float | None = None,
     axes: tuple[int, ...] = (0, 1, 2),
+    timeout_statistic: str = "mean",
     config: Any = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
     stop_event: Any = None,
 ) -> tuple[tuple[float, float, float], PositionSettleResult]:
-    """同步读取 PLC 实时坐标，等读数在滑动窗口内稳定（及满足目标偏差）后返回 (xyz 均值, 诊断)。"""
+    """同步读取 PLC 实时坐标，等读数在滑动窗口内稳定（及满足目标偏差）后返回 (xyz, 诊断)。"""
     params = settle_params_from_config(
         config,
         interval_s=interval_s,
@@ -246,6 +290,7 @@ def read_stable_position(
         target=target,
         tol_mm=tol_mm,
         axes=axes,
+        timeout_statistic=timeout_statistic,
         clock=clock,
     )
     while True:

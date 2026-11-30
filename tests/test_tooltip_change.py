@@ -221,7 +221,10 @@ def test_final_coordinate_mismatch_rejected(rig):
     node = frame(ctx,bb,cameras); command(ctx,node,'tooltip_confirm_move')
     bb.write('actual',bb.read('reply_coordinates')['calibration1_xyz'],'test')
     node = frame(ctx,bb,cameras); command(ctx,node,'tooltip_confirm_result')
+    # T116：130 核对改读稳定后的实时坐标（40917 不再参与）。40917 写任意值不影响；实时坐标偏离 >0.10mm 才拒绝。
     bb.write('tooltip_final',(15.,20.,30.),'test')
+    exp = bb.read('actual')
+    bb.write('actual',(exp[0]+0.3, exp[1], exp[2]),'test')
     before = (root/'tools.yaml').read_bytes()
     finish=SaveCompensation(ctx); finish._blackboard=bb
     with pytest.raises(GuardError, match='最终坐标不一致'): finish.perform()

@@ -444,3 +444,34 @@ def test_camera_calibration_and_tooltip_branches_use_settle_position():
     assert any(isinstance(n, SettlePosition) for n in collect_nodes(calibration_branch(ctx, True)))
     assert any(isinstance(n, SettlePosition) for n in collect_nodes(calibration_branch(ctx, False)))
     assert any(isinstance(n, SettlePosition) for n in collect_nodes(finish_branch(ctx)))
+
+
+def test_t116_final_check_uses_realtime_with_tolerance():
+    """T116：130 核对用实时坐标，逐轴允差 0.10mm（现场 074358 会话 P_final）。"""
+    from nest_clear.comm.position import check_final_position, DEFAULT_FINAL_CHECK_TOL_MM
+    p_final = (-10.925366083780924, 223.04806264241537, -35.89083480834961)
+    assert DEFAULT_FINAL_CHECK_TOL_MM == 0.10
+    ok, diffs = check_final_position((p_final[0] + 0.03, p_final[1] - 0.02, p_final[2] + 0.01), p_final)
+    assert ok and max(diffs) <= 0.031
+    ok, diffs = check_final_position((p_final[0] + 0.3, p_final[1], p_final[2]), p_final)
+    assert not ok and abs(diffs[0] - 0.3) < 1e-9
+    ok, _ = check_final_position((0.0, 0.0, 0.0), p_final)  # 旧 40917 读到 0 的情况必然不通过
+    assert not ok
+
+
+def test_t116_settler_median_on_timeout():
+    """一直抖动超时时，130 用最后窗口中位数继续核对，并标记 timed_out。"""
+    from nest_clear.comm.position import PositionSettler
+    t = [0.0]
+    s = PositionSettler(interval_s=0.05, samples=4, jitter_mm=0.02, timeout_s=0.5,
+                        timeout_statistic="median", clock=lambda: t[0])
+    s.start()
+    vals = [0.0, 0.05, -0.05, 0.04, -0.04, 0.05, -0.05, 0.0, 0.05, -0.05, 0.04, -0.04]
+    res = None
+    for v in vals:
+        res = s.add_sample((10.0 + v, 20.0, 30.0))
+        t[0] += 0.05
+        if res is not None:
+            break
+    assert res is not None and res.timed_out
+    assert abs(res.xyz[0] - 10.0) <= 0.05

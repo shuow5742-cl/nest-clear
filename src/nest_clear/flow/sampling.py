@@ -31,6 +31,7 @@ class DeviceSampling(TreeNode):
         target=None,
         tol_mm: float | None = None,
         axes: tuple[int, ...] = (0, 1, 2),
+        timeout_statistic: str = 'mean',
         clock=time.monotonic,
     ) -> PositionSettler:
         """初始化一次非阻塞稳定坐标读取会话。"""
@@ -43,6 +44,7 @@ class DeviceSampling(TreeNode):
             target=target,
             tol_mm=tol_mm,
             axes=axes,
+            timeout_statistic=timeout_statistic,
             clock=clock,
         )
         self._settler = settler

@@ -11,6 +11,7 @@ import time
 import yaml
 from autoweaver.motion_policy.nodes.node import Status
 
+from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.preview.control import REQUEST_CAMERAS, close_previews_for
 from nest_clear.tooloffset.commands import CommandReader
@@ -370,9 +371,14 @@ class ToolOffset(DeviceSampling):
             if func == 130:
                 if s['phase'] != 'wait_130':
                     return self.fail(f"未完成工具对准（当前阶段 {s['phase']}）却收到 130", code='TOOLOFFSET-ORDER', where='130 完成核对')
-                self.start_call('plc', {'operation': 'calibration_final', 'tool': s['tool']}, 'tooloffset_plc_final')
+                tol = float(ctx.config.tool_offset['align'].get('final_check_tol_mm', DEFAULT_FINAL_CHECK_TOL_MM))
+                self.begin_settle(
+                    target=s['p_final'],
+                    tol_mm=tol,
+                    timeout_statistic='median',
+                )
                 self.stage = 'verify_130'
-                self.publish('wait_130', '读取 PLC 最终坐标并核对')
+                self.publish('wait_130', '等待 PLC 实时坐标稳定并核对')
                 return Status.RUNNING
 
             return self.fail(f'工具偏移会话收到不支持的功能码 {func}', code='TOOLOFFSET-ORDER')
@@ -672,12 +678,23 @@ class ToolOffset(DeviceSampling):
                 return self._handle_tool_align()
 
             if self.stage == 'verify_130':
-                status = self.tick_call()
-                if status == Status.RUNNING:
+                try:
+                    res = self.step_settle('tooloffset_130_actual')
+                except ValueError as exc:
+                    return self.fail('读取 PLC 130 实时坐标失败：' + str(exc), code='COMM-READ', where='130 实时坐标读取', hint='检查 PLC 连接与寄存器 40911–40915。')
+                if res is None:
                     return Status.RUNNING
-                if status == Status.FAILURE:
-                    return self.fail('读取 PLC 130 最终坐标失败：' + str(bb.read('error')), code='COMM-READ', where='130 坐标读取', hint='检查 PLC 连接与寄存器 40917–40927。')
-                return self._handle_verify_130()
+                entry = {
+                    'task_id': bb.read('task_id'),
+                    'request_func': bb.read('request_func'),
+                    'stage': 'verify_130',
+                    'actual': list(res.xyz),
+                    'target': list(s['p_final']),
+                    **res.to_record(),
+                }
+                s.setdefault('arrivals', []).append(entry)
+                ctx.events.emit('tooloffset_arrival', **entry)
+                return self._handle_verify_130(res)
 
             raise ValueError(f'未知工具偏移阶段 {self.stage}')
         except GuardError as exc:
@@ -878,25 +895,27 @@ class ToolOffset(DeviceSampling):
         self.publish('wait_130', f"工具 {tool} 已对准（ΔX={dx:+.3f}, ΔY={dy:+.3f} mm），残差修正后偏移 {s['offset_xy'][0]:+.3f}, {s['offset_xy'][1]:+.3f}，等待 130 核对")
         return self.set_reply(111 if tool == 1 else 121)
 
-    def _handle_verify_130(self):
+    def _handle_verify_130(self, res):
         from nest_clear.baseline.session import refresh_existing as refresh_baseline_existing
         from nest_clear.flow.pick_accuracy import refresh_existing as refresh_pickacc_existing
 
         bb, ctx = self._blackboard, self.ctx
         s = bb.read('tooloffset_session')
-        plc_final = bb.read('tooloffset_plc_final')
-        if not isinstance(plc_final, (list, tuple)) or len(plc_final) != 3 or not all(math.isfinite(float(v)) for v in plc_final):
-            return self.fail('PLC 130 最终坐标无效', code='TOOLOFFSET-130-INVALID', where='130 坐标读取', hint='检查 PLC 寄存器 40917–40921 / 40923–40927。')
-        s['plc_final'] = [float(v) for v in plc_final]
-        tol = float(ctx.config.tool_offset['align']['consistency_tolerance_mm'])
+        tol = float(ctx.config.tool_offset['align'].get('final_check_tol_mm', DEFAULT_FINAL_CHECK_TOL_MM))
         p_final = s['p_final']
-        diffs = [abs(a - b) for a, b in zip(s['plc_final'], p_final)]
-        if any(d > tol + 1e-9 for d in diffs):
+        actual = [float(v) for v in res.xyz]
+        s['plc_final'] = actual
+        s['verify_130_settle'] = res.to_record()
+        ok, diffs = check_final_position(actual, p_final, tol)
+        if not ok:
             return self.fail(
-                f"130 最终坐标核对不一致：PLC {s['plc_final']} 与对准记录 {p_final} 偏差 {diffs} 超过公差 {tol:g} mm",
+                f"130 最终坐标核对不一致：实测 {[round(v, 4) for v in actual]}，"
+                f"记录 {[round(v, 4) for v in p_final]}，"
+                f"各轴差 {[round(d, 4) for d in diffs]} mm，允差 {tol:g} mm"
+                f"（{format_settle_diagnostic(res)}）",
                 code='TOOLOFFSET-130-MISMATCH',
                 where='130 最终坐标核对',
-                hint='确认 PLC 在 111/121 后未再移动工具，且 40917–40927 写入了对应工具坐标。',
+                hint='确认 PLC 在 111/121 后未再移动工具，检查实时坐标 40911–40915 稳定性与 final_check_tol_mm。',
             )
 
         tool = s['tool']

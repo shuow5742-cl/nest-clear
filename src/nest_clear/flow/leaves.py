@@ -320,6 +320,7 @@ class SettlePosition(CallWorker):
         target_fn: Callable[[Any], Any] | None = None,
         tol_fn: Callable[[Any], float | None] | None = None,
         on_settled: Callable[[Any, PositionSettleResult], None] | None = None,
+        timeout_statistic: str = "mean",
         clock=time.monotonic,
     ) -> None:
         super().__init__(board, "plc", {"operation": "actual"}, "_settle_sample", name=name)
@@ -330,6 +331,7 @@ class SettlePosition(CallWorker):
         self.target_fn = target_fn
         self.tol_fn = tol_fn
         self.on_settled = on_settled
+        self.timeout_statistic = timeout_statistic
         self.clock = clock
         self._settler: PositionSettler | None = None
         self._pending = False
@@ -348,6 +350,7 @@ class SettlePosition(CallWorker):
             timeout_s=params["timeout_s"],
             target=target,
             tol_mm=tol,
+            timeout_statistic=self.timeout_statistic,
             clock=self.clock,
         )
 

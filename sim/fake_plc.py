@@ -170,7 +170,9 @@ class FakePLC:
             reply = self.wait_reply(task_id, timeout_s)
             records.append({"request_func": request_func, **reply})
             if reply["func_code"] in (111, 121) and finish:
-                self.set_calibration_final(tool, [a + b for a, b in zip(final_xyz, final_error)])
+                final_pos = [a + b for a, b in zip(final_xyz, final_error)]
+                self.set_actual_xyz(final_pos)
+                self.set_calibration_final(tool, final_pos)
                 task_id = self.request(130, tool_id=2)
                 records.append({"request_func": 130, **self.wait_reply(task_id, timeout_s)})
                 return records

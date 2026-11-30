@@ -123,6 +123,7 @@ class ToolCalibrationConfig:
     ref_cone: dict[str, Any] = field(default_factory=dict)
     station_xy_half_mm: float = 3.0
     station_z_max_mm: float = 0.0
+    final_check_tol_mm: float = 0.10
 
 
 @dataclass(frozen=True)
@@ -560,6 +561,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "max_total_mm": 3.0,
             "min_gap_mm": 1.0,
             "consistency_tolerance_mm": 0.05,
+            "final_check_tol_mm": 0.10,
             "position_tolerance_mm": 0.1,
             "fallback_um_per_px": 15.2,
             "max_jacobian_rms_px": 2.0,
@@ -671,7 +673,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     align_cfg = _mapping({**new_offset_defaults["align"], **(offset["align"] if isinstance(offset["align"], dict) else _fail("tool_offset.align", "应为映射"))}, "tool_offset.align", list(new_offset_defaults["align"]))
     if type(align_cfg["max_align_iterations"]) is not int or align_cfg["max_align_iterations"] < 1:
         _fail("tool_offset.align.max_align_iterations", "须为正整数")
-    for key in ("probe_step_xy_mm", "probe_step_z_mm", "align_tol_mm", "max_step_mm", "max_total_mm", "min_gap_mm", "consistency_tolerance_mm", "position_tolerance_mm", "fallback_um_per_px", "max_jacobian_rms_px", "max_jacobian_condition", "frame_std_max_px", "joint_residual_tolerance_px", "gross_residual_px", "gross_gap_diff_mm", "gross_gap_diff_ratio", "scale_mode_relative_tol", "safety_margin_fallback_mm"):
+    for key in ("probe_step_xy_mm", "probe_step_z_mm", "align_tol_mm", "max_step_mm", "max_total_mm", "min_gap_mm", "consistency_tolerance_mm", "final_check_tol_mm", "position_tolerance_mm", "fallback_um_per_px", "max_jacobian_rms_px", "max_jacobian_condition", "frame_std_max_px", "joint_residual_tolerance_px", "gross_residual_px", "gross_gap_diff_mm", "gross_gap_diff_ratio", "scale_mode_relative_tol", "safety_margin_fallback_mm"):
         align_cfg[key] = _number(align_cfg[key], "tool_offset.align." + key, True)
     if align_cfg["probe_step_z_mm"] > 2.0:
         _fail("tool_offset.align.probe_step_z_mm", "Z 向探测步长不得超过 2.0 mm")
@@ -888,10 +890,10 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     tc_data = root["tool_calibration"]
     raw_tc_ref_cone = tc_data.get("ref_cone") if isinstance(tc_data, dict) else None
     if isinstance(tc_data, dict):
-        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, "station_xy_half_mm": 3.0, "station_z_max_mm": 0.0, **tc_data}
+        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, "station_xy_half_mm": 3.0, "station_z_max_mm": 0.0, "final_check_tol_mm": 0.10, **tc_data}
     tc = _mapping(tc_data, "tool_calibration", [
         "directory", "cameras", "detection", "position_tolerance_mm", "tip_tolerance_mm",
-        "consistency_tolerance_mm", "max_iterations", "max_residual_mm", "max_condition",
+        "consistency_tolerance_mm", "final_check_tol_mm", "max_iterations", "max_residual_mm", "max_condition",
         "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_total_mm", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display", "ref_cone", "station_xy_half_mm", "station_z_max_mm",
     ])
     if type(tc["enabled"]) is not bool or type(tc["quality_hard_fail"]) is not bool:
@@ -1012,6 +1014,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _ref_cone_overrides(raw_tc_ref_cone, "tool_calibration.ref_cone"),
         station_xy_half_mm=_number(tc["station_xy_half_mm"], "tool_calibration.station_xy_half_mm", True),
         station_z_max_mm=_number(tc["station_z_max_mm"], "tool_calibration.station_z_max_mm", False),
+        final_check_tol_mm=_number(tc["final_check_tol_mm"], "tool_calibration.final_check_tol_mm", True),
     )
     ensure_calibration_files(directory)
     tools_path = Path(directory) / "tools.yaml"

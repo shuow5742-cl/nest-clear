@@ -3,9 +3,12 @@ from .contract import load_contract
 from .client import PLCClient
 from .handshake import Handshake
 from .position import (
+    DEFAULT_FINAL_CHECK_TOL_MM,
     DEFAULT_SETTLE_CONFIG,
     PositionSettleResult,
     PositionSettler,
+    check_final_position,
+    format_settle_diagnostic,
     read_stable_position,
     settle_params_from_config,
 )

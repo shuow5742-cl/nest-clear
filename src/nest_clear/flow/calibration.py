@@ -14,6 +14,7 @@ from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 from autoweaver.motion_policy.nodes.node import TreeNode, Status
 
+from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic, format_pose, station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.summary import write_tooltip_summary
@@ -99,22 +100,25 @@ class SaveCompensation(Instant):
         bb = self._blackboard
         session = bb.read("tooltip_session")
         baseline = bb.read("tooltip_baseline")
-        final = bb.read("tooltip_final")
         actual = bb.read("actual")
+        settle = bb.read("actual_settle", None)
         expected = session["last_position"] if session["offset"] else baseline.p0
         cfg = self.ctx.config.tool_calibration
-        tol = cfg.consistency_tolerance_mm if session["offset"] else cfg.position_tolerance_mm
-
-        def matches(value: object) -> bool:
-            return (isinstance(value, (tuple, list)) and len(value) == 3
-                    and all(math.isfinite(a) and abs(a - b) <= tol for a, b in zip(value, expected)))
-
-        ok = matches(final) and (session["offset"] or matches(actual))
+        tol = float(getattr(cfg, "final_check_tol_mm", DEFAULT_FINAL_CHECK_TOL_MM))
+        try:
+            ok, diffs = check_final_position(actual, expected, tol)
+        except ValueError:
+            ok, diffs = False, ()
         self.ctx.events.emit("tooltip_consistency", task_id=bb.read("task_id"), tool=session["tool"],
-                             expected=expected, actual=final, realtime=actual if not session["offset"] else None,
-                             tolerance_mm=tol, ok=ok)
+                             expected=expected, actual=actual, realtime=actual,
+                             tolerance_mm=tol, diffs=list(diffs), settle=settle, ok=ok)
         if not ok:
-            fail(f"最终坐标不一致：期望 {format_pose(expected)}，实际 {format_pose(final)}，实时 {format_pose(actual)}，公差 {tol} mm")
+            diff_text = [round(d, 4) for d in diffs] if diffs else "无效"
+            fail(
+                f"130 最终坐标不一致：实测 {format_pose(actual)}，记录 {format_pose(expected)}，"
+                f"各轴差 {diff_text} mm，允差 {tol:g} mm（{format_settle_diagnostic(settle)}）"
+            )
+        final = tuple(float(v) for v in actual)
         result = compute_compensation(baseline, final)
         new = tuple(float(x) for x in result.offset_xyz)
         delta = [float(x) for x in result.delta_xyz]
@@ -161,9 +165,11 @@ def _record_tooltip_arrival(bb: object, res: object) -> None:
 def _tooltip_130_target(bb: object):
     session = bb.read("tooltip_session", None)
     baseline = bb.read("tooltip_baseline", None)
-    if session and not session.get("offset") and baseline is not None:
-        return baseline.p0
-    return None
+    if not session:
+        return None
+    if session.get("offset") and session.get("last_position") is not None:
+        return session["last_position"]
+    return baseline.p0 if baseline is not None else None
 
 
 def finish_branch(ctx: FlowContext) -> TreeNode:
@@ -171,8 +177,6 @@ def finish_branch(ctx: FlowContext) -> TreeNode:
     steps = [
         RecordTask(ctx),
         CheckSession(),
-        CallWorker(ctx.board, "plc", lambda bb: {"operation": "calibration_final",
-                   "tool": bb.read("tooltip_session")["tool"]}, "tooltip_final", name="读取最终标定坐标"),
         SettlePosition(
             ctx.board,
             ctx.config,
@@ -181,8 +185,9 @@ def finish_branch(ctx: FlowContext) -> TreeNode:
             event_name="tooltip_arrival",
             where="换针对刀130核对",
             target_fn=_tooltip_130_target,
-            tol_fn=lambda bb: ctx.config.tool_calibration.position_tolerance_mm,
+            tol_fn=lambda bb: float(getattr(ctx.config.tool_calibration, "final_check_tol_mm", DEFAULT_FINAL_CHECK_TOL_MM)),
             on_settled=_record_tooltip_arrival,
+            timeout_statistic="median",
         ),
         SaveCompensation(ctx),
     ]

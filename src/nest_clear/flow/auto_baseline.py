@@ -19,6 +19,7 @@ from nest_clear.baseline import ref_cone_guard
 from nest_clear.tooloffset.ref_tip_side import station_ref_config
 from nest_clear.baseline.tip_display import TipDisplay, display_frames, publish_hold_deadline
 from nest_clear.baseline.session import persist_baseline, refresh_existing, station_scales_um_per_px
+from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.paths import live_image_file
 from nest_clear.preview.control import close_previews_for
@@ -354,7 +355,9 @@ class AutoBaseline(DeviceSampling):
                 jitter_mm=acfg.arrival_jitter_mm,
                 timeout_s=acfg.arrival_timeout_s,
                 target=self.expected,
-                tol_mm=acfg.arrival_tol_mm if self.expected is not None else None,
+                tol_mm=(acfg.final_check_tol_mm if self.confirming else acfg.arrival_tol_mm)
+                if self.expected is not None else None,
+                timeout_statistic='median' if self.confirming else 'mean',
             )
             self.start_call('plc', {'operation': 'actual'}, 'auto_actual')
             return Status.RUNNING
@@ -416,12 +419,19 @@ class AutoBaseline(DeviceSampling):
         pixels = {name: (math.dist(sample.views[name]['uv'], search.best.views[name]['uv'])
                          if sample.views[name]['uv'] is not None else None) for name in VIEWS}
         threshold = session.cfg.pass_ratio if search.grade == 'pass' else session.cfg.fallback_ratio
-        pos_ok = search.at_position(sample, search.best.xyz)
+        final_tol = float(getattr(session.cfg, 'final_check_tol_mm', DEFAULT_FINAL_CHECK_TOL_MM))
+        pos_ok, pos_diffs = check_final_position(sample.xyz, search.best.xyz, final_tol)
         px_ok = all(d is not None and d <= tolerance for d in pixels.values())
         focus_ok = search.accepted(sample, threshold)
+        pos_detail = (
+            f"实测 {[round(v, 4) for v in sample.xyz]}，"
+            f"记录 {[round(v, 4) for v in search.best.xyz]}，"
+            f"各轴差 {[round(d, 4) for d in pos_diffs]} mm，"
+            f"允差 {final_tol:g} mm（{format_settle_diagnostic(self.arrival)}）"
+        )
         verify_reason = '合格'
         if not pos_ok:
-            verify_reason = '130 复测时工具已偏离最佳点'
+            verify_reason = f'130 复测时工具已偏离最佳点：{pos_detail}'
         elif not px_ok:
             missing = _missing_tip_details(sample)
             verify_reason = f'130 复测针尖未识别（{missing}）' if missing else f'130 复测针尖像素偏差超过 {tolerance:g}px'
@@ -433,11 +443,13 @@ class AutoBaseline(DeviceSampling):
         )
         self.record_verify(self._blackboard.read('task_id'), verify_info)
         session.confirmation = {'actual': sample.xyz, 'views': sample.views, 'pixel_delta': pixels,
-                                'ratios': search.ratios(sample), 'threshold': threshold, 'verify': verify_info}
+                                'ratios': search.ratios(sample), 'threshold': threshold, 'verify': verify_info,
+                                'final_check_tol_mm': final_tol, 'position_diffs_mm': list(pos_diffs),
+                                'arrival': self.arrival}
         archive_images(session.directory, images, 'confirm')
         self._step_archived = True
         if not pos_ok:
-            raise AutoBaselineFailed('130 复测时工具已偏离最佳点，请检查 PLC 是否保持原位后重新建立')
+            raise AutoBaselineFailed(f'130 复测时工具已偏离最佳点（{pos_detail}），请检查 PLC 是否保持原位后重新建立')
         if not px_ok:
             missing = _missing_tip_details(sample)
             if missing:
