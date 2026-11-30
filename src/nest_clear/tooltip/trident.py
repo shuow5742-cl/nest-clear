@@ -1,5 +1,6 @@
 """三棱针背光图像检测。坐标为 (u, v)，方向指向针尖。"""
 from dataclasses import dataclass, replace
+import math
 from time import perf_counter
 import cv2
 import numpy as np
@@ -160,7 +161,7 @@ class TridentTipDetector:
         # lower shaft increases leverage when extrapolating the axis to the tip.
         start_y=max(int(end*.40),end-300); stop_y=end-45
         if stop_y-start_y<30: return done(diagnostic='针身直线段不足')
-        rows, edges, platforms, gradients, widths, esf_profiles, band_gradients = [], [], [], [], [], [], []
+        rows, edges, platforms, gradients, widths, esf_profiles, edge_bands = [], [], [], [], [], [], []
         offsets_esf = np.arange(-6, 6.01, .25)
         pixel_columns = np.arange(width)
         previous_span = None
@@ -198,12 +199,26 @@ class TridentTipDetector:
                 if coordinates.min() >= 0 and coordinates.max() < width:
                     esf_profiles.append((np.interp(coordinates, pixel_columns, row)-body)/(background-body))
             if focus_roi_px is None or y >= end - focus_roi_px / 2:
-                band_lo, band_hi = int(left_u) - 5, int(right_u) + 7
+                # Sample only narrow bands along the two detected edges, excluding
+                # outer background and shaft interior to stay immune to backlight spots.
+                mid = (left_u + right_u) / 2
+                mid_px = round(mid)
+                l_lo = max(0, int(math.floor(left_u)) - 1)
+                l_hi = min(width, int(math.ceil(left_u)) + 4, mid_px)
+                r_lo = max(0, mid_px, int(math.floor(right_u)) - 3)
+                r_hi = min(width, int(math.ceil(right_u)) + 2)
                 if focus_roi_px is not None:
-                    mid = (left_u + right_u) / 2
-                    band_lo = max(band_lo, round(mid - focus_roi_px / 2))
-                    band_hi = min(band_hi, round(mid + focus_roi_px / 2))
-                band_gradients.extend(np.abs(np.diff(row[band_lo:band_hi])))
+                    roi_lo = max(0, round(mid - focus_roi_px / 2))
+                    roi_hi = min(width, round(mid + focus_roi_px / 2))
+                    l_lo, l_hi = max(l_lo, roi_lo), min(l_hi, roi_hi)
+                    r_lo, r_hi = max(r_lo, roi_lo), min(r_hi, roi_hi)
+                row_grads = []
+                if l_hi - l_lo >= 2:
+                    row_grads.extend(np.maximum(0.0, -np.diff(row[l_lo:l_hi])))
+                if r_hi - r_lo >= 2:
+                    row_grads.extend(np.maximum(0.0, np.diff(row[r_lo:r_hi])))
+                if row_grads:
+                    edge_bands.append((len(rows) - 1, row_grads))
         if len(rows) < 10:
             return done(diagnostic='有效针身边缘不足')
         edges = np.asarray(edges)
@@ -218,6 +233,7 @@ class TridentTipDetector:
         good = np.all(deviation < np.maximum(1., 4*np.median(deviation, axis=0)), axis=1)
         if np.count_nonzero(good) < 10:
             return done(diagnostic='连续针身边缘不足')
+        band_gradients = [g for idx_r, row_grads in edge_bands if good[idx_r] for g in row_grads]
         edge_slopes, edge_intercepts = np.polyfit(np.asarray(rows)[good], edges[good], 1)
         slope, intercept = float(edge_slopes.mean()), float(edge_intercepts.mean())
         levels = np.median(np.asarray(platforms)[good], axis=0)

@@ -56,9 +56,12 @@ try:
     command = json.loads(command_path(directory).read_text())
     assert command['command'] == 'auto_baseline_abort'
     assert command['params'] == {'session': 't97'}
-    state.update(active=False, outcome='low', saved=True, jacobian=True, p0=[1, 2, 3])
+    state.update(active=False, outcome='low', saved=True, jacobian=True, p0=[1, 2, 3],
+                 ratios={'front': 0.985, 'side': 0.942})
     app.update_baseline(main, {'child_pid': 123})
-    assert '偏低' in panel.result.cget('text') and '已保存' in panel.result.cget('text')
+    result_text = panel.result.cget('text')
+    assert '偏低' in result_text and '已保存' in result_text
+    assert '98.5%' in result_text and '94.2%' in result_text
     assert panel.result.cget('bg') == '#fef3c7'
     panel.manual.invoke()
     assert not panel.visible

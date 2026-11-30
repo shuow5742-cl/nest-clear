@@ -1,9 +1,28 @@
 """默认值与对刀基准自动建立参数校验。"""
 
-from dataclasses import dataclass, fields
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 import math
 
 from .focus_rules import FOCUS_DEFAULTS
+
+DEFAULT_FOCUS_AXIS = {'front': 'y', 'side': 'x'}
+
+
+def _parse_focus_axis(value):
+    if not isinstance(value, Mapping):
+        raise ValueError('focus_axis 须为包含 front/side 的映射（取值 x 或 y）')
+    unknown = set(value) - set(DEFAULT_FOCUS_AXIS)
+    if unknown:
+        raise ValueError(f'focus_axis 包含未知相机：{sorted(unknown)}')
+    merged = dict(DEFAULT_FOCUS_AXIS)
+    for cam, axis in value.items():
+        if not isinstance(axis, str) or axis.lower() not in ('x', 'y'):
+            raise ValueError(f'focus_axis.{cam} 须为 x 或 y')
+        merged[cam] = axis.lower()
+    if merged['front'] == merged['side']:
+        raise ValueError('focus_axis 中正面与侧面的景深方向不能相同')
+    return merged
 
 
 @dataclass(frozen=True)
@@ -11,6 +30,7 @@ class AutoBaselineConfig:
     edge_margin_px: float = FOCUS_DEFAULTS['edge_margin_px']
     focus_max_px: float = FOCUS_DEFAULTS['focus_max_px']
     frames_per_view: int = 5
+    scan_frames_per_view: int = 3
     focus_roi_px: int = 160
     min_focus_contrast: float = 40.0
     z_probe_mm: float = 0.2
@@ -18,9 +38,10 @@ class AutoBaselineConfig:
     z_center_iterations: int = 4
     z_limit_mm: float = 8.0
     first_half_mm: float = 1.5
-    first_step_mm: float = 0.1
-    next_half_mm: float = 0.6
+    first_step_mm: float = 0.2
+    next_half_mm: float = 0.4
     next_step_mm: float = 0.05
+    focus_axis: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_FOCUS_AXIS))
     line_separation_mm: float = 0.2
     extension_mm: float = 1.0
     xy_limit_mm: float = 2.0
@@ -60,10 +81,14 @@ class AutoBaselineConfig:
             values['dual_gap_tolerance_mm'] = values.pop('cone_agreement_mm')
         if not isinstance(values, dict) or values.keys() - {item.name for item in fields(cls)}:
             raise ValueError('须为 auto_baseline 参数映射，且仅包含已知字段')
+        parsed = dict(values)
         for key, value in values.items():
             if key == 'ref_cone_guard':
                 if value not in ('required', 'off'):
                     raise ValueError('ref_cone_guard 须为 required 或 off（仅仿真/测试）')
+                continue
+            if key == 'focus_axis':
+                parsed[key] = _parse_focus_axis(value)
                 continue
             default = getattr(defaults, key)
             valid = (type(value) is int if type(default) is int else type(value) in (int, float))
@@ -71,7 +96,7 @@ class AutoBaselineConfig:
                 continue
             if not valid or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{key} 须为有限正数，计数须为整数')
-        cfg = cls(**values)
+        cfg = cls(**parsed)
         if not 0 < cfg.fallback_ratio <= cfg.pass_ratio <= 1:
             raise ValueError('须满足 0 < fallback_ratio ≤ pass_ratio ≤ 1')
         if cfg.scale_mode_relative_tol >= 1:
@@ -80,8 +105,8 @@ class AutoBaselineConfig:
             raise ValueError('max_scan_loss 和 retry_range_factor 须小于 1')
         if cfg.fit_points < 3 or cfg.arrival_samples < 2 or cfg.arrival_window_s > cfg.arrival_timeout_s:
             raise ValueError('拟合至少需 3 点，到位窗口至少需 2 点且不得超过超时')
-        if cfg.focus_roi_px < 100 or cfg.frames_per_view < 5:
-            raise ValueError('ROI 须至少 100px，每路须至少采集 5 帧')
+        if cfg.focus_roi_px < 100 or cfg.frames_per_view < 5 or cfg.scan_frames_per_view < 3:
+            raise ValueError('ROI 须至少 100px，验证/复测每路须至少 5 帧，扫描点每路须至少 3 帧')
         if cfg.first_step_mm > cfg.first_half_mm or cfg.next_step_mm > cfg.next_half_mm:
             raise ValueError('扫描步长不得大于半宽')
         return cfg

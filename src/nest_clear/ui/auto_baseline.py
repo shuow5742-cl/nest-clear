@@ -122,7 +122,12 @@ class AutoBaselinePanel:
             badge += f'  ·  PLC {state["reply_code"]}'
         point = state.get('p0')
         p0 = '    '.join(f'{axis} {value:.3f}' for axis, value in zip('XYZ', point)) + ' mm' if point else '—'
-        summary = (f'{badge}     P0  {p0}     雅可比  '
+        ratios = state.get('ratios') or {}
+        front_ratio = ratios.get('front')
+        side_ratio = ratios.get('side')
+        front_txt = f'{front_ratio:.1%}' if front_ratio is not None else '—'
+        side_txt = f'{side_ratio:.1%}' if side_ratio is not None else '—'
+        summary = (f'{badge}     P0  {p0}     比值  正面 {front_txt} / 侧面 {side_txt}     雅可比  '
                    f'{"已存" if state.get("saved") else "已测" if state.get("jacobian") else "—"}'
                    f'     {state.get("rounds", 0)} 轮 / {state.get("steps", 0)} 步 / {state.get("elapsed_s", 0):.1f} s')
         if message and not active:

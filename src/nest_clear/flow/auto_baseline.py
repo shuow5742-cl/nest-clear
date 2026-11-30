@@ -42,7 +42,9 @@ TRACE_COLUMNS = ['task_id', 'stage', 'round', 'step', 'target_x', 'target_y', 't
                  'front_gap_z_mm', 'side_gap_z_mm', 'front_axis_gap_mm', 'side_axis_gap_mm',
                  'front_gap_mode', 'side_gap_mode', 'gap_difference_mm', 'guard_decision',
                  'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason', 'prepare_timings',
-                 'joint_gap_mm', 'joint_residual_rms_px']
+                 'joint_gap_mm', 'joint_residual_rms_px',
+                 *(f'{name}_{key}' for name in VIEWS for key in ('peak', 'ratio', 'peak_scan')),
+                 'verify_passed', 'verify_reason']
 
 
 @contextmanager
@@ -133,9 +135,9 @@ class AutoSession:
             timings['first_pair_s'] = max(camera['first_image_s'] for camera in cameras.values())
         return timings
 
-    def trace(self, task, stage, target, sample, arrival, *, decision='', reason=''):
+    def trace(self, task, stage, target, sample, arrival, *, decision='', reason='', round_no=None, verify_info=None):
         s = self.search
-        row = [task, stage, s.round, s.moves, *(target or (None,) * 3), *sample.xyz,
+        row = [task, stage, s.round if round_no is None else round_no, s.moves, *(target or (None,) * 3), *sample.xyz,
                arrival['wait_s'], arrival['status'], json.dumps(arrival['window'])]
         for name in VIEWS:
             v = sample.views[name]
@@ -151,6 +153,20 @@ class AutoSession:
         row.extend([decision, s.guard_target_z, s.guard_predicted_mm, reason,
                     json.dumps(self.timing_snapshot()) if stage == 'prepare' else None])
         row.extend([gap.joint_gap_mm, gap.joint_residual_rms_px] if gap else [None, None])
+        if verify_info is not None:
+            for name in VIEWS:
+                vinfo = verify_info['views'][name]
+                row.extend([vinfo['peak'], vinfo['ratio'], vinfo['scan_label']])
+            row.extend([verify_info['passed'], verify_info['reason']])
+        elif stage in ('verify', 'confirm'):
+            ratios = s.ratios(sample)
+            for name in VIEWS:
+                peak = s.peaks.get(name)
+                scan_label = f"{peak['stage']}#{peak['round']}" if peak is not None else None
+                row.extend([peak['value'] if peak is not None else None, ratios[name], scan_label])
+            row.extend([None, None])
+        else:
+            row.extend([None] * 8)
         path = self.directory / 'auto_trace.csv'
         new = not path.exists()
         with path.open('a', newline='', encoding='utf-8') as stream:
@@ -172,11 +188,16 @@ class AutoSession:
         current = self.latest if phase == 'failed' else best or self.latest
         scans = s.scans
         curves = {name: sorted(points) for name, points in s.curves.items()}
+        active_axis = (scans[-1].get('axis') or ('y' if scans[-1]['view'] == 'front' else 'x')) if scans else None
         curve_peaks = {}
         for name, points in curves.items():
+            if active_axis != s.focus_axis_name(name):
+                continue
             fit, _ = fit_peak(points, self.cfg.fit_points)
             if fit and fit['value'] > 0:
                 curve_peaks[name] = fit['position']
+        peaks = {name: {'value': p['value'], 'position': p['position'], 'round': p['round'],
+                        'stage': p['stage'], 'axis': p['axis']} for name, p in s.peaks.items()}
         outcome = 'failed' if phase == 'failed' else s.grade
         self.ctx.events.emit('auto_baseline_state', session=self.key, tool=self.tool, phase=phase, stage=stage,
                              message=message, active=active, outcome=outcome, saved=bool(self.saved_path),
@@ -184,7 +205,7 @@ class AutoSession:
                              max_moves=self.cfg.max_moves, elapsed_s=round(time.monotonic()-self.started, 2),
                              p0=best.xyz if best else None, jacobian=bool(s.jacobian),
                              views=current.views if current else {}, ratios=s.ratios(current) if current else {},
-                             curves=curves, scan_axis=('Y' if scans[-1]['view'] == 'front' else 'X') if scans else None,
+                             peaks=peaks, curves=curves, scan_axis=active_axis.upper() if active_axis else None,
                              curve_peaks=curve_peaks, tip_holds=self.holds,
                              cone_clearance=self.latest.clearance.status()
                              if self.latest and self.latest.clearance else None, **details)
@@ -326,6 +347,30 @@ class AutoBaseline(DeviceSampling):
         except Exception as exc:
             return self.fail(exc)
 
+    def expected_frames(self):
+        cfg = self.session.cfg
+        if not self.confirming and self.session.search.best is None and self.session.search.stage in ('scan_x', 'scan_y'):
+            return cfg.scan_frames_per_view
+        return cfg.frames_per_view
+
+    def record_verify(self, task, verify_info):
+        if verify_info is None:
+            return
+        self._step_verify = verify_info
+        self._step_verify_emitted = True
+        self.session.event('verify', task_id=task, step=self.session.search.moves, **verify_info)
+        front = verify_info['views']['front']
+        side = verify_info['views']['side']
+        logger.info(
+            '自动对刀验证 stage=%s round=%s passed=%s front=%.2f/%.2f(%s,%s) side=%.2f/%.2f(%s,%s) reason=%s',
+            verify_info['stage'], verify_info['round'], verify_info['passed'],
+            front['current'] or 0.0, front['peak'] or 0.0,
+            f"{front['ratio']:.1%}" if front['ratio'] is not None else '—', front['scan_label'],
+            side['current'] or 0.0, side['peak'] or 0.0,
+            f"{side['ratio']:.1%}" if side['ratio'] is not None else '—', side['scan_label'],
+            verify_info['reason'],
+        )
+
     def wait_for_position(self):
         cfg = self.session.cfg
         if self.call:
@@ -359,7 +404,7 @@ class AutoBaseline(DeviceSampling):
                 if self.preparing:
                     self.session.prepare_timings['arrival_s'] = now - self.arrival_started
                 self.start_call('calib_camera', {'stage': 'baseline_auto', 'task_id': task, 'actual': xyz,
-                    'target': self.expected, 'frames_per_view': cfg.frames_per_view, 'capture_after': time.monotonic(),
+                    'target': self.expected, 'frames_per_view': self.expected_frames(), 'capture_after': time.monotonic(),
                     'camera_settings': self.confirming,
                     'prepare_timings': self.session.prepare_timings if self.preparing else None}, 'auto_images')
         elif time.monotonic() >= self.next_read:
@@ -371,18 +416,34 @@ class AutoBaseline(DeviceSampling):
         pixels = {name: (math.dist(sample.views[name]['uv'], search.best.views[name]['uv'])
                          if sample.views[name]['uv'] is not None else None) for name in VIEWS}
         threshold = session.cfg.pass_ratio if search.grade == 'pass' else session.cfg.fallback_ratio
+        pos_ok = search.at_position(sample, search.best.xyz)
+        px_ok = all(d is not None and d <= tolerance for d in pixels.values())
+        focus_ok = search.accepted(sample, threshold)
+        verify_reason = '合格'
+        if not pos_ok:
+            verify_reason = '130 复测时工具已偏离最佳点'
+        elif not px_ok:
+            missing = _missing_tip_details(sample)
+            verify_reason = f'130 复测针尖未识别（{missing}）' if missing else f'130 复测针尖像素偏差超过 {tolerance:g}px'
+        elif not focus_ok:
+            verify_reason = search.focus_failure(sample, threshold)
+        verify_info = search.evaluate_verify(
+            sample, 'confirm', threshold, target=search.best.xyz,
+            passed=pos_ok and px_ok and focus_ok, reason=verify_reason,
+        )
+        self.record_verify(self._blackboard.read('task_id'), verify_info)
         session.confirmation = {'actual': sample.xyz, 'views': sample.views, 'pixel_delta': pixels,
-                                'ratios': search.ratios(sample), 'threshold': threshold}
+                                'ratios': search.ratios(sample), 'threshold': threshold, 'verify': verify_info}
         archive_images(session.directory, images, 'confirm')
         self._step_archived = True
-        if not search.at_position(sample, search.best.xyz):
+        if not pos_ok:
             raise AutoBaselineFailed('130 复测时工具已偏离最佳点，请检查 PLC 是否保持原位后重新建立')
-        if any(d is None or d > tolerance for d in pixels.values()):
+        if not px_ok:
             missing = _missing_tip_details(sample)
             if missing:
                 raise AutoBaselineFailed(f'130 复测针尖未识别（{missing}），请保持在最佳点并重新建立')
             raise AutoBaselineFailed(f'130 复测针尖未识别或像素偏差超过 {tolerance:g}px，请保持在最佳点并重新建立')
-        if not search.accepted(sample, threshold):
+        if not focus_ok:
             raise AutoBaselineFailed('130 复测清晰度未达标，请检查两路镜头和工具是否稳定后重新建立')
         cfg = self.ctx.config
         tool = session.tool
@@ -415,10 +476,12 @@ class AutoBaseline(DeviceSampling):
         images = bb.read('auto_images')
         bb.write('auto_images', None, self.name)
         stage = 'confirm' if self.confirming else search.stage
+        round_no = search.round
         task = bb.read('task_id')
         guarded = session.cfg.ref_cone_guard == 'required'
         search.guard_target_z = search.guard_predicted_mm = None
-        missing = [name for name in VIEWS if len(images.frames.get(name, ())) != session.cfg.frames_per_view]
+        expected_frames = self.expected_frames()
+        missing = [name for name in VIEWS if len(images.frames.get(name, ())) != expected_frames]
         if guarded and missing:
             self.fail_capture('缺少完整双路对刀图像（' + '、'.join(missing) + '）')
         timings = session.prepare_timings if stage == 'prepare' else None
@@ -426,6 +489,8 @@ class AutoBaseline(DeviceSampling):
         if not all(camera_timings.get(name, {}).get('first_image_mono') for name in VIEWS):
             publish_raw_images(self.ctx.events.directory, images)
         self._step_archived = False
+        self._step_verify = None
+        self._step_verify_emitted = False
         if stage == 'prepare':
             with timed(timings, 'archive_s'):
                 archive_images(session.directory, images, 'prepare')
@@ -459,10 +524,14 @@ class AutoBaseline(DeviceSampling):
                 return self.reply(111 if session.tool == 1 else 121)
             with timed(timings, 'guard_s' if guarded else 'search_s'):
                 target = search.step(sample)
+            if search.last_verify is not None:
+                self.record_verify(task, search.last_verify)
             sample = search.current
             if guarded and len(search.z_constraints) > limits:
                 decision = '通过（限幅）'
         except Exception as exc:
+            if not self._step_verify_emitted and search.last_verify is not None:
+                self.record_verify(task, search.last_verify)
             if not self._step_archived:
                 archive_images(session.directory, images, f'failed_{stage}')
                 self._step_archived = True
@@ -477,8 +546,9 @@ class AutoBaseline(DeviceSampling):
         finally:
             if sample is not None:
                 session.latest = sample
-                session.trace(task, stage, self.expected, sample, self.arrival, decision=decision, reason=reason)
-                session.event('tip_frames', task_id=task, stage=stage, round=search.round, step=search.moves,
+                session.trace(task, stage, self.expected, sample, self.arrival, decision=decision, reason=reason,
+                              round_no=round_no, verify_info=self._step_verify)
+                session.event('tip_frames', task_id=task, stage=stage, round=round_no, step=search.moves,
                               views={name: {
                                   'uv': sample.views[name]['uv'],
                                   'edge': sample.views[name]['edge'],

@@ -303,3 +303,23 @@ def test_prepare_reuses_recent_preview_but_reopens_expired_preview(monkeypatch):
         assert timings['cameras']['side']['warmup_discarded'] == 3
     finally:
         worker.on_stop()
+
+
+def test_baseline_auto_steady_state_captures_in_parallel():
+    import threading
+
+    cameras = {name: {'backend': 'mock'} for name in ('front', 'side')}
+    worker = CalibCameraWorker(cameras)
+    worker.open()
+    rendezvous = threading.Barrier(2)
+    for camera in worker.cameras.values():
+        original_capture = camera.capture
+        def parallel_capture(original_capture=original_capture):
+            rendezvous.wait(3)
+            return original_capture()
+        camera.capture = parallel_capture
+    try:
+        images = worker.execute({'stage': 'baseline_auto', 'frames_per_view': 3})
+        assert all(len(images.frames[name]) == 3 for name in ('front', 'side'))
+    finally:
+        worker.on_stop()

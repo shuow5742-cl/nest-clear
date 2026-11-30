@@ -66,6 +66,7 @@ class CalibCameraWorker(AsyncRequestWorker):
         self._roles_lock = threading.RLock()
         self._last_roles = None
         self._preview_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._retained_previews = {}
         for name in ("front", "side"):
             config = dict(cameras[name])
@@ -261,7 +262,8 @@ class CalibCameraWorker(AsyncRequestWorker):
                     return worker.execute({"stage": "preview", "task_id": payload.get("task_id")})[0]
                 try:
                     self._warmup_camera(name, read_preview, timing, payload.get("task_id"))
-                    self._needs_warmup.discard(name)
+                    with self._state_lock:
+                        self._needs_warmup.discard(name)
                 finally:
                     timing['warmup_s'] = time.monotonic() - started
             elif count > 1 and camera.backend == "uvc":
@@ -299,7 +301,8 @@ class CalibCameraWorker(AsyncRequestWorker):
             raise RuntimeError(f"{detail}：{exc}") from exc
         finally:
             if worker.needs_reopen:
-                self.blocked.add(name)
+                with self._state_lock:
+                    self.blocked.add(name)
 
     def _prepare_camera(self, name, payload, roles, timing):
         if not self.opened:
@@ -337,6 +340,16 @@ class CalibCameraWorker(AsyncRequestWorker):
                 raise self._camera_error(exc) from exc
             yield name, frames
 
+    def _capture_parallel(self, payload, camera_timings):
+        try:
+            with ThreadPoolExecutor(max_workers=len(self.cameras), thread_name_prefix='baseline-camera') as pool:
+                pending = {name: pool.submit(self._capture_camera, name, payload, camera_timings[name])
+                           for name in self.cameras}
+                return [(name, future.result()) for name, future in pending.items()]
+        except Exception as exc:
+            self.on_stop()
+            raise self._camera_error(exc) from exc
+
     def execute(self, payload: dict[str, Any]) -> CaptureImages:
         """取得两视图；五帧请求只返回在该请求之后发起的新取图。"""
         timings = payload.get('prepare_timings')
@@ -347,7 +360,10 @@ class CalibCameraWorker(AsyncRequestWorker):
             timings['cameras'] = camera_timings
         if timings is None:
             self.open()
-            captured = self._capture_serial(payload, camera_timings)
+            if payload.get("stage") == "baseline_auto":
+                captured = self._capture_parallel(payload, camera_timings)
+            else:
+                captured = self._capture_serial(payload, camera_timings)
         else:
             captured = self._capture_prepare(payload, timings).items()
 

@@ -106,3 +106,21 @@ def test_narrow_bright_halo_does_not_pull_the_axis(mirror):
     assert result.focused
     expected = frame.shape[1] - 1 - 300 if mirror else 300
     assert abs(result.point_uv[0] - expected) < .25
+
+
+def test_band_gradient_ignores_background_texture_near_shaft():
+    detector = TridentTipDetector()
+    clean = cv2.GaussianBlur(scene(), (0, 0), 2)
+    textured = clean.copy()
+    # Add strong dark/bright texture inside the 160px ROI and bright LED spots 4px outside the shaft (285..315).
+    textured[120:410, 225:255] = 35
+    textured[120:410, 345:375] = 35
+    textured[120:410, 276:281] = 255
+    textured[120:410, 320:325] = 255
+
+    res_clean = detector.detect(clean, focus_roi_px=160)
+    res_textured = detector.detect(textured, focus_roi_px=160)
+    assert res_clean.focused and res_textured.focused
+    assert res_textured.sharpness['band_gradient_p995'] == pytest.approx(
+        res_clean.sharpness['band_gradient_p995'], rel=0.02
+    )

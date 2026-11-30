@@ -13,6 +13,8 @@ from nest_clear.tooltip import fit_view_jacobian
 from nest_clear.tooltip.ref_cone_gap import SCALE_MODE, observable_jacobian
 
 VIEWS = ('front', 'side')
+AXIS_INDEX = {'x': 0, 'y': 1}
+AXIS_NAME = {0: 'x', 1: 'y'}
 
 
 class AutoBaselineFailed(Exception):
@@ -115,12 +117,21 @@ class AutoSearch:
         self.best = None
         self.grade = None
         self.jacobian = {}
+        self.last_verify = None
+        self.verifications = []
         self.generator = self.search()
         self.target = next(self.generator)
+
+    def focus_axis_name(self, name):
+        return self.cfg.focus_axis[name]
+
+    def focus_axis_index(self, name):
+        return AXIS_INDEX[self.focus_axis_name(name)]
 
     def step(self, sample):
         self.current = sample
         self.guard_target_z = self.guard_predicted_mm = None
+        self.last_verify = None
         try:
             self.target = self.generator.send(sample)
         except StopIteration:
@@ -416,6 +427,9 @@ class AutoSearch:
         return rows
 
     def scan(self, center, axis, name):
+        expected_axis = self.focus_axis_index(name)
+        if axis != expected_axis:
+            raise ValueError(f'{name} 参考峰必须来自其景深方向 {self.focus_axis_name(name)}，不能来自 {AXIS_NAME[axis]}')
         self.stage = 'scan_y' if axis == 1 else 'scan_x'
         half = self.cfg.first_half_mm if self.round == 1 else self.cfg.next_half_mm
         step = self.cfg.first_step_mm if self.round == 1 else self.cfg.next_step_mm
@@ -426,7 +440,8 @@ class AutoSearch:
             self.curves = {n: [] for n in VIEWS}
             lo = max(low_limit, center[axis] - half)
             hi = min(high_limit, center[axis] + half)
-            info = {'round': self.round, 'view': name, 'attempt': attempt, 'anchor': center,
+            info = {'round': self.round, 'view': name, 'stage': self.stage, 'axis': AXIS_NAME[axis],
+                    'focus_axis': self.focus_axis_name(name), 'attempt': attempt, 'anchor': center,
                     'range': [lo, hi], 'bounds': [low_limit, high_limit]}
             self.scans.append(info)
             rows = yield from self.sweep(center, axis, lo, hi, step)
@@ -447,8 +462,10 @@ class AutoSearch:
                     fit_rows = sorted((s.xyz for s in complete), key=lambda p: p[axis])
                     point = tuple(float(np.interp(peak['position'], [p[axis] for p in fit_rows],
                                                   [p[i] for p in fit_rows])) for i in range(3))
-                    info.update(peak=peak, point=point)
-                    self.peaks[name] = peak
+                    peak_record = {**peak, 'round': self.round, 'stage': self.stage,
+                                   'axis': AXIS_NAME[axis], 'attempt': attempt}
+                    info.update(peak=peak_record, point=point)
+                    self.peaks[name] = peak_record
                     self.peak_samples[name].append(point)
                     return point
                 if not direction:
@@ -467,7 +484,7 @@ class AutoSearch:
                 lo, hi = min(lo, end), max(hi, end)
 
     def line(self, name):
-        cross = 0 if name == 'front' else 1
+        cross = 1 - self.focus_axis_index(name)
         points = self.peak_samples[name]
         if len(points) < 2:
             return None
@@ -505,8 +522,9 @@ class AutoSearch:
     def accepted(self, sample, ratio):
         return self.score(sample) >= ratio and all(self.edge_ok(sample, n) for n in VIEWS)
 
-    def focus_failure(self, sample):
+    def focus_failure(self, sample, threshold=None):
         ratios = self.ratios(sample)
+        limit = self.cfg.fallback_ratio if threshold is None else threshold
         details = []
         for name, ratio in ratios.items():
             label = CAMERA_AXES[name]['label']
@@ -516,20 +534,56 @@ class AutoSearch:
                     details.append(f'{_missing_tip_details(sample, (name,))}未识别到可靠针尖')
                 else:
                     details.append(f'{label}未识别到有效针尖清晰度')
-            elif ratio < self.cfg.fallback_ratio:
+            elif ratio < limit:
                 details.append(f'{label}在最佳双路点清晰度只有 {ratio:.0%}')
             elif not self.edge_ok(sample, name):
                 details.append(f'{label}边缘宽度超限（{self.cfg.focus_max_px:g}px）')
         return '；'.join(details) + '，请检查对应相机镜头对焦、背光和针尖位置'
 
+    def evaluate_verify(self, sample, stage, threshold, *, target=None, delta=None, passed=None, reason=''):
+        ratios = self.ratios(sample)
+        views = {}
+        for name in VIEWS:
+            view = sample.views[name]
+            peak = self.peaks.get(name)
+            scan_ref = (
+                {'round': int(peak['round']), 'stage': peak['stage'], 'axis': peak['axis'], 'attempt': int(peak['attempt'])}
+                if peak is not None else None
+            )
+            views[name] = {
+                'current': float(view['focus']) if view['focus'] is not None else None,
+                'edge_width_px': float(view['edge']) if view['edge'] is not None else None,
+                'peak': float(peak['value']) if peak is not None else None,
+                'peak_position_mm': float(peak['position']) if peak is not None else None,
+                'ratio': float(ratios[name]) if ratios[name] is not None else None,
+                'edge_ok': bool(self.edge_ok(sample, name)),
+                'scan': scan_ref,
+                'scan_label': f"{peak['stage']}#{peak['round']}" if peak is not None else '',
+            }
+        accepted = bool(self.accepted(sample, threshold))
+        return {
+            'round': int(self.round),
+            'stage': stage,
+            'target': [float(v) for v in target] if target is not None else None,
+            'actual': [float(v) for v in sample.xyz],
+            'threshold': float(threshold),
+            'accepted': accepted,
+            'passed': accepted if passed is None else bool(passed),
+            'reason': reason or ('合格' if accepted else self.focus_failure(sample, threshold)),
+            'intersection_delta_mm': float(delta) if delta is not None else None,
+            'views': views,
+        }
+
     def search_xy(self, centered):
         center = centered.xyz
         previous = None
         validation = centered
+        front_axis = self.focus_axis_index('front')
+        side_axis = self.focus_axis_index('side')
         for self.round in range(1, self.cfg.max_rounds + 1):
-            front = yield from self.scan(center, 1, 'front')
-            side_center = (center[0], front[1], center[2])
-            side = yield from self.scan(side_center, 0, 'side')
+            front = yield from self.scan(center, front_axis, 'front')
+            side_center = axis_point(center, front_axis, front[front_axis])
+            side = yield from self.scan(side_center, side_axis, 'side')
             lines = {name: self.line(name) for name in VIEWS}
             intersection = None
             if all(lines.values()):
@@ -537,15 +591,31 @@ class AutoSearch:
                 if abs(np.linalg.det(normals)) > 1e-6:
                     xy = np.linalg.solve(normals, [lines[n]['constant'] for n in VIEWS])
                     intersection = (float(xy[0]), float(xy[1]), center[2])
-            target = intersection or (side[0], front[1], center[2])
+            target = intersection or tuple(
+                front[i] if i == front_axis else side[i] if i == side_axis else center[i] for i in range(3)
+            )
             delta = math.dist(intersection, previous) if intersection is not None and previous is not None else None
             record = {'round': self.round, 'peaks': dict(self.peaks), 'lines': lines, 'intersection': intersection,
                       'intersection_delta_mm': delta, 'target': target}
             self.rounds.append(record)
             validation = yield from self.approach(target, 'verify')
-            record.update(actual=validation.xyz, ratios=self.ratios(validation))
-            if self.accepted(validation, self.cfg.pass_ratio) and (
-                    (delta is not None and delta < self.cfg.convergence_mm) or self.round == self.cfg.max_rounds):
+            accepted = self.accepted(validation, self.cfg.pass_ratio)
+            converged = (delta is not None and delta < self.cfg.convergence_mm) or self.round == self.cfg.max_rounds
+            passed = accepted and converged
+            if not accepted:
+                reason = self.focus_failure(validation, self.cfg.pass_ratio)
+            elif not converged:
+                reason = ('首次求交点，继续下一轮收敛' if delta is None
+                          else f'交点变化 {delta:.3f}mm ≥ {self.cfg.convergence_mm:g}mm，继续下一轮')
+            else:
+                reason = '合格'
+            verify_record = self.evaluate_verify(
+                validation, 'verify', self.cfg.pass_ratio, target=target, delta=delta, passed=passed, reason=reason,
+            )
+            self.last_verify = verify_record
+            self.verifications.append(verify_record)
+            record.update(actual=validation.xyz, ratios=self.ratios(validation), passed=passed, verify_reason=reason)
+            if passed:
                 return validation, 'pass'
             center = (validation.xyz[0], validation.xyz[1], centered.xyz[2])
             previous = intersection
@@ -554,9 +624,17 @@ class AutoSearch:
                       and all(self.edge_ok(s, n) for n in VIEWS)]
         best = max(candidates, key=self.score, default=validation)
         if not self.accepted(best, self.cfg.fallback_ratio):
+            self.last_verify = self.evaluate_verify(best, 'fallback_verify', self.cfg.fallback_ratio, passed=False)
+            self.verifications.append(self.last_verify)
             raise AutoBaselineFailed(self.focus_failure(best))
-        best = yield from self.approach((best.xyz[0], best.xyz[1], centered.xyz[2]), 'verify')
-        if not self.accepted(best, self.cfg.fallback_ratio):
+        fallback_target = (best.xyz[0], best.xyz[1], centered.xyz[2])
+        best = yield from self.approach(fallback_target, 'verify')
+        fallback_ok = self.accepted(best, self.cfg.fallback_ratio)
+        self.last_verify = self.evaluate_verify(
+            best, 'fallback_verify', self.cfg.fallback_ratio, target=fallback_target, passed=fallback_ok,
+        )
+        self.verifications.append(self.last_verify)
+        if not fallback_ok:
             raise AutoBaselineFailed(self.focus_failure(best))
         return best, 'low'
 

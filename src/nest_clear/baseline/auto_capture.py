@@ -48,10 +48,14 @@ class FocusCapture:
         return hit.point_uv, focus, edge, '', guard_uv
 
     def measure(self, images, xyz):
+        allowed = {self.config.frames_per_view, self.config.scan_frames_per_view}
+        counts = {len(images.frames[name]) for name in VIEWS}
+        if len(counts) != 1:
+            raise ValueError(f'双路采集帧数不一致：{ {name: len(images.frames[name]) for name in VIEWS} }')
         views = {}
         for name in VIEWS:
             frames = images.frames[name]
-            if len(frames) != self.config.frames_per_view:
+            if len(frames) not in allowed:
                 raise ValueError(f'{name} 采集帧数错误：{len(frames)}')
             rows = [self.measure_frame(name, frame) for frame in frames]
             minimum = len(rows) // 2 + 1

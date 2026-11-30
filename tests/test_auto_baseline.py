@@ -17,7 +17,7 @@ from autoweaver.worker.clock import BTClock
 from nest_clear.baseline.auto_capture import FocusCapture
 from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
 from nest_clear.baseline.auto_config import AutoBaselineConfig
-from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS
+from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, fit_peak
 from nest_clear.comm import load_contract
 from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.handshake import Handshake
@@ -136,7 +136,7 @@ def test_search_range_step_limit_and_missing_retry():
 @pytest.mark.parametrize('side_ratio,outcome', [(.90, 'pass'), (.88, 'low'), (.78, None)])
 def test_with_asymmetric_measured_focus(side_ratio, outcome):
     model = FocusPlanes(0)
-    cfg = replace(SIM_CONFIG, max_rounds=1)
+    cfg = replace(SIM_CONFIG, max_rounds=1, first_step_mm=0.1)
     # A high side-camera peak in an unusable front frame. The two-view samples
     # near the intersection have the same weaker side score on every revisit.
     def sample(search, xyz):
@@ -247,6 +247,7 @@ class MemoryCamera(AsyncRequestWorker):
         self.cone_rows = None
         self.missing_tip = None
         self.targets = []
+        self.frame_counts = []
 
     def execute(self, payload):
         if self.error:
@@ -254,6 +255,7 @@ class MemoryCamera(AsyncRequestWorker):
         images = CaptureImages()
         images.sample = self.model.sample(payload['actual'], shift_px=self.shift)
         self.targets.append(payload.get('target'))
+        self.frame_counts.append(payload.get('frames_per_view'))
         for n in VIEWS:
             frame = np.full((8, 8), 225, np.uint8)
             if self.cone_rows:
@@ -359,11 +361,33 @@ def test_wire_protocol_confirm_and_compatibility(plc_loop, tool, shift, reply):
     assert (directory / 'confirm_side_03.png').is_file()
     trace = (directory / 'auto_trace.csv').read_text().splitlines()
     assert 'actual_x' in trace[0] and 'side_u' in trace[0] and ',confirm,' in trace[-1]
+    with (directory / 'auto_trace.csv').open(encoding='utf-8') as stream:
+        trace_rows = list(csv.DictReader(stream))
+    scan_rows = [r for r in trace_rows if r['stage'] in ('scan_x', 'scan_y')]
+    non_scan_rows = [r for r in trace_rows if r['stage'] not in ('scan_x', 'scan_y')]
+    assert len(camera.frame_counts) == len(trace_rows)
+    assert all(cnt == 3 for cnt, row in zip(camera.frame_counts, trace_rows) if row['stage'] in ('scan_x', 'scan_y'))
+    assert all(cnt == 5 for cnt, row in zip(camera.frame_counts, trace_rows) if row['stage'] not in ('scan_x', 'scan_y'))
+    assert scan_rows and non_scan_rows
+    verify_rows = [r for r in trace_rows if r['stage'] in ('verify', 'confirm') and r['verify_passed']]
+    assert verify_rows
+    for vr in verify_rows:
+        assert vr['front_peak_scan'].startswith('scan_y#')
+        assert vr['side_peak_scan'].startswith('scan_x#')
+        assert float(vr['front_peak']) > 0 and float(vr['side_peak']) > 0
+        assert float(vr['front_ratio']) > 0 and float(vr['side_ratio']) > 0
     history = [json.loads(row) for row in (directory / 'events.jsonl').read_text().splitlines()]
     req_rep = [row for row in history if row['event'] in ('request', 'reply')]
     assert req_rep and all(a['event'] == 'request' and b['event'] == 'reply' and a['task_id'] == b['task_id']
                for a, b in zip(req_rep[::2], req_rep[1::2]))
     assert any(row['event'] == 'tip_frames' for row in history)
+    verify_events = [row for row in history if row['event'] == 'verify']
+    assert len(verify_events) >= 2
+    assert any(row['stage'] == 'confirm' and row['passed'] is (reply == 130) for row in verify_events)
+    for ve in verify_events:
+        assert ve['views']['front']['scan']['stage'] == 'scan_y'
+        assert ve['views']['side']['scan']['stage'] == 'scan_x'
+        assert ve['views']['front']['ratio'] is not None and ve['views']['side']['ratio'] is not None
     assert (directory / 'prepare_front_01.png').is_file() and (directory / 'prepare_side_05.png').is_file()
     if reply == 131:
         assert path.read_bytes() == old
@@ -741,3 +765,141 @@ def test_non_prepare_failure_archives_failed_step_frames(plc_loop):
     assert any(session.directory.glob('failed_*_side_05.png'))
     result = json.loads((session.directory / 'auto_result.json').read_text(encoding='utf-8'))
     assert '2/5' in result['failure_reason']
+
+
+def test_focus_axis_config_and_cross_axis_isolation():
+    default = AutoBaselineConfig.parse({})
+    assert default.focus_axis == {'front': 'y', 'side': 'x'}
+    assert default.first_step_mm == 0.2
+    assert default.next_half_mm == 0.4
+    assert default.scan_frames_per_view == 3
+    assert AutoBaselineConfig.parse({'focus_axis': {'front': 'X', 'side': 'Y'}}).focus_axis == {'front': 'x', 'side': 'y'}
+    for bad in ({'front': 'z'}, {'front': 'y', 'side': 'y'}, {'top': 'x'}, 'y'):
+        with pytest.raises(ValueError, match='focus_axis'):
+            AutoBaselineConfig.parse({'focus_axis': bad})
+
+    model = FocusPlanes(15)
+    def sample_with_spurious_cross_peak(search, xyz):
+        s = model.sample(xyz)
+        if search.stage == 'scan_x':
+            s.views['front']['focus'] = 999.0
+        elif search.stage == 'scan_y':
+            s.views['side']['focus'] = 999.0
+        return s
+
+    search = drive_search(model, config=SIM_CONFIG, sample=sample_with_spurious_cross_peak)
+    assert search.grade == 'pass'
+    assert search.peaks['front']['stage'] == 'scan_y' and search.peaks['front']['axis'] == 'y'
+    assert search.peaks['side']['stage'] == 'scan_x' and search.peaks['side']['axis'] == 'x'
+    assert search.peaks['front']['value'] < 5.0 and search.peaks['side']['value'] < 5.0
+    assert search.scans[0]['samples'] == 16
+    assert search.scans[2]['samples'] == 17
+    with pytest.raises(ValueError, match='景深方向'):
+        next(search.scan((0.0, 0.0, 0.0), 0, 'front'))
+
+
+def test_synthetic_background_texture_does_not_inflate_reference_peak():
+    model = FocusPlanes(15)
+    cfg = replace(SIM_CONFIG, max_rounds=2)
+    capture = FocusCapture({n: {'method': 'trident'} for n in VIEWS}, cfg)
+
+    def render_with_bg_texture(search, xyz):
+        images = CaptureImages()
+        for name in VIEWS:
+            frame = model.render(name, xyz, size=(520, 520))
+            if name == 'front' and (search.stage == 'scan_x' or abs(xyz[1]) > 0.35):
+                # Strong backlight LED texture in ROI and 4px outside the shaft should not inflate front focus.
+                u = round(model.point(name, xyz, (260, 260))[0])
+                frame[120:420, max(0, u - 70):max(0, u - 40)] = 30
+                frame[120:420, min(520, u + 40):min(520, u + 70)] = 30
+                frame[120:420, max(0, u - 26):max(0, u - 21)] = 160
+                frame[120:420, max(0, u - 21):max(0, u - 19)] = 255
+                frame[120:420, min(520, u + 19):min(520, u + 21)] = 255
+                frame[120:420, min(520, u + 21):min(520, u + 26)] = 160
+            count = cfg.scan_frames_per_view if search.stage in ('scan_x', 'scan_y') else cfg.frames_per_view
+            images.frames[name] = [frame] * count
+        return capture.measure(images, xyz)
+
+    search = drive_search(model, start=(*START[:2], 1.5), config=cfg, sample=render_with_bg_texture)
+    assert math.dist(search.best.xyz, (0, 0, 0)) < .05
+    assert search.peaks['front']['stage'] == 'scan_y'
+    assert search.peaks['side']['stage'] == 'scan_x'
+    # The front peak must match the true focus around Y=0, not the off-focus textured region.
+    assert abs(search.peaks['front']['position']) < .05
+    assert search.grade == 'pass'
+
+
+def test_replay_autobase5_trace_picks_focus_axis_and_passes_round3_verify():
+    trace_path = Path('/home/shuow/nest-clear-field/20261130_autobase5/auto_trace.csv')
+    if not trace_path.is_file():
+        pytest.skip(f'现场回放日志不存在：{trace_path}')
+    with trace_path.open(encoding='utf-8') as stream:
+        rows = list(csv.DictReader(stream))
+
+    def to_sample(row):
+        xyz = (float(row['actual_x']), float(row['actual_y']), float(row['actual_z']))
+        return Sample(xyz, {
+            'front': {
+                'uv': [float(row['front_u']), float(row['front_v'])],
+                'edge': float(row['front_edge']),
+                'focus': float(row['front_focus']),
+                'size': [1920, 1080],
+                'identified_frames': int(row['front_identified_frames']),
+                'measured_frames': int(row['front_measured_frames']),
+                'reasons': [],
+            },
+            'side': {
+                'uv': [float(row['side_u']), float(row['side_v'])],
+                'edge': float(row['side_edge']),
+                'focus': float(row['side_focus']),
+                'size': [1920, 1080],
+                'identified_frames': int(row['side_identified_frames']),
+                'measured_frames': int(row['side_measured_frames']),
+                'reasons': [],
+            },
+        })
+
+    def fit_stage(stage, rnd, view_name, axis_col, metric_fn):
+        pts = [(float(r[axis_col]), metric_fn(r)) for r in rows if r['stage'] == stage and r['round'] == str(rnd)]
+        peak, direction = fit_peak(pts, 5)
+        assert peak is not None and direction == 0
+        return {**peak, 'round': rnd, 'stage': stage, 'axis': 'y' if stage == 'scan_y' else 'x', 'attempt': 1}
+
+    # Verify edge-inverse at scan_x start does not exceed scan_y peak.
+    r1_edge_peak = fit_stage('scan_y', 1, 'front', 'actual_y', lambda r: 1.0 / float(r['front_edge']))
+    scan_x_start_inv_edges = [
+        1.0 / float(r['front_edge'])
+        for r in rows if r['stage'] == 'scan_x' and r['round'] == '1' and float(r['actual_x']) < -12.05
+    ]
+    assert max(scan_x_start_inv_edges) < r1_edge_peak['value']
+
+    # Replay round 1 & round 2 peaks (each camera strictly from its focus_axis scan) + round 3 verify row (step 122).
+    cfg = AutoBaselineConfig(ref_cone_guard='off')
+    search = AutoSearch(cfg, ((-30, 30), (200, 250), (-50, 0)))
+    search.round = 1
+    search.peaks['front'] = fit_stage('scan_y', 1, 'front', 'actual_y', lambda r: float(r['front_focus']))
+    search.peaks['side'] = fit_stage('scan_x', 1, 'side', 'actual_x', lambda r: float(r['side_focus']))
+    # Front scan_x spurious peak (~184) must never affect front reference peak.
+    assert search.peaks['front']['value'] < 150.0
+
+    search.round = 2
+    search.peaks['front'] = fit_stage('scan_y', 2, 'front', 'actual_y', lambda r: float(r['front_focus']))
+    search.peaks['side'] = fit_stage('scan_x', 2, 'side', 'actual_x', lambda r: float(r['side_focus']))
+    assert search.peaks['front']['value'] < 160.0
+
+    # Field trace row 122 (round=3, stage=verify in CSV) had front=164.12, side=155.50.
+    verify_step_122 = to_sample(next(r for r in rows if r['step'] == '122'))
+    verify_r2 = search.evaluate_verify(verify_step_122, 'verify', cfg.pass_ratio)
+    assert verify_r2['accepted'] is True
+    assert verify_r2['views']['front']['scan']['stage'] == 'scan_y'
+    assert verify_r2['views']['side']['scan']['stage'] == 'scan_x'
+    assert verify_r2['views']['front']['ratio'] >= cfg.pass_ratio
+    assert verify_r2['views']['side']['ratio'] >= cfg.pass_ratio
+
+    # Also verify against round 3 scan_y peak (~164.6): 164.12 / 164.60 ≈ 0.997 >= 0.90.
+    search.round = 3
+    search.peaks['front'] = fit_stage('scan_y', 3, 'front', 'actual_y', lambda r: float(r['front_focus']))
+    verify_r3 = search.evaluate_verify(verify_step_122, 'verify', cfg.pass_ratio)
+    assert verify_r3['accepted'] is True
+    assert verify_r3['views']['front']['ratio'] == pytest.approx(164.12 / 164.60, abs=0.005)
+    assert verify_r3['views']['side']['ratio'] >= cfg.pass_ratio
