@@ -346,10 +346,16 @@ class AutoBaseline(DeviceSampling):
                 self.session.state('confirm', '130 原地复测：采图识别…')
             elif not starting:
                 self.session.state()
-            self.arrival_started = time.monotonic()
-            self.next_read = self.arrival_started
-            self.samples = deque(maxlen=self.session.cfg.arrival_samples)
+            acfg = self.session.cfg
             self.arrival = None
+            self.begin_settle(
+                interval_s=acfg.arrival_window_s / max(1, acfg.arrival_samples - 1),
+                samples=acfg.arrival_samples,
+                jitter_mm=acfg.arrival_jitter_mm,
+                timeout_s=acfg.arrival_timeout_s,
+                target=self.expected,
+                tol_mm=acfg.arrival_tol_mm if self.expected is not None else None,
+            )
             self.start_call('plc', {'operation': 'actual'}, 'auto_actual')
             return Status.RUNNING
         except Exception as exc:
@@ -380,43 +386,29 @@ class AutoBaseline(DeviceSampling):
         )
 
     def wait_for_position(self):
-        cfg = self.session.cfg
-        if self.call:
-            status = self.tick_call()
-            if status == Status.RUNNING:
-                return
-            if status == Status.FAILURE:
-                raise RuntimeError('读 PLC 实时坐标失败：' + str(self._blackboard.read('error')))
-            now = time.monotonic()
-            point = tuple(map(float, self._blackboard.read('auto_actual')))
-            if len(point) != 3 or not all(map(math.isfinite, point)):
-                raise ValueError('PLC 实时坐标无效')
-            if self.session.search.initial is None:
-                self.session.search.set_initial(point)
-            self.samples.append((now, point))
-            self.next_read = now + cfg.arrival_window_s / (cfg.arrival_samples - 1)
-            values = [sample for _, sample in self.samples]
-            stable = len(values) >= cfg.arrival_samples and all(
-                max(axis) - min(axis) <= cfg.arrival_jitter_mm for axis in zip(*values))
-            arrived = self.expected is None or all(
-                max(abs(value - target) for value in axis) <= cfg.arrival_tol_mm + 1e-8
-                for axis, target in zip(zip(*values), self.expected))
-            if (stable and arrived) or now - self.arrival_started >= cfg.arrival_timeout_s:
-                xyz = tuple(float(v) for v in np.mean(values, axis=0))
-                window = [[round(t - self.arrival_started, 4), *p] for t, p in self.samples]
-                self.arrival = {'wait_s': round(now-self.arrival_started, 4), 'status': 'ok' if stable and arrived else 'timeout',
-                                'window': window, 'target': self.expected, 'actual': xyz, 'stable': stable}
-                task = self._blackboard.read('task_id')
-                self.ctx.events.emit('auto_baseline_arrival', task_id=task, **self.arrival)
-                self.session.search.check_position(xyz)
-                if self.preparing:
-                    self.session.prepare_timings['arrival_s'] = now - self.arrival_started
-                self.start_call('calib_camera', {'stage': 'baseline_auto', 'task_id': task, 'actual': xyz,
-                    'target': self.expected, 'frames_per_view': self.expected_frames(), 'capture_after': time.monotonic(),
-                    'camera_settings': self.confirming,
-                    'prepare_timings': self.session.prepare_timings if self.preparing else None}, 'auto_images')
-        elif time.monotonic() >= self.next_read:
-            self.start_call('plc', {'operation': 'actual'}, 'auto_actual')
+        res = self.step_settle('auto_actual')
+        if res is None:
+            return
+        xyz = res.xyz
+        if self.session.search.initial is None:
+            self.session.search.set_initial(res.samples[0][1])
+        window = [[round(t, 4), *p] for t, p in res.samples]
+        self.arrival = {
+            'status': 'timeout' if res.timed_out else 'ok',
+            'window': window,
+            'target': self.expected,
+            'actual': xyz,
+            **res.to_record(),
+        }
+        task = self._blackboard.read('task_id')
+        self.ctx.events.emit('auto_baseline_arrival', task_id=task, **self.arrival)
+        self.session.search.check_position(xyz)
+        if self.preparing:
+            self.session.prepare_timings['arrival_s'] = res.wait_s
+        self.start_call('calib_camera', {'stage': 'baseline_auto', 'task_id': task, 'actual': xyz,
+            'target': self.expected, 'frames_per_view': self.expected_frames(), 'capture_after': time.monotonic(),
+            'camera_settings': self.confirming,
+            'prepare_timings': self.session.prepare_timings if self.preparing else None}, 'auto_images')
 
     def confirm(self, sample, images):
         session, search = self.session, self.session.search

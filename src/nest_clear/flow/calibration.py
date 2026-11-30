@@ -24,7 +24,7 @@ from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measur
 from nest_clear.tooltip.store import load_baseline, save_tools
 from nest_clear.tooltip.click import confirm_tip, _DISPLAY_ERROR
 from .context import FlowContext
-from .leaves import CallWorker, Instant, Predicate
+from .leaves import CallWorker, Instant, Predicate, SettlePosition
 from .modes import Mode, transition
 from nest_clear.preview.control import close_for_mode
 
@@ -147,6 +147,25 @@ class SaveCompensation(Instant):
         bb.write("reply_tool", None, self.name)
 
 
+def _record_tooltip_arrival(bb: object, res: object) -> None:
+    session = bb.read("tooltip_session", None)
+    if session is not None:
+        session.setdefault("arrivals", []).append({
+            "task_id": bb.read("task_id"),
+            "request_func": bb.read("request_func"),
+            "actual": list(res.xyz),
+            **res.to_record(),
+        })
+
+
+def _tooltip_130_target(bb: object):
+    session = bb.read("tooltip_session", None)
+    baseline = bb.read("tooltip_baseline", None)
+    if session and not session.get("offset") and baseline is not None:
+        return baseline.p0
+    return None
+
+
 def finish_branch(ctx: FlowContext) -> TreeNode:
     """130 完成校验及保存；失败统一回 131。"""
     steps = [
@@ -154,7 +173,17 @@ def finish_branch(ctx: FlowContext) -> TreeNode:
         CheckSession(),
         CallWorker(ctx.board, "plc", lambda bb: {"operation": "calibration_final",
                    "tool": bb.read("tooltip_session")["tool"]}, "tooltip_final", name="读取最终标定坐标"),
-        CallWorker(ctx.board, "plc", lambda bb: {"operation": "actual"}, "actual", name="读取实时坐标"),
+        SettlePosition(
+            ctx.board,
+            ctx.config,
+            ctx.events,
+            name="读取实时坐标",
+            event_name="tooltip_arrival",
+            where="换针对刀130核对",
+            target_fn=_tooltip_130_target,
+            tol_fn=lambda bb: ctx.config.tool_calibration.position_tolerance_mm,
+            on_settled=_record_tooltip_arrival,
+        ),
         SaveCompensation(ctx),
     ]
     return Fallback([Sequence(steps, name="完成对刀并保存"), CalibrationFailed(ctx)], name="完成对刀或 131")
@@ -950,7 +979,17 @@ def calibration_branch(ctx: FlowContext, start: bool) -> TreeNode:
     else:
         steps.append(RecordTask(ctx))
     steps.extend([
-        CallWorker(ctx.board, "plc", lambda bb: {"operation": "actual"}, "actual", name="读取对刀实时坐标"),
+        SettlePosition(
+            ctx.board,
+            ctx.config,
+            ctx.events,
+            name="读取对刀实时坐标",
+            event_name="tooltip_arrival",
+            where="换针对刀到位监督",
+            target_fn=lambda bb: (bb.read("tooltip_session", None) or {}).get("last_position"),
+            tol_fn=lambda bb: ctx.config.tool_calibration.position_tolerance_mm,
+            on_settled=_record_tooltip_arrival,
+        ),
         CheckPosition(ctx, start),
         Sequence([CaptureTipFrames(ctx), ArchiveTips(ctx), DetectTips(ctx)],
                  name="采集并检查对刀五帧").retry(3),

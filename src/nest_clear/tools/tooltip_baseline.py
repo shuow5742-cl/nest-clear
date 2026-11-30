@@ -102,8 +102,16 @@ def _capture(
     app, scales,
     no_confirm: bool = False, events=None, tool=None
 ) -> dict:
-    """读取实时坐标，采集双路五帧并保存可重算的观测。"""
-    xyz = client.read_real32_block(address, 3)
+    """等待实时坐标稳定后取数，采集双路五帧并保存可重算的观测。"""
+    from nest_clear.comm.position import read_stable_position
+
+    xyz_tuple, settle = read_stable_position(
+        lambda: client.read_real32_block(address, 3),
+        config=app,
+    )
+    xyz = list(xyz_tuple)
+    if events is not None:
+        events.emit("baseline_arrival", tool=tool, index=index, actual=xyz, **settle.to_record())
     captured = cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT})
     detections, report = measure_baseline_frames(captured, app)
     points = {}
@@ -153,7 +161,7 @@ def _capture(
                 print(f"警告：正面针尖离中心 {distance:.1f}px，超过阈值；仍可继续。")
     print(f"采集 {index}：坐标 {xyz}，针尖 {points}")
     return {"xyz": xyz, "points": points, "images": images, "frame_images": frame_images,
-            "clicks": clicks, "widths": widths, "measurement": report}
+            "clicks": clicks, "widths": widths, "measurement": report, "settle": settle.to_record()}
 
 
 def _read_compensation(path: str, tool: int) -> tuple[list[float], dict]:

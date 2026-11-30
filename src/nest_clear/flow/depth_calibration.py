@@ -291,6 +291,7 @@ class DepthCalibration(DeviceSampling):
             close_previews_for(ctx.events, REQUEST_CAMERAS.get(bb.read('request_func'), ()), 'plc_request',
                                bb.read('task_id'), bb.read('request_func'), mode=bb.read('mode').value)
         self.call = None
+        self._settler = None
         self.samples, self.round, self.next_read = [], 0, 0.
         self.arrival_started = None
         self.frames = []
@@ -311,45 +312,29 @@ class DepthCalibration(DeviceSampling):
         return Status.RUNNING
 
     def settle(self, expected=None):
-        """非阻塞滑动窗口等待 PLC 实时坐标稳定且到位；超时后取最后窗口均值继续。"""
-        cfg = self.settle_config
-        now = time.monotonic()
-        if self.arrival_started is None:
-            self.arrival_started = now
-        if self.call:
-            status = self.tick_call()
-            if status == Status.FAILURE:
-                raise ValueError('读取实时坐标失败：' + str(self._blackboard.read('error')))
-            if status == Status.RUNNING:
-                return None
-            value = self._blackboard.read('stable_actual')
-            if len(value) != 3 or not all(math.isfinite(x) for x in value):
-                raise ValueError('实时坐标无效')
-            self.samples.append(tuple(float(x) for x in value))
-            now = time.monotonic()
-            self.next_read = now + cfg['settle_window_s'] / (cfg['settle_samples'] - 1)
-        n = cfg['settle_samples']
-        jitter_tol = cfg['jitter_tol_mm']
-        pos_tol = cfg['position_tolerance_mm']
-        timeout_s = cfg['arrival_timeout_s']
-        timed_out = self.call is None and bool(self.samples) and (now - self.arrival_started >= timeout_s)
-        if len(self.samples) >= n or timed_out:
-            window = self.samples[-n:]
-            ptp = tuple(max(s[i] for s in window) - min(s[i] for s in window) for i in range(3))
-            mean = tuple(sum(s[i] for s in window) / len(window) for i in range(3))
-            stable = len(window) >= n and all(r <= jitter_tol for r in ptp)
-            in_tol = (expected is None) or all(abs(m - e) <= pos_tol for m, e in zip(mean, expected))
-            if (stable and in_tol) or timed_out:
-                return mean, {
-                    'stable': stable,
-                    'ptp': ptp,
-                    'elapsed_s': max(0.0, now - self.arrival_started),
-                    'samples': len(self.samples),
-                    'timed_out': not (stable and in_tol),
-                }
-        if self.call is None and now >= self.next_read:
-            self.start_call('plc', {'operation': 'actual'}, 'stable_actual')
-        return None
+        """基于 PositionSettler 非阻塞滑动窗口等待 PLC 实时坐标稳定且到位；超时后取最后窗口均值继续。"""
+        if getattr(self, '_settler', None) is None:
+            cfg = self.settle_config
+            n = int(cfg['settle_samples'])
+            self.begin_settle(
+                interval_s=float(cfg['settle_window_s']) / max(1, n - 1),
+                samples=n,
+                jitter_mm=float(cfg['jitter_tol_mm']),
+                timeout_s=float(cfg['arrival_timeout_s']),
+                target=expected,
+                tol_mm=float(cfg['position_tolerance_mm']) if expected is not None else None,
+            )
+        res = self.step_settle('stable_actual')
+        if res is None:
+            return None
+        return res.xyz, {
+            'stable': res.stable,
+            'ptp': res.range_mm,
+            'elapsed_s': res.wait_s,
+            'samples': res.sample_count,
+            'timed_out': res.timed_out,
+            **res.to_record(),
+        }
 
     def abort(self):
         return self.fail(GuardError('DEPTH-ABORTED', '用户放弃料盘对焦测试', '下针深度标定',

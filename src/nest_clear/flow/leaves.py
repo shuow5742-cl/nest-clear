@@ -11,6 +11,7 @@ from autoweaver.motion_policy import CallWorker as FrameworkCallWorker
 from autoweaver.motion_policy.nodes.leaf.condition import Condition
 from autoweaver.motion_policy.nodes.node import Status, TreeNode
 
+from nest_clear.comm.position import PositionSettleResult, PositionSettler, settle_params_from_config
 from nest_clear.config import Config
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.vision.hair_integration import render
@@ -304,69 +305,178 @@ class PrepareScan(Instant):
         bb.write("reply_tool", None, self.name)
 
 
+class SettlePosition(CallWorker):
+    """通用异步稳定坐标读取叶节点，基于 PositionSettler 等待 PLC 实时坐标稳定或超时。"""
+
+    def __init__(
+        self,
+        board: Any,
+        config: Config,
+        events: EventRecorder,
+        *,
+        name: str = "等待实时坐标稳定",
+        event_name: str = "position_arrival",
+        where: str = "实时坐标到位监督",
+        target_fn: Callable[[Any], Any] | None = None,
+        tol_fn: Callable[[Any], float | None] | None = None,
+        on_settled: Callable[[Any, PositionSettleResult], None] | None = None,
+        clock=time.monotonic,
+    ) -> None:
+        super().__init__(board, "plc", {"operation": "actual"}, "_settle_sample", name=name)
+        self.config = config
+        self.events = events
+        self.event_name = event_name
+        self.where = where
+        self.target_fn = target_fn
+        self.tol_fn = tol_fn
+        self.on_settled = on_settled
+        self.clock = clock
+        self._settler: PositionSettler | None = None
+        self._pending = False
+
+    def _build_settler(self) -> PositionSettler:
+        bb = self._blackboard
+        params = settle_params_from_config(self.config)
+        target = self.target_fn(bb) if self.target_fn is not None else None
+        tol = self.tol_fn(bb) if self.tol_fn is not None else None
+        if target is None:
+            tol = None
+        return PositionSettler(
+            interval_s=params["interval_s"],
+            samples=params["samples"],
+            jitter_mm=params["jitter_mm"],
+            timeout_s=params["timeout_s"],
+            target=target,
+            tol_mm=tol,
+            clock=self.clock,
+        )
+
+    def on_start(self) -> Status:
+        self._settler = self._build_settler()
+        self._pending = True
+        return super().on_start()
+
+    def on_running(self) -> Status:
+        settler = self._settler
+        assert settler is not None
+        now = self.clock()
+        if not self._pending:
+            timed = settler.check_timeout(now)
+            if timed is not None:
+                return self._finish(timed)
+            if not settler.ready_to_sample(now):
+                return Status.RUNNING
+            self._pending = True
+            return super().on_start()
+        status = super().on_running()
+        if status != Status.SUCCESS:
+            return status
+        now = self.clock()
+        raw = self._blackboard.read("_settle_sample")
+        try:
+            res = settler.add_sample(raw, now=now)
+        except ValueError:
+            reason = "读取实时坐标无效"
+            self._blackboard.write("error", reason, self.name)
+            self._blackboard.write(
+                "error_diagnostic",
+                diagnostic(reason, code="MOTION-ARRIVAL", where=self.where, hint="检查实时坐标和通信。"),
+                self.name,
+            )
+            return Status.FAILURE
+        self._pending = False
+        if res is not None:
+            return self._finish(res)
+        return Status.RUNNING
+
+    def _finish(self, res: PositionSettleResult) -> Status:
+        bb = self._blackboard
+        bb.write("actual", res.xyz, self.name)
+        bb.write("actual_settle", res.to_record(), self.name)
+        if self.events is not None and self.event_name:
+            self.events.emit(
+                self.event_name,
+                task_id=bb.read("task_id"),
+                request_func=bb.read("request_func"),
+                where=self.where,
+                actual=res.xyz,
+                target=self._settler.target if self._settler is not None else None,
+                tolerance_mm=self._settler.tol_mm if self._settler is not None else None,
+                **res.to_record(),
+            )
+        if self.on_settled is not None:
+            self.on_settled(bb, res)
+        return Status.SUCCESS
+
+
 class CheckArrival(CallWorker):
-    """异步重复读取扫描位，等待稳定或超时，不阻塞行为树 tick。"""
+    """异步重复读取扫描位，基于 PositionSettler 等待稳定或超时，不阻塞行为树 tick。"""
 
     def __init__(self, board: Any, config: Config, events: EventRecorder, clock=time.monotonic) -> None:
         super().__init__(board, "plc", {"operation": "actual"}, "arrival_sample", name="读取实时坐标")
         self.config, self.events, self.clock = config, events, clock
+        self._settler: PositionSettler | None = None
+        self.pending = False
 
     def on_start(self) -> Status:
-        self.started = self.clock()
-        self.samples = []
+        params = settle_params_from_config(self.config)
+        self._settler = PositionSettler(
+            interval_s=params["interval_s"],
+            samples=params["samples"],
+            jitter_mm=params["jitter_mm"],
+            timeout_s=params["timeout_s"],
+            clock=self.clock,
+        )
         self.pending = True
         return super().on_start()
 
     def on_running(self) -> Status:
+        settler = self._settler
+        assert settler is not None
         now = self.clock()
         if not self.pending:
-            if now - self.last_read < self.config.arrival_settle["sample_interval_s"] and now - self.started < self.config.arrival_settle["settle_timeout_s"]:
+            timed = settler.check_timeout(now)
+            if timed is not None:
+                return self.finish(timed)
+            if not settler.ready_to_sample(now):
                 return Status.RUNNING
-            if now - self.started >= self.config.arrival_settle["settle_timeout_s"]:
-                return self.finish(False, now)
             self.pending = True
             return super().on_start()
         status = super().on_running()
         if status != Status.SUCCESS:
             return status
         now = self.clock()
-        actual = self._blackboard.read("arrival_sample")
+        raw = self._blackboard.read("arrival_sample")
         try:
-            valid = len(actual) == 3 and all(math.isfinite(v) for v in actual)
-        except (TypeError, ValueError):
-            valid = False
-        if not valid:
+            res = settler.add_sample(raw, now=now)
+        except ValueError:
             reason = "读取实时坐标无效"
             self._blackboard.write("error", reason, self.name)
             self._blackboard.write("error_diagnostic", diagnostic(reason, code="MOTION-ARRIVAL", where="扫描位到位校验", hint="检查实时坐标和通信。"), self.name)
             return Status.FAILURE
-        self.samples.append((now - self.started, tuple(actual)))
-        self.samples = self.samples[-40:]
-        self.last_read = now
         self.pending = False
-        n = self.config.arrival_settle["settle_samples"]
-        window = self.samples[-n:]
-        stable = len(window) == n and all(max(x[1][axis] for x in window) - min(x[1][axis] for x in window) <= self.config.arrival_settle["jitter_tol_mm"] for axis in range(3))
-        if stable or now - self.started >= self.config.arrival_settle["settle_timeout_s"]:
-            return self.finish(stable, now)
+        if res is not None:
+            return self.finish(res)
         return Status.RUNNING
 
-    def finish(self, stable: bool, now: float) -> Status:
+    def finish(self, res: PositionSettleResult) -> Status:
         bb = self._blackboard
-        window = self.samples[-self.config.arrival_settle["settle_samples"]:]
-        actual = tuple(sum(sample[1][i] for sample in window) / len(window) for i in range(3))
+        actual = res.xyz
         expected = bb.read("scan")
         delta = tuple(a - e for a, e in zip(actual, expected))
         over = any(abs(v) > self.config.arrival_tolerance_mm for v in delta)
         bb.write("actual", actual, self.name)
-        bb.write("arrival_ok", not over and stable, self.name)
-        self.events.emit("arrival_warning" if over or not stable else "arrival", task_id=bb.read("task_id"),
+        bb.write("actual_settle", res.to_record(), self.name)
+        bb.write("arrival_ok", not over and res.stable, self.name)
+        self.events.emit("arrival_warning" if over or not res.stable else "arrival", task_id=bb.read("task_id"),
                          stage=bb.read("work_action"), expected=expected, actual=actual, delta=delta,
-                         reason=(f"扫描位{'未稳定、' if not stable else ''}{'超差' if over else '稳定等待超时'}；偏差 {delta} mm" if over or not stable else "到位稳定"),
+                         reason=(f"扫描位{'未稳定、' if not res.stable else ''}{'超差' if over else '稳定等待超时'}；偏差 {delta} mm" if over or not res.stable else "到位稳定"),
                          where="扫描位到位监督",
-                         tolerance_mm=self.config.arrival_tolerance_mm, stable=stable, over_tolerance=over,
-                         settle_elapsed_s=now - self.started, samples=[[round(t * 1000, 3), *xyz] for t, xyz in self.samples],
-                         ok=not over and stable)
+                         tolerance_mm=self.config.arrival_tolerance_mm, over_tolerance=over,
+                         settle_elapsed_s=res.wait_s,
+                         samples=[[round(t * 1000, 3), *xyz] for t, xyz in res.samples],
+                         ok=not over and res.stable,
+                         **res.to_record())
         return Status.SUCCESS
 
 

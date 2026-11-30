@@ -13,7 +13,7 @@ from autoweaver.motion_policy.nodes.control.sequence import Sequence
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.guard import GuardError, diagnostic, format_pose
 from .calibration import change_mode
-from .leaves import CallWorker, Instant, Predicate
+from .leaves import CallWorker, Instant, Predicate, SettlePosition
 from .modes import Mode
 
 
@@ -28,7 +28,9 @@ def finish(ctx, bb, outcome, **fields):
             try:
                 path = ctx.events.run_directory / "camcal" / session["directory"] / "session_record.json"
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(engine.session_record() if engine is not None else {"version": 1, "observations": []}, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+                record = engine.session_record() if engine is not None else {"version": 1, "observations": []}
+                record["arrivals"] = session.get("arrivals", [])
+                path.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
                 from nest_clear.camcal.probe import summarize
                 (path.parent / "plc_actual_summary.json").write_text(json.dumps(summarize(session.get("probes", [])), ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
             except Exception as exc:
@@ -64,8 +66,10 @@ class Prepare(Instant):
             if move:
                 guard_position(target, self.ctx.config.travel, "相机标定")
             now = self.ctx.events.clock()
+            initial_settle = bb.read("actual_settle", None)
+            arrivals = [{"task_id": bb.read("task_id"), "actual": list(actual), **initial_settle}] if isinstance(initial_settle, dict) else []
             session = {"start": None if move else tuple(actual), "target": target if move else None, "shots": 0, "engine": None,
-                       "start_time": now.isoformat(), "directory": now.strftime("%Y%m%d_%H%M%S_%f")}
+                       "start_time": now.isoformat(), "directory": now.strftime("%Y%m%d_%H%M%S_%f"), "arrivals": arrivals}
             bb.write("camcal_session", session, self.name)
             self.ctx.events.active_camcal = session
             self.ctx.events.abort_camcal = lambda reason: finish(self.ctx, bb, "aborted", reason=reason)
@@ -216,10 +220,31 @@ class Failed(Instant):
         bb.write("reply_tool", None, self.name)
 
 
+def _record_camcal_arrival(bb, res):
+    session = bb.read("camcal_session", None)
+    if session is not None:
+        session.setdefault("arrivals", []).append({
+            "task_id": bb.read("task_id"),
+            "actual": list(res.xyz),
+            **res.to_record(),
+        })
+
+
 def camera_branch(ctx):
     # 位置检查失败由统一 999 出口处理；采图和业务失败返回 82。
     sample = Fallback([Sequence([CallWorker(ctx.board, "plc", lambda bb: {"operation":"actual_probe", "count":5}, "camcal_probe_before", name="拍照前坐标诊断"), RecordProbe(ctx), CallWorker(ctx.board, "camera", lambda bb: {"stage":"camcal", "task_id":bb.read("task_id")}, "image", name="采集相机标定图"), CallWorker(ctx.board, "plc", lambda bb: {"operation":"actual_probe", "count":1}, "camcal_probe_after", name="拍照后坐标诊断"), RecordProbe(ctx, after=True), TimedCamcal(ctx, lambda bb: {
         "context": ctx, "session": bb.read("camcal_session"), "captured": bb.read("image"),
         "actual": bb.read("actual"), "probe_before": bb.read("camcal_probe_before"), "probe_after": bb.read("camcal_probe_after"), "task_id": bb.read("task_id")}),
         Process(ctx)], name="采样及求解"), Failed(ctx)], name="相机标定或 82")
-    return Sequence([CallWorker(ctx.board, "plc", lambda bb: {"operation":"actual"}, "actual", name="读取相机标定坐标"), Prepare(ctx), Fallback([Predicate("前往起始位", lambda bb: bb.read("camcal_goto_start")), sample]), CheckTarget(ctx)], name="相机标定")
+    read_actual = SettlePosition(
+        ctx.board,
+        ctx.config,
+        ctx.events,
+        name="读取相机标定坐标",
+        event_name="camcal_arrival",
+        where="相机标定到位监督",
+        target_fn=lambda bb: (bb.read("camcal_session", None) or {}).get("target"),
+        tol_fn=lambda bb: ctx.config.camera_calibration.get("position_tolerance_mm", 0.05),
+        on_settled=_record_camcal_arrival,
+    )
+    return Sequence([read_actual, Prepare(ctx), Fallback([Predicate("前往起始位", lambda bb: bb.read("camcal_goto_start")), sample]), CheckTarget(ctx)], name="相机标定")

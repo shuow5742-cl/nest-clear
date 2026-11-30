@@ -37,7 +37,8 @@ def finish(ctx, bb, outcome, reason=None):
         engine=s.get('engine')
         record={'tool':s.get('tool'), 'start_time':s['start_time'], 'end_time':ctx.events.clock().isoformat(),
                 'outcome':outcome,'reason':reason,'requests':s['requests'], 'commands':s['commands'],
-                'shots':s['shots'], 'result':engine.result() if engine and engine.candidate else None,
+                'shots':s['shots'], 'arrivals': s.get('arrivals', []),
+                'result':engine.result() if engine and engine.candidate else None,
                 'samples':engine.samples if engine else [], 'skipped':engine.skipped if engine else [],
                 'plan':engine.plans if engine else {}}
         if ctx.events.run_directory is not None:
@@ -108,30 +109,32 @@ class PickAccuracy(ToolOffset):
         fields.update(extra); self.ctx.events.emit('pickacc_state',**fields)
 
     def settle_z(self, cfg):
-        """采样 6 次/0.5s 实时坐标，Z 极差 <= 0.02mm 时返回 (mean_z, z_range)；否则返回 (False, z_range)。"""
-        if self.call:
-            status = self.tick_call()
-            if status == Status.FAILURE:
-                raise ValueError('读取实时坐标失败：' + str(self._blackboard.read('error')))
-            if status == Status.RUNNING:
-                return None, None
-            value = self._blackboard.read('tooloffset_actual')
-            if len(value) != 3 or not all(math.isfinite(x) for x in value):
-                raise ValueError('实时坐标无效')
-            self.samples.append(value)
+        """基于 PositionSettler 采样实时坐标，Z 极差 <= z_jitter_tol_mm 时返回 (mean_z, z_range)；否则返回 (False, z_range)。"""
+        if getattr(self, '_settler', None) is None:
             n = int(cfg['z_settle_samples'])
-            self.next_read = time.monotonic() + float(cfg['z_settle_window_s']) / max(1, n - 1)
-        n = int(cfg['z_settle_samples'])
-        if len(self.samples) >= n:
-            zs = np.asarray([sample[2] for sample in self.samples], dtype=float)
-            z_range = float(np.ptp(zs))
-            self.z_jitter_mm = z_range
-            if z_range <= float(cfg['z_jitter_tol_mm']):
-                return float(zs.mean()), z_range
+            window_s = float(cfg['z_settle_window_s'])
+            interval_s = window_s / max(1, n - 1)
+            self.begin_settle(
+                interval_s=interval_s,
+                samples=n,
+                jitter_mm=float(cfg['z_jitter_tol_mm']),
+                timeout_s=max(window_s, 0.25),
+                axes=(2,),
+            )
+        res = self.step_settle('tooloffset_actual')
+        if res is None:
+            return None, None
+        z_range = float(res.range_mm[2])
+        self.z_jitter_mm = z_range
+        s = self._blackboard.read('pickaccuracy_session', None)
+        entry = {'task_id': self._blackboard.read('task_id'), 'request_func': self._blackboard.read('request_func'),
+                 'stage': 'settle_z', 'actual': list(res.xyz), 'target': None, **res.to_record()}
+        if s is not None:
+            s.setdefault('arrivals', []).append(entry)
+        self.ctx.events.emit('pickacc_arrival', **entry)
+        if res.timed_out or not res.stable:
             return False, z_range
-        if self.call is None and time.monotonic() >= self.next_read:
-            self.start_call('plc', {'operation': 'actual'}, 'tooloffset_actual')
-        return None, None
+        return float(res.xyz[2]), z_range
 
     def command(self,allowed):
         item=reader(self.ctx).poll(set(allowed)|{'abort'})
@@ -172,7 +175,7 @@ class PickAccuracy(ToolOffset):
             if func==150 and s['phase']=='wait150':
                 s['phase']='wait155'; self.publish('moving','相机移动中'); return self.set_reply(150,{'scan_xyz':tuple(s['engine'].target_pose)})
             if func==155 and s['phase']=='wait155':
-                self.stage='settle_arrival'; self.samples=[]; self.round=0; self.next_read=0.; self.publish('arrival','检查相机到位'); return Status.RUNNING
+                self.stage='settle_arrival'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; self.publish('arrival','检查相机到位'); return Status.RUNNING
             if func==156 and s['phase']=='wait156':
                 self.stage='tool'; self.z_jitter_mm=None; self.publish('tool_in_place','工具已到位，调整好后按【计算补偿】'); return Status.RUNNING
             return self.fail('挑取精度标定收到错序功能码',False)
@@ -243,17 +246,26 @@ class PickAccuracy(ToolOffset):
                     return self.set_reply(156)
                 return self.process_result(result)
             if self.stage.startswith('settle_'):
-                actual=self.settle()
+                expected = s['engine'].target_pose if self.stage == 'settle_arrival' else None
+                tolerance = ctx.config.camera_calibration.get('position_tolerance_mm', .05)
+                actual = self.settle(target=expected, tol_mm=tolerance if expected is not None else None)
                 if actual is None: return Status.RUNNING
-                if actual is False:
+                res = self.last_settle
+                if res is not None:
+                    entry = {'task_id': bb.read('task_id'), 'request_func': bb.read('request_func'),
+                             'stage': self.stage, 'actual': list(res.xyz), 'target': list(expected) if expected is not None else None,
+                             **res.to_record()}
+                    s.setdefault('arrivals', []).append(entry)
+                    ctx.events.emit('pickacc_arrival', **entry)
+                if actual is False and (res is None or not res.stable):
                     if self.stage=='settle_tool': self.stage='tool'; self.publish('tool_in_place','轴还在动或抖动过大，请稍后再按【计算补偿】'); return Status.RUNNING
                     return self.fail('相机到位坐标未停稳',False)
+                actual = res.xyz if res is not None else actual
                 if self.stage=='settle_tool':
                     s['engine'].add_xy_sample(actual)
                     self.stage='z_step'; self.z_jitter_mm=None
                     self.publish('z_step','XY 已记录；请放 0.05mm 塞尺并点动工具尖刚好压住塞尺，按【记录下针 Z】')
                     return Status.RUNNING
-                expected=s['engine'].target_pose; tolerance=ctx.config.camera_calibration.get('position_tolerance_mm',.05)
                 if any(abs(a-b)>tolerance for a,b in zip(actual,expected)): return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}',False)
                 self.actual=actual; s['engine'].capture_pose=actual
                 self.start_call('camera',{'stage':'pickacc','task_id':bb.read('task_id')},'tooloffset_image'); self.stage='capture'; return Status.RUNNING
@@ -274,8 +286,8 @@ class PickAccuracy(ToolOffset):
                     if result=='failed': return self.fail(s['engine'].failure)
                     s['phase']='wait150'; self.z_jitter_mm=None; self.publish('wait150','本点作废，等待重测'); return self.set_reply(156)
                 if self.stage=='tool':
-                    self.stage='settle_tool'; self.samples=[]; self.round=0; self.next_read=0.; return Status.RUNNING
-                self.stage='settle_z'; self.samples=[]; self.next_read=0.; return Status.RUNNING
+                    self.stage='settle_tool'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; return Status.RUNNING
+                self.stage='settle_z'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; return Status.RUNNING
             if self.stage=='confirm':
                 if not cmd: return Status.RUNNING
                 accept=cmd[1].get('accept')

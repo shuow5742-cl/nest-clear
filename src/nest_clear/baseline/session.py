@@ -821,23 +821,25 @@ class BaselineSession:
         return paths
 
     def _stable_position(self) -> list[float]:
-        """复用工具偏移标定的抖动采样参数读取稳定 PLC 实时坐标作为 P0。"""
+        """复用工具偏移标定的抖动采样参数，通过公共 read_stable_position 读取稳定 PLC 实时坐标作为 P0。"""
+        from nest_clear.comm.position import read_stable_position
+
         cfg = self.config.tool_offset
-        for _ in range(3):
-            samples = []
-            for i in range(cfg["settle_samples"]):
-                if self.stop.is_set():
-                    raise RuntimeError("会话已结束")
-                value = self.plc.execute({"operation": "actual"})
-                if len(value) != 3 or not all(math.isfinite(x) for x in value):
-                    raise ValueError("PLC 实时坐标无效")
-                samples.append(value)
-                if i + 1 < cfg["settle_samples"]:
-                    self.stop.wait(cfg["settle_window_s"] / (cfg["settle_samples"] - 1))
-            arr = np.asarray(samples, dtype=float)
-            if np.all(np.ptp(arr, axis=0) <= cfg["jitter_tol_mm"]):
-                return arr.mean(axis=0).tolist()
-        raise ValueError("PLC 实时坐标不稳定，请等待稳定后再按【对刀基准】")
+        n = int(cfg["settle_samples"])
+        window_s = float(cfg["settle_window_s"])
+        interval_s = window_s / max(1, n - 1)
+        xyz, diag = read_stable_position(
+            self.plc,
+            interval_s=interval_s,
+            samples=n,
+            jitter_mm=float(cfg["jitter_tol_mm"]),
+            timeout_s=max(window_s * 3.0, 0.25),
+            stop_event=self.stop,
+        )
+        self.events.emit("baseline_arrival", tool=self.tool, actual=list(xyz), **diag.to_record())
+        if diag.timed_out or not diag.stable:
+            raise ValueError("PLC 实时坐标不稳定，请等待稳定后再按【对刀基准】")
+        return list(xyz)
 
     def _manual(self, images: dict[str, np.ndarray], ds: dict[str, Any], names: tuple[str, ...]) -> dict[str, ClickResult]:
         """调用 T23 放大点选窗口获取人工亚像素针尖位置。"""

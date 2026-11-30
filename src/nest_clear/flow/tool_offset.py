@@ -45,6 +45,7 @@ def _write_session_record(ctx, session, outcome, reason=None):
         'p_final_xyz_mm': session.get('p_final'),
         'plc_final_xyz_mm': session.get('plc_final'),
         'offset_xy_mm': session.get('offset_xy'),
+        'arrivals': session.get('arrivals', []),
         'shots': session.get('shots', 0),
     }
     if ctx.events.run_directory is not None:
@@ -333,13 +334,18 @@ class ToolOffset(DeviceSampling):
                     ctx.events.abort_tooloffset = self.interrupt
                 self.tri_attempts = []
                 self.stage = 'settle_triangulate'
+                self._settler = None
                 self.samples, self.round, self.next_read = [], 0, 0.0
                 state = s['triangulation_state']
                 state['view_index'] = len(state['views']) + 1
                 action = '读取实时坐标' if starting else '检查相机到位'
                 if starting:
-                    self.start_call('plc', {'operation': 'actual'}, 'stable_actual')
-                    self.stage = 'read_triangulation_origin'
+                    self.start_call(
+                        'camera',
+                        {'stage': 'tooloffset', 'operation': 'get_exposure_state', 'task_id': bb.read('task_id')},
+                        'tooloffset_init_exposure',
+                    )
+                    self.stage = 'save_triangulate_exposure'
                 self.publish('triangulate', f"三角定位 第 {state['view_index']}/{state['view_total']} 视角：{action}")
                 return Status.RUNNING
 
@@ -355,6 +361,7 @@ class ToolOffset(DeviceSampling):
                 else:
                     return self.fail(f"当前处于 {s['phase']} 阶段，却收到功能码 {func}", code='TOOLOFFSET-ORDER', where='请求顺序检查')
                 self.stage = 'settle_tool'
+                self._settler = None
                 self.samples, self.round, self.next_read = [], 0, 0.0
                 label = '读取初始坐标 P0' if s['align_session'] is None else '检查工具到位'
                 self.publish(s['phase'], label)
@@ -424,26 +431,6 @@ class ToolOffset(DeviceSampling):
                 s['abort_requested'] = True
                 return self.fail('用户放弃标定', code='TOOLOFFSET-ABORTED', where='工具偏移标定', hint='重新从 90 发起标定。')
 
-            if self.stage == 'read_triangulation_origin':
-                status = self.tick_call()
-                if status == Status.RUNNING:
-                    return status
-                if status == Status.FAILURE:
-                    raise ValueError('读取实时坐标失败：' + str(bb.read('error')))
-                first = bb.read('stable_actual')
-                if len(first) != 3 or not all(math.isfinite(x) for x in first):
-                    raise ValueError('实时坐标无效')
-                s['triangulation_state']['first_pose'] = tuple(float(x) for x in first)
-                self.samples = [first]
-                self.next_read = time.monotonic() + self.settle_config['settle_window_s'] / (self.settle_config['settle_samples'] - 1)
-                self.start_call(
-                    'camera',
-                    {'stage': 'tooloffset', 'operation': 'get_exposure_state', 'task_id': bb.read('task_id')},
-                    'tooloffset_init_exposure',
-                )
-                self.stage = 'save_triangulate_exposure'
-                return Status.RUNNING
-
             if self.stage == 'save_triangulate_exposure':
                 status = self.tick_call()
                 if status == Status.RUNNING:
@@ -506,15 +493,26 @@ class ToolOffset(DeviceSampling):
                 return Status.RUNNING
 
             if self.stage == 'settle_triangulate':
-                actual = self.settle()
+                tri = s['tri_session']
+                tol = ctx.config.tool_offset['triangulation']['position_tolerance_mm']
+                expected = tri.target_pose if tri is not None else s['triangulation_state'].get('first_pose')
+                actual = self.settle(target=expected, tol_mm=tol)
                 if actual is None:
                     return Status.RUNNING
-                if actual is False:
+                res = self.last_settle
+                if res is not None:
+                    entry = {'task_id': bb.read('task_id'), 'request_func': bb.read('request_func'),
+                             'stage': 'triangulate', 'actual': list(res.xyz), 'target': list(expected) if expected is not None else None,
+                             **res.to_record()}
+                    s.setdefault('arrivals', []).append(entry)
+                    ctx.events.emit('tooloffset_arrival', **entry)
+                if actual is False and (res is None or not res.stable):
                     return self.fail('三角定位拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='90 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
+                actual = res.xyz if res is not None else actual
                 self.actual = actual
-                tri = s['tri_session']
-                expected = tri.target_pose if tri is not None else s['triangulation_state']['first_pose']
-                tol = ctx.config.tool_offset['triangulation']['position_tolerance_mm']
+                if expected is None:
+                    s['triangulation_state']['first_pose'] = actual
+                    expected = actual
                 if any(abs(a - b) > tol for a, b in zip(actual, expected)):
                     return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='90 相机到位核对', hint='检查 PLC 运动控制与到位公差。')
                 if s.get('exposure_changed'):
@@ -599,15 +597,24 @@ class ToolOffset(DeviceSampling):
                 return self._handle_triangulate()
 
             if self.stage == 'settle_tool':
-                actual = self.settle()
+                align_sess = s.get('align_session')
+                expected = align_sess.last_target if align_sess is not None else None
+                tol = ctx.config.tool_offset['align']['position_tolerance_mm']
+                actual = self.settle(target=expected, tol_mm=tol)
                 if actual is None:
                     return Status.RUNNING
-                if actual is False:
+                res = self.last_settle
+                if res is not None:
+                    entry = {'task_id': bb.read('task_id'), 'request_func': bb.read('request_func'),
+                             'stage': 'tool', 'actual': list(res.xyz), 'target': list(expected) if expected is not None else None,
+                             **res.to_record()}
+                    s.setdefault('arrivals', []).append(entry)
+                    ctx.events.emit('tooloffset_arrival', **entry)
+                if actual is False and (res is None or not res.stable):
                     return self.fail('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
+                actual = res.xyz if res is not None else actual
                 self.actual = actual
-                align_sess = s.get('align_session')
                 if align_sess is not None and align_sess.last_target is not None:
-                    tol = ctx.config.tool_offset['align']['position_tolerance_mm']
                     if any(abs(a - b) > tol for a, b in zip(actual, align_sess.last_target)):
                         return self.fail(f'工具到位超差：期望 {align_sess.last_target}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='100/110 工具到位核对', hint='检查 PLC 运动控制与到位公差。')
                 from nest_clear.baseline.runout import FRAME_COUNT

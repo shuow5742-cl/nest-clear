@@ -587,7 +587,8 @@ def test_bt_90_frame_quality_and_loo(tmp_path, run_90, monkeypatch, scenario):
             if func != 90:
                 break
             if scenario == "retry_ok" and task == 1:
-                assert coords["scan_xyz"] == pytest.approx((172.01, 70.01, 122.01))
+                # T113：首视角原点取稳定窗口均值（首读 +0.01mm，后 5 读为 0，6 次均值 +0.01/6 mm），不再直接取未稳定首读。
+                assert coords["scan_xyz"] == pytest.approx((172.0 + 0.01 / 6, 70.0 + 0.01 / 6, 122.0 + 0.01 / 6))
             plc.actual = tuple(coords["scan_xyz"])
         record = json.loads(next(tmp_path.glob("**/session_record.json")).read_text())
         tri = record["triangulation"]["result"]
