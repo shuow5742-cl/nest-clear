@@ -30,13 +30,17 @@ def test_distorted_baseline_rejected_even_when_manually_clicked():
     from nest_clear.tooltip.click import ClickResult
     image = scene()
     distorted = np.stack([np.roll(row, 8 if (y // 9) % 2 else -8) for y, row in enumerate(image)])
-    config = SimpleNamespace(tool_calibration=SimpleNamespace(detection={'front': {}, 'side': {}}))
+    config = SimpleNamespace(tool_calibration=SimpleNamespace(
+        detection={'front': {}, 'side': {}}, frame_std_max_px=0.3))
     session = object.__new__(BaselineSession)
     session.config = config
-    ds = session._detect({'front': distorted, 'side': image})
-    assert '工具在动或画面畸变' in ds['front'].diagnostic
+    from nest_clear.workers.calib_camera import CaptureImages
+    images = CaptureImages()
+    images.update(front=distorted, side=image)
+    images.frames = {'front': [distorted] * 3 + [image] * 2, 'side': [image] * 5}
+    ds, session.measurement = session._measure(images)
     with pytest.raises(ValueError, match='工具在动或画面畸变'):
-        session._evaluate({'front': distorted, 'side': image}, ds, {'front': ClickResult((300, 450), 'manual', 1, 0)})
+        session._evaluate(images, ds, {'front': ClickResult((300, 450), 'manual', 1, 0)})
 
 
 def test_select_old_silhouette_and_smooth_gradient():

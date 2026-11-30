@@ -7,7 +7,7 @@ import numpy as np
 
 from nest_clear.paths import live_image_file
 from nest_clear.record.live import write_live
-from nest_clear.tooltip.factory import make_tip_detector
+from nest_clear.tooltip.factory import make_tip_detector, tip_motion_reason
 from nest_clear.tooltip.focus_metrics import focus_metrics
 
 from .auto_search import Sample, VIEWS
@@ -21,6 +21,7 @@ class FocusCapture:
         self.config = config
         self.detectors = {name: make_tip_detector(detection[name]) for name in VIEWS}
         self.trident = {name for name in VIEWS if detection[name].get('method', 'trident') == 'trident'}
+        self.motion_limits = {name: detection[name].get('max_distortion_axis_rms_px', 2.0) for name in VIEWS}
 
     def measure_frame(self, name, frame):
         detector = self.detectors[name]
@@ -30,8 +31,8 @@ class FocusCapture:
             hit = detector.detect(frame)
         if hit.point_uv is None or not np.all(np.isfinite(hit.point_uv)):
             return None, None, None, hit.diagnostic, None
-        if '工具在动或画面畸变' in hit.diagnostic:
-            return None, None, None, hit.diagnostic, None
+        if motion := tip_motion_reason(hit, self.motion_limits[name]):
+            return None, None, None, motion, None
         guard_uv = hit.point_uv if hit.focused and not hit.coarse else None
         if name in self.trident:
             focus = (hit.sharpness or {}).get('band_gradient_p995')

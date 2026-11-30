@@ -15,7 +15,7 @@ from nest_clear.guard import GuardError, diagnostic
 from nest_clear.preview.control import REQUEST_CAMERAS, close_previews_for
 from nest_clear.tooloffset.commands import CommandReader
 from nest_clear.tooloffset.store import save_confirmed
-from .calibration import change_mode
+from .calibration import change_mode, view_settings
 from .sampling import DeviceSampling
 from .modes import Mode
 
@@ -388,6 +388,7 @@ class ToolOffset(DeviceSampling):
                 from nest_clear.tooloffset.alignment import ToolAlignmentSession
 
                 if s['align_session'] is None:
+                    from nest_clear.baseline.session import station_scales_um_per_px
                     tc = ctx.config.tool_calibration
                     s['align_session'] = ToolAlignmentSession(
                         s['tool'],
@@ -396,6 +397,7 @@ class ToolOffset(DeviceSampling):
                         ctx.config.tool_offset['align'],
                         station_xy_half_mm=tc.station_xy_half_mm,
                         station_z_max_mm=tc.station_z_max_mm,
+                        scales_um_per_px=station_scales_um_per_px(view_settings()),
                     )
                 self.start_call('tooloffset', {
                     'operation': 'align_step',

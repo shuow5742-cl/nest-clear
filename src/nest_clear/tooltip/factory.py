@@ -3,6 +3,14 @@ from .detector import SILHOUETTE_VERSION, SilhouetteTipDetector
 from .trident import DETECTOR_VERSION, TridentConfig, TridentTipDetector
 
 
+def tip_motion_reason(result, limit):
+    rms = getattr(result, 'axis_rms_px', None)
+    if rms is not None and rms > limit:
+        return f'工具在动或画面畸变（axis_rms {rms:.3f} > {limit:g} px）'
+    detail = result.diagnostic or ''
+    return detail if '工具在动或画面畸变' in detail else ''
+
+
 def make_tip_detector(config, silhouette_class=SilhouetteTipDetector):
     config = dict(config or {})
     method = config.pop('method', 'trident')

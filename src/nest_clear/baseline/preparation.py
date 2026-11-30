@@ -547,6 +547,9 @@ class Preparation:
             if release:
                 release(name)
             camera.open()
+            warm = getattr(self.worker, 'warm_preview', None)
+            if warm:
+                warm(name)
             self.events.emit('tooltip_preview_open', camera=name)
             path = camera.config.get('settings_path', 'config/calibration/tooltip_cameras.yaml')
             device = camera.settings_snapshot().get('device', camera.config.get('device'))

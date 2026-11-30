@@ -36,6 +36,8 @@ def setup_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         app = yaml.safe_load(Path("config/nest_clear.yaml").read_text(encoding="utf-8"))
         app["plc"].update(ip=plc.host, port=plc.port)
         app["record"]["directory"] = str(tmp_path / "runs")
+        for detection in app["tool_calibration"]["detection"].values():
+            detection["method"] = "silhouette"  # Mock cameras render a short, smooth silhouette.
         app_path = tmp_path / "app.yaml"
         app_path.write_text(yaml.safe_dump(app), encoding="utf-8")
         config = yaml.safe_load(Path("config/tooltip_baseline.yaml").read_text(encoding="utf-8"))
@@ -99,7 +101,11 @@ def test_full_workflow_jacobians_and_p0(setup_tool) -> None:
     directory = next(runs.glob("*/tooltip_sessions/*"))
     session = json.loads((directory / "session.json").read_text(encoding="utf-8"))
     assert len(session["frames"]) == 7
-    assert len(list(directory.glob("*.png"))) == 14
+    for sample in session["frames"]:
+        for name, filenames in sample["frame_images"].items():
+            assert len(filenames) == 5
+            assert sample["images"][name] == filenames[0]
+            assert all((directory / filename).is_file() for filename in filenames)
 
 
 def test_front_center_warning_does_not_block(setup_tool, capsys) -> None:

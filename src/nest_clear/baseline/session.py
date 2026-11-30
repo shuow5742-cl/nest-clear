@@ -44,7 +44,8 @@ from nest_clear.baseline.focus_rules import (
     evaluate_camera_readiness,
     is_near_edge,
 )
-from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_frames
+from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_station_tip_frames
+from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, station_ref_config
 from nest_clear.tooltip.trident import TridentResult
 from nest_clear.tooltip.click import ClickResult, confirm_tip
 from nest_clear.tooltip.schema import load_baseline
@@ -173,6 +174,32 @@ def settings(path: str | Path) -> dict[str, Any]:
     ):
         raise ValueError("main_target_uv 必须为两个有限数字或 null")
     return cfg
+
+
+def station_scales_um_per_px(visual=DEFAULTS):
+    return {'front': visual['main_um_per_px'], 'side': visual['aux_um_per_px']}
+
+
+def _batch_distortion(view):
+    rows = view['frames']
+    reasons = [row['reason'] for row in rows if '工具在动或画面畸变' in row['reason']]
+    if len(reasons) >= len(rows) // 2 + 1:
+        return reasons[0]
+    return ''
+
+
+def measure_baseline_frames(images, app_config):
+    """测量手动基准本次采集的双路针尖，记录同批标定锥尖。"""
+    cfg = app_config.tool_calibration
+    ds, measurement = measure_station_tip_frames(
+        images.frames, cfg.detection, cfg.frame_std_max_px, capture_times=images.capture_times)
+    _, measurement['ref_cone'] = measure_ref_tip_frames(
+        images.frames, station_ref_config(app_config), std_max=None)
+    for name, view in measurement['views'].items():
+        if view['accepted']:
+            ds[name] = replace(ds[name], point_uv=tuple(view['median_uv']),
+                               diagnostic=FRAME_QUALITY_PASSED)
+    return ds, measurement
 
 
 def _view_quality_summary(
@@ -568,6 +595,13 @@ class BaselineSession:
             for name in ("front", "side")
         }
 
+    def _measure(self, images):
+        detections, report = measure_baseline_frames(images, self.config)
+        for name, view in report['views'].items():
+            if view['accepted']:
+                images[name] = images.frames[name][view['representative_index'] - 1]
+        return detections, report
+
     def _target(self, image: np.ndarray) -> tuple[float, float]:
         """返回主对刀相机容许圆中心像素坐标，默认图像中心。"""
         target = self.cfg["main_target_uv"]
@@ -854,18 +888,16 @@ class BaselineSession:
             for name, d in ds.items()
         }
         clicked: dict[str, dict[str, Any]] = {}
+        measurement_views = (self.measurement or {}).get("views", {})
         for name, result in (manual or {}).items():
-            if isinstance(ds[name], TridentResult) and (
-                "工具在动或画面畸变" in ds[name].diagnostic
-                or (ds[name].axis_rms_px is not None and ds[name].axis_rms_px > 2.0)
-            ):
-                raise ValueError(f"{'主对刀' if name == 'front' else '辅助'}相机识别不可靠：{ds[name].diagnostic}")
+            distortion = _batch_distortion(measurement_views[name])
+            if distortion:
+                raise ValueError(f"{'主对刀' if name == 'front' else '辅助'}相机识别不可靠：{distortion}")
             if result.point_uv is None:
                 raise ValueError("已取消手动点选")
             points[name] = [float(result.point_uv[0]), float(result.point_uv[1])]
             clicked[name] = {"source": result.source, "zoom": result.zoom, "elapsed_s": result.elapsed_s}
         detection_cfg = getattr(getattr(self.config, "tool_calibration", None), "detection", {}) or {}
-        measurement_views = (self.measurement or {}).get("views", {})
         focus: dict[str, dict[str, Any]] = {}
         for name, d in ds.items():
             view_info = measurement_views.get(name)
@@ -885,13 +917,15 @@ class BaselineSession:
             else:
                 override_note = None
             resolved_edge = edge_px if edge_px is not None else d.edge_width_px
+            if view_info and view_info['accepted']:
+                resolved_edge = view_info.get('median_edge_width_px')
             snap = getattr(self, "live_snapshots", {}).get(name) or {}
             focus_pct = snap.get("percent")
             focus_peak = snap.get("peak")
             focus[name] = {
                 "focused": d.focused,
                 "edge_width_px": resolved_edge,
-                "width_px": d.width_px,
+                "width_px": view_info.get('median_width_px') if view_info and view_info['accepted'] else d.width_px,
                 "coarse": d.coarse,
                 "confidence": d.confidence,
                 "diagnostic": d.diagnostic,
@@ -1092,14 +1126,15 @@ class BaselineSession:
             camera = params.get("camera")
             if camera not in ("front", "side"):
                 raise ValueError("请选择正面或侧面相机")
-            images = self.frames or self._frame("baseline_preview")
-            ds = self._detect(images)
-            d = ds[camera]
-            if isinstance(d, TridentResult) and (
-                "工具在动或画面畸变" in d.diagnostic
-                or (d.axis_rms_px is not None and d.axis_rms_px > 2.0)
-            ):
-                raise ValueError(f"{'主对刀' if camera == 'front' else '辅助'}相机识别不可靠：{d.diagnostic}")
+            images = self.cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT,
+                                           "capture_after": time.monotonic()})
+            try:
+                ds, report = self._measure(images)
+            finally:
+                images.frames.clear()
+            distortion = _batch_distortion(report['views'][camera])
+            if distortion:
+                raise ValueError(distortion)
             previous_phase = self.phase
             previous_message = self.message
             manual = self._manual(images, ds, (camera,))
@@ -1123,28 +1158,25 @@ class BaselineSession:
             self.measurement = None
             if name == "baseline_aux" and (not self.candidate or not self.candidate.get("p0")):
                 raise ValueError("请先建立基准")
-            cfg = self.config.tool_calibration
             images = self.cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT,
                                            "capture_after": time.monotonic()})
             self.frames = images
             self._archive(images)
             try:
-                ds, self.measurement = measure_frames(
-                    images.frames, cfg.detection, cfg.frame_std_max_px, rms_max=2.0,
-                    capture_times=images.capture_times)
+                ds, self.measurement = self._measure(images)
             finally:
-                images.frames.clear()  # Keep the archived first frames for display and manual picks.
+                images.frames.clear()  # Keep the selected frames for display and manual picks.
             manual_pre: dict[str, ClickResult] = {}
             if self.measurement["rejected"]:
                 if name == "baseline_measure":
-                    # 若仅因已在实时画面人工点选的相机未通过单帧自动质量，且无运动畸变/五帧漂移，则沿用该路人工点。
+                    # 已人工点选的相机未通过批次质量且无多数运动畸变或漂移时，沿用该路人工点。
                     can_use_pre_manual = True
                     for cam in ("front", "side"):
                         view_info = self.measurement["views"][cam]
                         if view_info["accepted"]:
                             continue
                         reasons = view_info["reasons"]
-                        has_hard = any(("工具在动或画面畸变" in r or "标准差" in r) for r in reasons)
+                        has_hard = _batch_distortion(view_info) or any("标准差" in r for r in reasons)
                         if has_hard or cam not in self.manual_points:
                             can_use_pre_manual = False
                             break
@@ -1156,21 +1188,14 @@ class BaselineSession:
                             float(info.get("elapsed_s", 0.0)),
                         )
                     if not can_use_pre_manual or not manual_pre:
-                        raise ValueError(_format_measure_failure(self.measurement, cfg.detection, getattr(self, "cfg", DEFAULTS)))
+                        raise ValueError(_format_measure_failure(
+                            self.measurement, self.config.tool_calibration.detection, self.cfg))
                 else:
                     target_views = ("side",) if name == "baseline_aux" else ("front", "side")
-                    distortion = [
-                        reason
-                        for cam in target_views
-                        for reason in self.measurement["views"][cam]["reasons"]
-                        if "工具在动或画面畸变" in reason
-                    ]
+                    distortion = [reason for cam in target_views
+                                  if (reason := _batch_distortion(self.measurement["views"][cam]))]
                     if distortion:
                         raise ValueError("；".join(distortion))
-            for camera, view in self.measurement["views"].items():
-                if view["accepted"]:
-                    ds[camera] = replace(ds[camera], point_uv=tuple(view["median_uv"]),
-                                         diagnostic=FRAME_QUALITY_PASSED)
             manual: dict[str, ClickResult] = dict(manual_pre)
             if name != "baseline_measure":
                 names: tuple[str, ...] = ("side",) if name == "baseline_aux" else ("front", "side")

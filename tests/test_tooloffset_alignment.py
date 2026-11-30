@@ -52,6 +52,16 @@ def test_joint_collision_gap_with_tilted_cameras():
         predict_collision_gap_mm(moved, bad_ref, jacobians)
 
 
+def test_scale_collision_gap_uses_each_camera_scale_and_predicts_z_motion():
+    tip = {'front': (320., 200.), 'side': (320., 200.)}
+    ref = {'front': (320., 300.), 'side': (320., 300.)}
+
+    gap, per_view = predict_collision_gap_mm(tip, ref, {}, (0., 0., -.5))
+
+    assert gap == pytest.approx(.77)
+    assert per_view == pytest.approx({'front': .77, 'side': .85})
+
+
 def _render_backlit_scene(
     tool_tip_uv: tuple[float, float],
     ref_tip_uv: tuple[float, float] | None,
@@ -179,9 +189,9 @@ def test_ref_tip_side_detector_cone_pin_and_errors():
     assert abs(r_pin.point_uv[0] - 320.0) < 0.6
     assert abs(r_pin.point_uv[1] - 420.0) < 1.2
 
-    # measure_dual_tips 只要任意帧缺标定尖均拒收
+    # 正面仅两帧有标定尖，未达到五帧中的多数。
     frames_bad = {
-        "front": [img, img, img_no_ref, img, img],
+        "front": [img, img, img_no_ref, img_no_ref, img_no_ref],
         "side": [img] * 5,
     }
     dual = measure_dual_tips(frames_bad, {"front": {"method": "trident"}, "side": {"method": "trident"}}, None)

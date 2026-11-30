@@ -12,7 +12,8 @@ import yaml
 from nest_clear.comm.client import PLCClient
 from nest_clear.comm.contract import load_contract
 from nest_clear.config import load_config
-from nest_clear.devices.calib_cameras import CalibCamera
+from nest_clear.baseline.runout import FRAME_COUNT
+from nest_clear.baseline.session import measure_baseline_frames, settings, station_scales_um_per_px
 from nest_clear.guard import GuardError
 from nest_clear.paths import daily_file
 from nest_clear.record.events import EventRecorder
@@ -27,6 +28,7 @@ from nest_clear.tooltip import (
 )
 from nest_clear.tooltip import store
 from nest_clear.tooltip.click import confirm_tip
+from nest_clear.workers.calib_camera import CalibCameraWorker, CaptureImages
 
 
 def _fail(message: str, hint: str) -> GuardError:
@@ -75,6 +77,7 @@ def _fit(session: dict, config: dict) -> ToolTipBaseline:
         session["offset_xyz"],
         session["timestamp"],
         session["note"],
+        detector=session.get("detector"),
     )
 
 
@@ -95,23 +98,31 @@ def _detect(image: np.ndarray, name: str, config: dict, reference: bool = False)
 
 
 def _capture(
-    cameras: dict, client: PLCClient, address: int, session_dir: Path, index: int, config: dict,
+    cameras: CalibCameraWorker, client: PLCClient, address: int, session_dir: Path, index: int, config: dict,
+    app, scales,
     no_confirm: bool = False, events=None, tool=None
 ) -> dict:
-    """读取实时坐标及两张原图，并保存可重算的观测。"""
+    """读取实时坐标，采集双路五帧并保存可重算的观测。"""
     xyz = client.read_real32_block(address, 3)
+    captured = cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT})
+    detections, report = measure_baseline_frames(captured, app)
     points = {}
-    images = {}
+    images, frame_images = {}, {}
     clicks, widths = {}, {}
-    for name, camera in cameras.items():
-        image = camera.capture()
-        filename = f"{index:03d}_{name}.png"
-        if not cv2.imwrite(str(session_dir / filename), image):
-            raise _fail(f"无法保存 {filename}", "检查磁盘空间与目录权限。")
-        images[name] = filename
-        detection = SilhouetteTipDetector(**config["detection"][name]).detect(image)
-        auto = detection.point_uv
-        widths[name] = float(detection.width_px) if detection.width_px is not None and detection.width_px > 0 else None
+    for name, frames in captured.frames.items():
+        view = report["views"][name]
+        image = frames[view["representative_index"] - 1]
+        filenames = [f"{index:03d}_{name}.png"] + [
+            f"{index:03d}_{name}_{i:02d}.png" for i in range(2, len(frames) + 1)]
+        for filename, frame in zip(filenames, frames):
+            if not cv2.imwrite(str(session_dir / filename), frame):
+                raise _fail(f"无法保存 {filename}", "检查磁盘空间与目录权限。")
+        images[name] = filenames[0]
+        frame_images[name] = filenames
+        detection = detections[name]
+        auto = detection.point_uv if view["accepted"] else None
+        width = view["median_width_px"]
+        widths[name] = width if width is not None and width > 0 else None
         needs_click = index == 0 or auto is None or not detection.focused
         if needs_click and not no_confirm:
             selected = confirm_tip(image, detection, f"{name} 工具{tool} 步骤{index}")
@@ -124,12 +135,13 @@ def _capture(
             correction = float(np.linalg.norm(np.asarray(point) - auto)) if auto is not None else None
             info = {"camera": name, "tool": tool, "auto_point": list(auto) if auto is not None else None,
                     "manual_point": list(point), "correction_px": correction,
-                    "correction_mm": correction * 0.0152 if correction is not None else None,
+                    "correction_mm": correction * scales[name] / 1000 if correction is not None else None,
                     "elapsed_s": selected.elapsed_s, "source": selected.source}
             clicks[name] = info
             if events is not None: events.emit("tip_click", **info)
         else:
-            if auto is None: raise _fail(f"{name} 相机无法识别针尖：{detection.diagnostic}", "检查相机。")
+            if auto is None:
+                raise _fail("；".join(view["reasons"]), "检查相机。")
             point = auto
             clicks[name] = {"source": "auto", "correction_px": 0.0, "correction_mm": 0.0}
         points[name] = list(point)
@@ -140,7 +152,8 @@ def _capture(
             if distance > config["center_warning_px"]:
                 print(f"警告：正面针尖离中心 {distance:.1f}px，超过阈值；仍可继续。")
     print(f"采集 {index}：坐标 {xyz}，针尖 {points}")
-    return {"xyz": xyz, "points": points, "images": images, "clicks": clicks, "widths": widths}
+    return {"xyz": xyz, "points": points, "images": images, "frame_images": frame_images,
+            "clicks": clicks, "widths": widths, "measurement": report}
 
 
 def _read_compensation(path: str, tool: int) -> tuple[list[float], dict]:
@@ -180,12 +193,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args(argv)
     client = None
-    cameras = {}
+    cameras = None
     events = None
     try:
         with open(args.config, encoding="utf-8") as stream:
             config = yaml.safe_load(stream)
         app = load_config(args.app_config, require_tools=False)
+        scales = station_scales_um_per_px(settings(args.config))
         configure(app.record_directory, "tool")
         events = EventRecorder(app.record_directory, process="tool")
         events.emit("tooltip_start", tool=args.tool, verify=args.verify, replay=args.replay)
@@ -201,6 +215,17 @@ def main(argv: list[str] | None = None) -> int:
             for index, frame in enumerate(session["frames"]):
                 if frame.get("clicks"):
                     continue  # 保留人工确认的原始观测
+                if frame.get("frame_images"):
+                    images = CaptureImages()
+                    images.frames = {
+                        name: [cv2.imread(str(directory / filename), cv2.IMREAD_GRAYSCALE) for filename in filenames]
+                        for name, filenames in frame["frame_images"].items()
+                    }
+                    detections, report = measure_baseline_frames(images, app)
+                    if report["rejected"]:
+                        raise _fail(report["reason"], "检查归档的对刀相机图像。")
+                    frame["points"] = {name: list(hit.point_uv) for name, hit in detections.items()}
+                    continue
                 frame["points"] = {
                     name: _detect(cv2.imread(str(directory / filename), cv2.IMREAD_GRAYSCALE), name, config, reference=index == 0)
                     for name, filename in frame["images"].items()
@@ -217,22 +242,21 @@ def main(argv: list[str] | None = None) -> int:
                 """只读实时坐标，让模拟相机跟随平台而不控制 PLC。"""
                 return client.read_real32_block(address, 3)
 
-            from nest_clear.workers.calib_camera import CalibCameraWorker
-            role_worker = CalibCameraWorker(app.tool_calibration.cameras, events=events)
-            for name in ("front", "side"):
-                camera_config = dict(config["cameras"][name])
-                if camera_config.get('backend') == 'uvc':
-                    camera_config['_role_resolver'] = role_worker.resolve_roles
-                camera = CalibCamera(name, camera_config, position)
-                cameras[name] = camera
-                camera.open()
+            camera_configs = {}
+            for name, overrides in config["cameras"].items():
+                camera_config = app.tool_calibration.cameras[name]
+                if overrides.get("backend", camera_config["backend"]) != camera_config["backend"]:
+                    camera_config = {}
+                camera_configs[name] = {**camera_config, **overrides}
+            cameras = CalibCameraWorker(camera_configs, position, timeout_s=app.capture_timeout_s, events=events)
             now = datetime.now().astimezone()
             directory = daily_file(app.record_directory, "tooltip_sessions", now.date()) / now.strftime(
                 "%H%M%S_%f"
             )
             directory.mkdir(parents=True)
-            frames = [_capture(cameras, client, address, directory, 0, config, args.no_confirm, events, args.tool)]
-            session = {"tool": args.tool, "timestamp": now.isoformat(), "frames": frames}
+            frames = [_capture(cameras, client, address, directory, 0, config, app, scales, args.no_confirm, events, args.tool)]
+            session = {"tool": args.tool, "timestamp": now.isoformat(), "frames": frames,
+                       "detector": {name: view["detector"] for name, view in frames[0]["measurement"]["views"].items()}}
             (directory / "session.json").write_text(
                 json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -260,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
                             f"请用 HMI 点动第 {index} 步（建议 ±X、±Y、±Z，"
                             f"{config['jog_step_mm']} mm），稳定后回车："
                         )
-                    frames.append(_capture(cameras, client, address, directory, index, config, args.no_confirm, events, args.tool))
+                    frames.append(_capture(cameras, client, address, directory, index, config, app, scales, args.no_confirm, events, args.tool))
                     (directory / "session.json").write_text(
                         json.dumps(session, ensure_ascii=False, indent=2), encoding="utf-8"
                     )
@@ -304,8 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             events.emit("tooltip_error", tool=args.tool, error=str(exc))
         return 1
     finally:
-        for camera in cameras.values():
-            camera.close()
+        if cameras is not None:
+            cameras.on_stop()
         if client is not None:
             client.close()
 

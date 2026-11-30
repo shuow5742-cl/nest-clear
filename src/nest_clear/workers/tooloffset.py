@@ -200,11 +200,11 @@ class ToolOffsetWorker(AsyncRequestWorker):
 
     def _execute_align_step(self, payload):
         """在后台线程保存对刀原始图像、同时检测五帧工具尖与标定尖，并计算本轮对准/防撞结果。"""
-        from nest_clear.tooloffset.alignment import predict_collision_gap_mm, solve_view_delta
+        from nest_clear.tooloffset.alignment import solve_view_delta, view_gap_mm
         from nest_clear.tooloffset.ref_tip_side import (
             measure_dual_tips,
             render_tooloffset_side_overlay,
-            resolve_ref_tip_side_config,
+            station_ref_config,
         )
 
         ctx, session = payload['context'], payload['session']
@@ -213,11 +213,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         align_session = payload['align_session']
         actual = tuple(float(v) for v in payload['actual'])
         align_cfg = ctx.config.tool_offset['align']
-        ref_cfg = resolve_ref_tip_side_config(
-            ctx.config.tool_offset.get('ref_tip_side'),
-            getattr(ctx.config.tool_calibration, 'ref_cone', None),
-            ctx.config.tool_offset.get('ref_cone'),
-        )
+        ref_cfg = station_ref_config(ctx.config)
 
         raw_paths = {}
         rep_images = {}
@@ -283,13 +279,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 except ValueError:
                     pass
             elif t_uv is not None and r_uv is not None:
-                _, per_g = predict_collision_gap_mm(
-                    dual['tool_points'],
-                    dual['ref_points'],
-                    jacs,
-                    fallback_um_per_px=float(align_cfg['fallback_um_per_px']),
-                )
-                gap_v = per_g.get(view)
+                gap_v = view_gap_mm(view, t_uv, r_uv, None, scales_um_per_px=align_session.scales_um_per_px)
             per_view_delta[view] = delta_v
             per_view_gap[view] = gap_v
             status_text = '对准'

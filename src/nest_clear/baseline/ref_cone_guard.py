@@ -138,9 +138,9 @@ def _aggregate_cones(cones, minimum):
     )
 
 
-def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None) -> ConeClearance:
+def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None, *, cone_config=None) -> ConeClearance:
     """基于多帧汇总后的针尖与标准尖中位数测量双路竖直间隙。"""
-    detector = RefConeDetector()
+    detector = RefConeDetector(cone_config)
     gaps = {}
     for name in ('front', 'side'):
         camera_frames = frames.get(name, ())
@@ -153,6 +153,8 @@ def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None) -> ConeC
         cone = _aggregate_cones([detector.detect(frame) for frame in camera_frames], minimum)
         tip = tip_detections.get(name, {})
         uv, identified = _resolve_tip_uv(tip, total_frames, minimum)
+        if identified < minimum:
+            uv = None
         gap = _project(cone, uv, mm_per_px[name], name, j)
         if cone.ok and cone.gap_resolvable and uv is None:
             gap = replace(

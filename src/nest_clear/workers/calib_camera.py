@@ -205,12 +205,18 @@ class CalibCameraWorker(AsyncRequestWorker):
             raise self._camera_error(RuntimeError('对刀相机插口在打开期间发生变化，请重试'))
         self.opened = True
 
-    def _warmup_camera(self, name: str, worker: CameraWorker, done: threading.Event, payload: dict[str, Any], timing) -> None:
+    def warm_preview(self, name: str) -> None:
+        """预览首帧发布前预热，交接时可直接使用已预热的流。"""
+        camera = self.cameras[name]
+        if camera.backend != 'mock' or camera.config.get('warmup'):
+            self._warmup_camera(name, camera.capture, {}, None)
+            self._needs_warmup.discard(name)
+
+    def _warmup_camera(self, name: str, read, timing, task_id) -> None:
         """相机打开后先丢弃至少 3 帧，再继续丢至连续 2 帧整幅均值变化 <3%（最多再丢 10 帧）。"""
         prev_mean = None
         for index in range(1, 14):
-            done.clear()
-            image, _ = worker.execute({"stage": "preview", "task_id": payload.get("task_id")})
+            image = read()
             timing['warmup_discarded'] = index
             curr_mean = float(np.mean(image))
             if index >= 3 and _mean_change_ratio(prev_mean, curr_mean) < 0.03:
@@ -220,7 +226,7 @@ class CalibCameraWorker(AsyncRequestWorker):
         reason = f"{label}对刀相机打开后预热 13 帧整幅均值仍未稳定（变化 >= 3%），继续采图"
         logging.getLogger(__name__).warning(reason)
         if self.events:
-            self.events.emit("warning", reason=reason, camera=name, task_id=payload.get("task_id"))
+            self.events.emit("warning", reason=reason, camera=name, task_id=task_id)
 
     def _capture_camera(self, name, payload, timing):
         count = payload.get("frames_per_view", 1)
@@ -249,10 +255,13 @@ class CalibCameraWorker(AsyncRequestWorker):
             if requested is not None and time.monotonic() <= requested:
                 raise ValueError("采图请求时间尚未到达")
             if name in self._needs_warmup:
-                self._needs_warmup.discard(name)
                 started = time.monotonic()
+                def read_preview():
+                    done.clear()
+                    return worker.execute({"stage": "preview", "task_id": payload.get("task_id")})[0]
                 try:
-                    self._warmup_camera(name, worker, done, payload, timing)
+                    self._warmup_camera(name, read_preview, timing, payload.get("task_id"))
+                    self._needs_warmup.discard(name)
                 finally:
                     timing['warmup_s'] = time.monotonic() - started
             elif count > 1 and camera.backend == "uvc":

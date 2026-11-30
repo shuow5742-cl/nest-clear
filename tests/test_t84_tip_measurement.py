@@ -149,7 +149,7 @@ def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
     def front():
         reads['front'].append(time.monotonic())
         reject = reply == 131 or (reply == 111 and len(reads['front']) <= 10)
-        return blank if reject and len(reads['front']) % 5 == 3 else frame
+        return blank if reject and len(reads['front']) % 5 in (2, 3, 4) else frame
 
     def side():
         reads['side'].append(time.monotonic())
@@ -160,7 +160,7 @@ def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
     if reply == 999:
         def broken(*args, **kwargs):
             raise RuntimeError('测试检测器异常')
-        monkeypatch.setattr('nest_clear.flow.calibration.measure_frames', broken)
+        monkeypatch.setattr('nest_clear.flow.calibration.measure_station_tip_frames', broken)
     for worker in (plc, camera):
         clock.attach_worker(worker)
     batch = build_batch(board, config, [(0, 0, 0)], RequestTracker(0), events)

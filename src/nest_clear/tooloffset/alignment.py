@@ -5,6 +5,7 @@ from typing import Sequence
 
 import numpy as np
 
+from nest_clear.baseline.session import station_scales_um_per_px
 from nest_clear.guard import station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip.core import fit_view_jacobian
@@ -26,7 +27,6 @@ class AlignConfig:
     min_gap_mm: float = 1.0
     consistency_tolerance_mm: float = 0.05
     position_tolerance_mm: float = 0.1
-    fallback_um_per_px: float = 15.2
     max_jacobian_rms_px: float = 2.0
     max_jacobian_condition: float = 300.0
     frame_std_max_px: float = 0.3
@@ -64,7 +64,7 @@ def view_gap_mm(
     ref_uv: Sequence[float],
     jacobian: np.ndarray | Sequence | None,
     *,
-    fallback_um_per_px: float = 15.2,
+    scales_um_per_px: dict[str, float] | None = None,
     move_xyz: Sequence[float] = (0.0, 0.0, 0.0),
 ) -> float:
     """计算单视图中工具尖与标定尖的当前或移动后预测竖直间隙（mm）。"""
@@ -77,9 +77,9 @@ def view_gap_mm(
         xy_col = 0 if view == "front" else 1
         _, _, gap = solve_view_delta(p_after, r, J[:, xy_col], J[:, 2])
         return gap
-    # 尚未测出 Z 雅可比前，使用像素竖直差按名义像元尺度估算
-    mm_per_px = float(fallback_um_per_px) / 1000.0
-    return float((r[1] - p[1]) * mm_per_px)
+    # 比例尺模式沿用对刀站实测比例及抬高 Z 增大间隙的约定。
+    mm_per_px = (scales_um_per_px or station_scales_um_per_px())[view] / 1000.0
+    return float((r[1] - p[1]) * mm_per_px + move[2])
 
 
 def predict_collision_gap_mm(
@@ -88,7 +88,7 @@ def predict_collision_gap_mm(
     jacobians: dict[str, np.ndarray | Sequence | None],
     move_xyz: Sequence[float] = (0.0, 0.0, 0.0),
     *,
-    fallback_um_per_px: float = 15.2,
+    scales_um_per_px: dict[str, float] | None = None,
     joint_residual_tolerance_px: float = DEFAULT_JOINT_RESIDUAL_PX,
 ) -> tuple[float, dict[str, float]]:
     """预测移动后安全间隙，并返回两路各自的间隙读数。"""
@@ -98,7 +98,7 @@ def predict_collision_gap_mm(
             tool_points[view],
             ref_points[view],
             jacobians.get(view),
-            fallback_um_per_px=fallback_um_per_px,
+            scales_um_per_px=scales_um_per_px,
             move_xyz=move_xyz,
         )
         for view in ("front", "side")
@@ -134,6 +134,7 @@ class ToolAlignmentSession:
         *,
         station_xy_half_mm: float = 3.0,
         station_z_max_mm: float = 0.0,
+        scales_um_per_px: dict[str, float] | None = None,
     ) -> None:
         if tool not in (1, 2):
             raise ValueError(f"工具号无效：{tool}")
@@ -148,6 +149,7 @@ class ToolAlignmentSession:
         self.travel = travel
         self.station_xy_half_mm = float(station_xy_half_mm)
         self.station_z_max_mm = float(station_z_max_mm)
+        self.scales_um_per_px = scales_um_per_px or station_scales_um_per_px()
 
         self.p0: tuple[float, float, float] | None = None
         self.probe_index: int = 0  # 已发出的探测步数 0..4
@@ -230,7 +232,7 @@ class ToolAlignmentSession:
         try:
             cur_gap, cur_gaps = predict_collision_gap_mm(
                 tool_points, ref_points, jacs,
-                fallback_um_per_px=self.cfg.fallback_um_per_px,
+                scales_um_per_px=self.scales_um_per_px,
                 joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
             )
         except (ValueError, np.linalg.LinAlgError) as exc:
@@ -280,13 +282,13 @@ class ToolAlignmentSession:
                 try:
                     pred_gap, _ = predict_collision_gap_mm(
                         tool_points, ref_points, jacs_pred, move,
-                        fallback_um_per_px=self.cfg.fallback_um_per_px,
+                        scales_um_per_px=self.scales_um_per_px,
                         joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
                     )
                 except (ValueError, np.linalg.LinAlgError) as exc:
                     return {"status": "failed", "reason": str(exc)}
                 self.last_predicted_gap_mm = pred_gap
-                if jacs_pred and pred_gap < self.cfg.min_gap_mm:
+                if pred_gap < self.cfg.min_gap_mm:
                     return {
                         "status": "collision",
                         "reason": f"会碰到标定尖：执行探测步后预测竖直间隙 {pred_gap:.3f} mm < {self.cfg.min_gap_mm:g} mm",
@@ -300,7 +302,7 @@ class ToolAlignmentSession:
                     "actual_xyz": list(actual),
                     "target_xyz": list(nxt),
                     "current_gap_mm": cur_gap,
-                    "predicted_gap_mm": pred_gap if jacs_pred else cur_gap,
+                    "predicted_gap_mm": pred_gap,
                 }
                 self.history.append(entry)
                 return {
@@ -309,7 +311,7 @@ class ToolAlignmentSession:
                     "probe_step": self.probe_index,
                     "target": nxt,
                     "current_gap_mm": cur_gap,
-                    "predicted_gap_mm": pred_gap if jacs_pred else cur_gap,
+                    "predicted_gap_mm": pred_gap,
                 }
 
             # 已集齐全部 5 点（P0 + X+0.2 + Y+0.2 + Z+2 + Z-2），拟合相机雅可比
@@ -317,6 +319,7 @@ class ToolAlignmentSession:
                 self._fit_all_jacobians()
                 cur_gap, cur_gaps = predict_collision_gap_mm(
                     tool_points, ref_points, self.jacobians,
+                    scales_um_per_px=self.scales_um_per_px,
                     joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
                 )
             except (ValueError, np.linalg.LinAlgError) as exc:
@@ -399,7 +402,7 @@ class ToolAlignmentSession:
             ref_points,
             self.jacobians,
             (step_x, step_y, 0.0),
-            fallback_um_per_px=self.cfg.fallback_um_per_px,
+            scales_um_per_px=self.scales_um_per_px,
             joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
         )
         self.last_predicted_gap_mm = pred_gap

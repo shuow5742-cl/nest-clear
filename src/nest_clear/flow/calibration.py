@@ -20,7 +20,7 @@ from nest_clear.record.summary import write_tooltip_summary
 from nest_clear.tooltip import check_quality, compute_compensation, is_aligned, solve_correction, fit_view_jacobian
 from nest_clear.tooltip.factory import baseline_detector_warning
 from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, display_frames
-from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_frames
+from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_station_tip_frames
 from nest_clear.tooltip.store import load_baseline, save_tools
 from nest_clear.tooltip.click import confirm_tip, _DISPLAY_ERROR
 from .context import FlowContext
@@ -331,10 +331,11 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
     jacobians = {view.name: view.jacobian for view in baseline.views} if baseline is not None else {}
     align_cfg = ctx.config.tool_offset.get("align", {})
     min_gap = float(align_cfg.get("min_gap_mm", 1.0))
+    from nest_clear.baseline.session import station_scales_um_per_px
     from nest_clear.tooloffset.alignment import AlignConfig, predict_collision_gap_mm
 
     params = {
-        "fallback_um_per_px": float(align_cfg.get("fallback_um_per_px", AlignConfig.fallback_um_per_px)),
+        "scales_um_per_px": station_scales_um_per_px(view_settings()),
         "joint_residual_tolerance_px": float(align_cfg.get(
             "joint_residual_tolerance_px", AlignConfig.joint_residual_tolerance_px)),
     }
@@ -380,17 +381,12 @@ class DetectTips(Instant):
         images = bb.read("tooltip_images")
         cfg = self.ctx.config.tool_calibration
         try:
-            ds, measurement = measure_frames(images.frames, cfg.detection, cfg.frame_std_max_px,
-                                             rms_max=2.0, capture_times=images.capture_times)
-            from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, resolve_ref_tip_side_config
-            ref_cfg = resolve_ref_tip_side_config(
-                self.ctx.config.tool_offset.get("ref_tip_side"),
-                self.ctx.config.tool_offset.get("ref_cone"),
-                getattr(cfg, "ref_cone", None),
-            )
+            _, measurement = measure_station_tip_frames(
+                images.frames, cfg.detection, cfg.frame_std_max_px, capture_times=images.capture_times)
+            from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, station_ref_config
             _, ref_measurement = measure_ref_tip_frames(
                 images.frames,
-                ref_cfg,
+                station_ref_config(self.ctx.config),
                 std_max=cfg.frame_std_max_px,
             )
         except Exception as exc:
@@ -409,11 +405,10 @@ class DetectTips(Instant):
         record_tip_attempt(self.ctx, bb, measurement, reason or None)
         points, focus = {}, {}
         for view, report in measurement['views'].items():
-            detection = ds.get(view)
             points[view] = tuple(report['median_uv']) if report['accepted'] else None
             focus[view] = {'focused': report['accepted'], 'coarse': not report['accepted'],
-                           'edge_width_px': getattr(detection, 'edge_width_px', None),
-                           'width_px': getattr(detection, 'width_px', None),
+                           'edge_width_px': report['median_edge_width_px'],
+                           'width_px': report['median_width_px'],
                            'max_edge_width_px': report['max_edge_width_px'],
                            'diagnostic': '；'.join(report['reasons']) or FRAME_QUALITY_PASSED,
                            **report['detector']}

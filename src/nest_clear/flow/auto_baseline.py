@@ -16,8 +16,9 @@ from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.baseline.auto_capture import FocusCapture, archive_images, publish_images, publish_raw_images
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, _missing_tip_details, fit_peak
 from nest_clear.baseline import ref_cone_guard
+from nest_clear.tooloffset.ref_tip_side import station_ref_config
 from nest_clear.baseline.tip_display import TipDisplay, display_frames, publish_hold_deadline
-from nest_clear.baseline.session import persist_baseline, refresh_existing
+from nest_clear.baseline.session import persist_baseline, refresh_existing, station_scales_um_per_px
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.paths import live_image_file
 from nest_clear.preview.control import close_previews_for
@@ -71,8 +72,9 @@ class AutoSession:
         self.directory = Path(run) / 'baseline' / self.key
         tc = ctx.config.tool_calibration
         self.cfg = tc.auto_baseline
+        self.cone_config = station_ref_config(ctx.config)
         visual = view_settings()
-        self.mm_per_px = {n: visual['main_um_per_px' if n == 'front' else 'aux_um_per_px'] / 1000 for n in VIEWS}
+        self.mm_per_px = {name: scale / 1000 for name, scale in station_scales_um_per_px(visual).items()}
         self.search = AutoSearch(
             self.cfg,
             None,
@@ -440,7 +442,8 @@ class AutoBaseline(DeviceSampling):
             if guarded:
                 with timed(timings, 'guard_s'):
                     clearance = ref_cone_guard.measure_ref_cone(
-                        images.frames, sample.views, session.mm_per_px, search.guard_jacobians)
+                        images.frames, sample.views, session.mm_per_px, search.guard_jacobians,
+                        cone_config=session.cone_config)
                     sample = session.latest = replace(sample, clearance=clearance)
                     if not self.arrival['stable']:
                         raise AutoBaselineFailed('模组实际位置仍不稳定，无法确认标准尖间隙')

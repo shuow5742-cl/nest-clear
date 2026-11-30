@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from nest_clear.tooltip.factory import detector_identity, make_tip_detector
+from nest_clear.tooltip.factory import detector_identity, make_tip_detector, tip_motion_reason
 from nest_clear.tooltip.runout import RunoutSession
 
 
@@ -20,15 +20,25 @@ FRAME_QUALITY_PASSED = '五帧质量及一致性检查通过'
 
 def measure_frames(frames, configs, std_max=0.3, *, rms_max=None, capture_times=None):
     """Measure each view, with the same population std gate used for runout."""
+    return _measure_frames(frames, configs, std_max, rms_max, capture_times, majority=False)
+
+
+def measure_station_tip_frames(frames, configs, std_max=0.3, *, capture_times=None):
+    """对刀站用多数有效帧汇总坐标，并检查多数帧精定位及组内漂移。"""
+    return _measure_frames(frames, configs, std_max, None, capture_times, majority=True)
+
+
+def _measure_frames(frames, configs, std_max, rms_max, capture_times, *, majority):
     representatives, views, reasons = {}, {}, []
     for camera, label in (('front', '正面'), ('side', '侧面')):
         config = configs.get(camera, {})
         detector = make_tip_detector(config)
         limit = rms_max if rms_max is not None else config.get('max_distortion_axis_rms_px', 2.0)
-        records, view_reasons = [], []
+        records, detections, view_reasons = [], [], []
         starts = (capture_times or {}).get(camera)
         for i, frame in enumerate(frames.get(camera, ()), 1):
             result = detector.detect(frame)
+            detections.append(result)
             if i == 1:
                 representatives[camera] = result
             point = result.point_uv
@@ -40,8 +50,10 @@ def measure_frames(frames, configs, std_max=0.3, *, rms_max=None, capture_times=
                           'largest component is too small': '图像中的暗色针尖区域过小'}.get(detail, detail)
                 reason = f'无法识别针尖：{detail or "未识别"}'
                 point = None
-            elif rms is not None and rms > limit:
-                reason = f'工具在动或画面畸变（axis_rms {rms:.3f} > {limit:g} px）'
+            elif motion := tip_motion_reason(result, limit):
+                if majority:
+                    point = None
+                reason = motion
             elif result.coarse:
                 reason = f'未通过单帧精定位检查：{detail}'
             elif not result.focused:
@@ -61,22 +73,39 @@ def measure_frames(frames, configs, std_max=0.3, *, rms_max=None, capture_times=
                 'reason': reason, 'capture_mono': starts[i-1] if starts is not None else None,
             })
         std = median = None
+        representative_index = 1
+        identified = [row['uv'] for row in records if row['uv'] is not None]
+        precise = [row for row in records if not row['reason']]
+        minimum = len(records) // 2 + 1 if majority else FRAME_COUNT
+        if majority and len(precise) >= minimum:
+            view_reasons.clear()
+        elif majority and records:
+            view_reasons.append(f'{label}针尖精定位成功 {len(precise)}/{len(records)} 帧，要求至少 {minimum} 帧')
         if len(records) != FRAME_COUNT:
             view_reasons.append(f'{label}应采集 {FRAME_COUNT} 帧，实际 {len(records)} 帧')
-        elif all(row['uv'] is not None for row in records):
-            points = [row['uv'] for row in records]
-            std = np.std(points, axis=0).tolist()
-            median = np.median(points, axis=0).tolist()
+        elif len(identified) >= minimum:
+            std = np.std(identified, axis=0).tolist()
+            median = np.median(identified, axis=0).tolist()
             for axis, spread in zip(('u', 'v'), std):
                 if spread > std_max:
                     view_reasons.append(f'{label}五帧 {axis} 标准差 {spread:.3f} > {std_max:g} px')
+            if majority and precise:
+                rep = min(precise, key=lambda row: np.linalg.norm(np.subtract(row['uv'], median)))
+                representative_index = rep['index']
+                representatives[camera] = detections[representative_index - 1]
         reasons.extend(view_reasons)
-        views[camera] = {
+        view = views[camera] = {
             'detector': detector_identity(config), 'frames': records,
             'std_uv': std, 'median_uv': median, 'accepted': not view_reasons,
             'reasons': view_reasons, 'axis_rms_max_px': limit,
             'max_edge_width_px': detector.max_edge_width_px,
+            'identified_frames': len(identified), 'precise_frames': len(precise),
         }
+        if majority:
+            view['representative_index'] = representative_index
+            for metric in ('edge_width_px', 'width_px'):
+                values = [row[metric] for row in precise if row[metric] is not None and np.isfinite(row[metric])]
+                view[f'median_{metric}'] = float(np.median(values)) if len(values) >= minimum else None
     return representatives, {'views': views, 'std_max_px': std_max,
                              'rejected': bool(reasons), 'reason': '；'.join(reasons)}
 

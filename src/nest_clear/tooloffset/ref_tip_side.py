@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from nest_clear.baseline.runout import FRAME_COUNT, measure_frames
+from nest_clear.baseline.runout import FRAME_COUNT, measure_station_tip_frames
 from nest_clear.tooltip.ref_cone import RefConeConfig, RefConeDetector, RefConeResult
 
 
@@ -93,6 +93,16 @@ def resolve_ref_tip_side_config(
     if explicit_obj is not None:
         return {"ref_cone": explicit_obj}
     return ref_tip_side_cfg
+
+
+def station_ref_config(app_config) -> RefConeConfig:
+    """三个对刀站流程共用 T99-C 参数及配置优先级。"""
+    offset = getattr(app_config, "tool_offset", {})
+    resolved = resolve_ref_tip_side_config(
+        offset.get("ref_tip_side"), offset.get("ref_cone"), getattr(app_config.tool_calibration, "ref_cone", None),
+    )
+    raw = resolved.ref_cone if isinstance(resolved, RefTipSideConfig) else (resolved or {}).get("ref_cone")
+    return _coerce_ref_cone_config(raw)
 
 
 def _fit_edge_line(ys: np.ndarray, us: np.ndarray) -> tuple[float, float, float] | None:
@@ -402,15 +412,18 @@ class RefTipSideDetector:
         )
 
 
-def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | dict | None, *, std_max: float = 0.3) -> tuple[dict, dict]:
+def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | RefConeConfig | dict | None, *, std_max: float | None = 0.3) -> tuple[dict, dict]:
     """对正面与侧面各 5 帧图像做标定尖检测、质量门限及中位数汇总。"""
+    if isinstance(config, RefConeConfig):
+        config = RefTipSideConfig(ref_cone=config)
     detector = RefTipSideDetector(config)
     representatives, views, reasons = {}, {}, []
     for camera, label in (("front", "正面"), ("side", "侧面")):
         view_frames = list(frames.get(camera, ()))
-        records, view_reasons = [], []
+        records, results, view_reasons = [], [], []
         for idx, frame in enumerate(view_frames, 1):
             res = detector.detect(frame)
+            results.append(res)
             if idx == 1:
                 representatives[camera] = res
             reason = "" if res.point_uv is not None and res.focused else (res.diagnostic or "标定尖未识别")
@@ -430,29 +443,37 @@ def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | dict | None,
                 "reason": reason,
             })
         std = median = None
+        valid = [row for row in records if not row["reason"] and row["gap_resolvable"] is not False]
+        minimum = len(records) // 2 + 1
         if len(records) != FRAME_COUNT:
             view_reasons.append(f"{label}标定尖应采集 {FRAME_COUNT} 帧，实际 {len(records)} 帧")
-        elif all(row["uv"] is not None for row in records):
-            pts = np.asarray([row["uv"] for row in records], dtype=float)
+        elif len(valid) >= minimum:
+            view_reasons.clear()
+            pts = np.asarray([row["uv"] for row in valid], dtype=float)
             std = np.std(pts, axis=0).tolist()
             median = np.median(pts, axis=0).tolist()
             for axis_name, spread in zip(("u", "v"), std):
-                if spread > std_max:
+                if std_max is not None and spread > std_max:
                     view_reasons.append(f"{label}标定尖五帧 {axis_name} 标准差 {spread:.3f} > {std_max:g} px")
+            rep = min(valid, key=lambda row: math.dist(row["uv"], median))
+            representatives[camera] = results[rep["index"] - 1]
+        else:
+            view_reasons.append(f"{label}标定尖识别成功 {len(valid)}/{len(records)} 帧，要求至少 {minimum} 帧")
         reasons.extend(view_reasons)
         views[camera] = {
             "frames": records,
             "std_uv": std,
             "median_uv": median,
+            "identified_frames": len(valid),
             "accepted": not view_reasons,
             "reasons": view_reasons,
         }
     return representatives, {"backend": detector.backend, "views": views, "std_max_px": std_max, "rejected": bool(reasons), "reason": "；".join(reasons)}
 
 
-def measure_dual_tips(frames: dict, tool_detection_cfg: dict, ref_cfg: RefTipSideConfig | dict | None, *, std_max: float = 0.3, capture_times: dict | None = None) -> dict:
+def measure_dual_tips(frames: dict, tool_detection_cfg: dict, ref_cfg: RefTipSideConfig | RefConeConfig | dict | None, *, std_max: float = 0.3, capture_times: dict | None = None) -> dict:
     """同时检测五帧中位工具尖（Trident）与五帧中位标定尖，任一失败均拒收。"""
-    tool_reps, tool_meas = measure_frames(frames, tool_detection_cfg, std_max=std_max, capture_times=capture_times)
+    tool_reps, tool_meas = measure_station_tip_frames(frames, tool_detection_cfg, std_max=std_max, capture_times=capture_times)
     ref_reps, ref_meas = measure_ref_tip_frames(frames, ref_cfg, std_max=std_max)
     reasons = [r for r in (tool_meas.get("reason"), ref_meas.get("reason")) if r]
     tool_pts = {cam: tuple(tool_meas["views"][cam]["median_uv"]) for cam in ("front", "side") if tool_meas["views"][cam]["median_uv"]}

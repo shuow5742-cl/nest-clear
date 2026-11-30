@@ -27,24 +27,36 @@ def test_click_pan_zoom_and_keys():
 def test_capture_reference_click_and_no_confirm(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import numpy as np
+    from nest_clear.baseline import runout
     from nest_clear.tools import tooltip_baseline as baseline
     from nest_clear.tooltip.click import ClickResult
+    from nest_clear.tooltip.detector import TipDetection
+    from nest_clear.workers.calib_camera import CaptureImages
     class Camera:
-        def capture(self): return np.zeros((20, 20), dtype=np.uint8)
+        def execute(self, payload):
+            images = CaptureImages()
+            assert payload['frames_per_view'] == 5
+            images.frames = {view: [np.full((40, 40), 255, dtype=np.uint8)] * 5 for view in ('front', 'side')}
+            return images
     class Client:
         def read_real32_block(self, *args): return [0., 0., 0.]
     class Detector:
-        def __init__(self, **kwargs): pass
-        def detect(self, image): return SimpleNamespace(point_uv=(5., 6.), width_px=10., focused=True)
-    monkeypatch.setattr(baseline, 'SilhouetteTipDetector', Detector)
+        max_edge_width_px = 3.
+        def detect(self, image):
+            return TipDetection((5., 6.), 1., '', True, edge_width_px=1., width_px=10., axis_rms_px=.1)
+    monkeypatch.setattr(runout, 'make_tip_detector', lambda config: Detector())
     monkeypatch.setattr(baseline, 'confirm_tip', lambda *args: ClickResult((6., 8.), 'manual', 8., 1.))
-    config = {'detection': {'front': {}, 'side': {}}, 'center_warning_px': 100}
-    cameras = {'front': Camera(), 'side': Camera()}
-    frame = baseline._capture(cameras, Client(), 0, tmp_path, 0, config, tool=1)
+    config = {'center_warning_px': 100}
+    tc = SimpleNamespace(detection={'front': {}, 'side': {}}, frame_std_max_px=.3)
+    app = SimpleNamespace(tool_calibration=tc)
+    scales = {'front': 12.7, 'side': 13.5}
+    frame = baseline._capture(Camera(), Client(), 0, tmp_path, 0, config, app, scales, tool=1)
     assert frame['points']['front'] == [6., 8.]
     assert frame['clicks']['front']['correction_px'] == pytest.approx(5 ** .5)
+    assert frame['clicks']['front']['correction_mm'] == pytest.approx(5 ** .5 * .0127)
+    assert frame['clicks']['side']['correction_mm'] == pytest.approx(5 ** .5 * .0135)
     assert frame['widths']['front'] == 10
-    frame = baseline._capture(cameras, Client(), 0, tmp_path, 0, config, no_confirm=True)
+    frame = baseline._capture(Camera(), Client(), 0, tmp_path, 0, config, app, scales, no_confirm=True)
     assert frame['points']['front'] == [5., 6.]
     assert frame['clicks']['front']['source'] == 'auto'
 
