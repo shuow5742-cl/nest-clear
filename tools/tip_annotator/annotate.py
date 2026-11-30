@@ -2,14 +2,29 @@
 """本地针尖与标准尖标注工具。"""
 import argparse
 import sys
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox, font
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageTk
 from core import CONE, derive_cone, load, save, paths
+from viewport import (
+    build_pyramid,
+    image_to_screen,
+    make_label_luts,
+    render_viewport_image,
+    screen_to_image,
+)
 
 CLASSES = {1: '黑胶', 2: '针身', 3: '针尖', CONE: '标准尖'}
 COLORS = {1: '#ef4444', 2: '#22c55e', 3: '#3b82f6', CONE: '#a78bfa'}
+
+WHEEL_DEBOUNCE_MS = 30
+WHEEL_MAX_WAIT_MS = 60
+PAN_THROTTLE_MS = 30
+PAN_FINE_DELAY_MS = 80
+COALESCE_DELAY_MS = 30
+
 
 class App:
     def __init__(self, root, directory):
@@ -19,6 +34,13 @@ class App:
         self.directory = Path(directory); self.index = 0; self.doc = None; self.dirty = False
         self.zoom = 1.; self.ox = self.oy = 0; self.pan = None; self.stroke = []; self.poly = []; self.result = {}
         self.cone = {}; self.manual_field = 'manual'
+        self._pyramid_source = None
+        self._pyramid = None
+        self._lut_cache = None
+        self._render_after_id = None
+        self._pan_rough_id = None
+        self._burst_render_ts = None
+        self._last_canvas_size = None
         self.cls = tk.IntVar(value=1); self.tool = tk.StringVar(value='brush'); self.size = tk.IntVar(value=8)
         self.alpha = tk.IntVar(value=45); self.visible = tk.BooleanVar(value=True); self.threshold = tk.IntVar(value=127); self.enabled = tk.BooleanVar(value=False)
         root.title('针尖与标准尖标注工具'); root.geometry('1400x850')
@@ -50,15 +72,17 @@ class App:
         ttk.Label(controls, text='阈值').pack(side='left'); ttk.Scale(controls, from_=0, to=255, variable=self.threshold, command=lambda _: self.settings()).pack(side='left', fill='x', expand=True)
         ttk.Label(controls, textvariable=self.threshold, width=4).pack(side='left')
         ttk.Checkbutton(controls, text='显示叠加 H', variable=self.visible, command=self.render).pack(side='left')
-        ttk.Label(controls, text='透明度').pack(side='left'); ttk.Scale(controls, from_=0, to=100, variable=self.alpha, command=lambda _: self.render()).pack(side='left', fill='x', expand=True)
+        ttk.Label(controls, text='透明度').pack(side='left'); ttk.Scale(controls, from_=0, to=100, variable=self.alpha, command=lambda _: self._schedule_coalesced_render()).pack(side='left', fill='x', expand=True)
         self.canvas = tk.Canvas(right, bg='#242424', highlightthickness=0); self.canvas.pack(fill='both', expand=True)
         self.status = tk.StringVar(); ttk.Label(right, textvariable=self.status, anchor='w').pack(fill='x')
-        self.canvas.bind('<Configure>', lambda e: self.render()); self.canvas.bind('<MouseWheel>', self.wheel)
+        self.canvas.bind('<Configure>', self._on_configure); self.canvas.bind('<MouseWheel>', self.wheel)
         self.canvas.bind('<Button-4>', lambda e: self.wheel(e, 1)); self.canvas.bind('<Button-5>', lambda e: self.wheel(e, -1))
         self.canvas.bind('<ButtonPress-1>', self.down); self.canvas.bind('<B1-Motion>', self.move); self.canvas.bind('<ButtonRelease-1>', self.up)
         self.canvas.bind('<Double-Button-1>', self.double)
         for b in (2, 3):
-            self.canvas.bind(f'<ButtonPress-{b}>', self.pan_start); self.canvas.bind(f'<B{b}-Motion>', self.pan_move)
+            self.canvas.bind(f'<ButtonPress-{b}>', self.pan_start)
+            self.canvas.bind(f'<B{b}-Motion>', self.pan_move)
+            self.canvas.bind(f'<ButtonRelease-{b}>', self.pan_end)
         self.canvas.bind('<Motion>', self.motion)
         for key, val in [('b','brush'), ('e','erase'), ('p','polygon'), ('t','manual')]: root.bind(key, lambda e, v=val: self.set_tool(v))
         root.bind('<Shift-T>', lambda e: self.set_tool('manual', force_cone=True))
@@ -71,6 +95,64 @@ class App:
         root.protocol('WM_DELETE_WINDOW', self.close); self.refresh_list(); self.open_image(0)
         root.after(150, self.fit)
 
+    def _ensure_pyramid(self):
+        if self.doc and self._pyramid_source is not self.doc.image:
+            self._pyramid_source = self.doc.image
+            self._pyramid = build_pyramid(self.doc.image)
+        return self._pyramid
+
+    def _get_label_luts(self, alpha_pct):
+        if self._lut_cache is None or self._lut_cache[0] != alpha_pct:
+            self._lut_cache = (alpha_pct, make_label_luts(COLORS, alpha_pct))
+        return self._lut_cache[1]
+
+    def _cancel_scheduled_renders(self):
+        if self._render_after_id is not None:
+            self.root.after_cancel(self._render_after_id)
+            self._render_after_id = None
+        if self._pan_rough_id is not None:
+            self.root.after_cancel(self._pan_rough_id)
+            self._pan_rough_id = None
+        self._burst_render_ts = None
+
+    def _run_scheduled_render(self):
+        self._render_after_id = None
+        self._burst_render_ts = None
+        self.render(rough=False)
+
+    def _run_pan_rough_render(self):
+        self._pan_rough_id = None
+        self.render(rough=True)
+
+    def _schedule_coalesced_render(self, delay_ms=COALESCE_DELAY_MS):
+        if self._render_after_id is not None:
+            self.root.after_cancel(self._render_after_id)
+        self._render_after_id = self.root.after(delay_ms, self._run_scheduled_render)
+
+    def _schedule_wheel_render(self):
+        now = time.monotonic()
+        if self._render_after_id is not None:
+            self.root.after_cancel(self._render_after_id)
+        else:
+            self._burst_render_ts = now
+        if self._burst_render_ts is not None and (now - self._burst_render_ts) * 1000 >= WHEEL_MAX_WAIT_MS:
+            self._burst_render_ts = now
+            self.render(rough=True)
+        self._render_after_id = self.root.after(WHEEL_DEBOUNCE_MS, self._run_scheduled_render)
+
+    def _schedule_pan_render(self):
+        if self._pan_rough_id is None:
+            self._pan_rough_id = self.root.after(PAN_THROTTLE_MS, self._run_pan_rough_render)
+        if self._render_after_id is not None:
+            self.root.after_cancel(self._render_after_id)
+        self._render_after_id = self.root.after(PAN_FINE_DELAY_MS, self._run_scheduled_render)
+
+    def _on_configure(self, e):
+        size = (e.width, e.height)
+        if size != self._last_canvas_size:
+            self._last_canvas_size = size
+            self._schedule_coalesced_render()
+
     def refresh_list(self):
         self.listbox.delete(0, 'end')
         for p in self.files: self.listbox.insert('end', ('✓ ' if paths(p)[0].exists() else '○ ') + str(p.relative_to(self.directory)))
@@ -80,6 +162,7 @@ class App:
         if selected and selected[0] != self.index: self.change(selected[0])
     def open_image(self, i):
         self.index = i; self.doc = load(self.files[i]); self.threshold.set(self.doc.threshold); self.enabled.set(self.doc.threshold_enabled)
+        self._pyramid_source = None; self._ensure_pyramid()
         self.poly = []; self.dirty = False; self.derive(); self.refresh_list(); self.fit()
     def change(self, i):
         if 0 <= i < len(self.files) and i != self.index:
@@ -88,7 +171,10 @@ class App:
         if self.doc and (self.dirty or force):
             self.settings(); save(self.files[self.index], self.doc); self.dirty = False; self.refresh_list()
     def close(self):
-        try: self.save(); self.root.destroy()
+        try:
+            self._cancel_scheduled_renders()
+            self.save()
+            self.root.destroy()
         except Exception as e: messagebox.showerror('保存失败', str(e))
     def settings(self):
         if self.doc:
@@ -108,32 +194,37 @@ class App:
         w, h = self.doc.image.size; cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
         if cw < 2 or ch < 2: return
         self.zoom = min(cw/w, ch/h, 16); self.ox = (cw-w*self.zoom)/2; self.oy = (ch-h*self.zoom)/2; self.render()
-    def render(self):
+    def render(self, rough=False):
+        if not rough:
+            self._cancel_scheduled_renders()
         if not self.doc or self.canvas.winfo_width() < 2: return
         self.canvas.delete('all'); w, h = self.doc.image.size; z = self.zoom
-        # Render only the visible crop, keeping 16x zoom memory bounded.
         cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
-        x0 = max(0, int(-self.ox/z)); y0 = max(0, int(-self.oy/z)); x1 = min(w, int((cw-self.ox)/z)+2); y1 = min(h, int((ch-self.oy)/z)+2)
-        if x1 > x0 and y1 > y0:
-            box = (x0, y0, x1, y1); img = self.doc.image.crop(box).convert('RGB')
-            if self.visible.get():
-                labels = self.doc.labels.crop(box)
-                for v, color in COLORS.items():
-                    mask = labels.point(lambda p, v=v: round(self.alpha.get()*255/100) if p == v else 0)
-                    img.paste(color, mask=mask)
-            img = img.resize((max(1, round((x1-x0)*z)), max(1, round((y1-y0)*z))), Image.Resampling.NEAREST)
-            self.photo = ImageTk.PhotoImage(img); self.canvas.create_image(self.ox+x0*z, self.oy+y0*z, image=self.photo, anchor='nw')
-        show_guides = self.visible.get() and self.alpha.get() > 0
+        alpha_pct = self.alpha.get()
+        visible = self.visible.get()
+        pyramid = self._ensure_pyramid()
+        rendered = render_viewport_image(
+            pyramid, self.doc.labels, (cw, ch), self.ox, self.oy, z,
+            COLORS, alpha_pct, visible=visible, rough=rough,
+            luts=self._get_label_luts(alpha_pct) if visible and alpha_pct > 0 else None,
+        )
+        if rendered is not None:
+            img, (dest_x, dest_y) = rendered
+            self.photo = ImageTk.PhotoImage(img)
+            self.canvas.create_image(dest_x, dest_y, image=self.photo, anchor='nw')
+        show_guides = visible and alpha_pct > 0
         if show_guides and self.result.get('status') == 'ok':
             axis = self.result['axis']; x,y = axis['point']; dx,dy = axis['direction']; length = max(w,h)*2
-            self.canvas.create_line(self.ox+(x-dx*length)*z, self.oy+(y-dy*length)*z, self.ox+(x+dx*length)*z, self.oy+(y+dy*length)*z, fill='yellow', dash=(5,4))
+            sx0, sy0 = image_to_screen(x - dx*length, y - dy*length, self.ox, self.oy, z)
+            sx1, sy1 = image_to_screen(x + dx*length, y + dy*length, self.ox, self.oy, z)
+            self.canvas.create_line(sx0, sy0, sx1, sy1, fill='yellow', dash=(5,4))
             self.marker(self.result['farthest_tip'], 'cyan', False); self.marker(self.result['tool_tip'], 'yellow', True)
         if show_guides:
             if self.doc.manual: self.marker(self.doc.manual, '#ff80ff', True)
             if self.cone.get('status') == 'ok' or self.doc.cone_manual:
                 self.draw_cone_guides(cw, ch)
         if self.poly:
-            coords = [v for x,y in self.poly for v in (self.ox+x*z, self.oy+y*z)]
+            coords = [v for x,y in self.poly for v in image_to_screen(x, y, self.ox, self.oy, z)]
             if len(coords) >= 4: self.canvas.create_line(*coords, fill='white', width=2)
         self.motion_status(None)
     def draw_cone_guides(self, width, height):
@@ -147,8 +238,7 @@ class App:
         z = self.zoom
 
         def screen(point):
-            x, y = point
-            return self.ox+x*z, self.oy+y*z
+            return image_to_screen(point[0], point[1], self.ox, self.oy, z)
 
         if self.cone.get('status') == 'ok':
             vx, vy = screen(self.cone['vertex'])
@@ -159,10 +249,11 @@ class App:
                           fill=cyan, width=2)
             dx, dy = self.cone['axis']['direction']
             # Limit the dash loop to the portion of the axis on the canvas.
-            end = min(height, self.oy+(self.doc.image.height-1)*z)
-            for y in range(max(0, round(vy)), round(end), 9):
-                y1 = min(y+5, end)
-                draw.line((vx+(y-vy)*dx/dy, y, vx+(y1-vy)*dx/dy, y1), fill=yellow, width=2)
+            if abs(dy) > 1e-9:
+                end = min(height, self.oy+(self.doc.image.height-1)*z)
+                for y in range(max(0, round(vy)), round(end), 9):
+                    y1 = min(y+5, end)
+                    draw.line((vx+(y-vy)*dx/dy, y, vx+(y1-vy)*dx/dy, y1), fill=yellow, width=2)
             draw.ellipse((vx-4, vy-4, vx+4, vy+4), outline=cyan, width=2)
             x, y = screen(self.cone['tip'])
             half = max(13, self.cone['platform_width_px']*z/2)
@@ -173,10 +264,16 @@ class App:
             x, y = screen(self.doc.cone_manual)
             draw.line(((x-10, y), (x, y-10), (x+10, y), (x, y+10), (x-10, y)),
                       fill=purple, width=2)
+        bbox = overlay.getbbox()
+        if bbox is None:
+            self.cone_photo = None
+            return
+        if bbox != (0, 0, width, height):
+            overlay = overlay.crop(bbox)
         self.cone_photo = ImageTk.PhotoImage(overlay)
-        self.canvas.create_image(0, 0, image=self.cone_photo, anchor='nw')
+        self.canvas.create_image(bbox[0], bbox[1], image=self.cone_photo, anchor='nw')
     def marker(self, p, color, cross):
-        x,y = self.ox+p[0]*self.zoom, self.oy+p[1]*self.zoom
+        x, y = image_to_screen(p[0], p[1], self.ox, self.oy, self.zoom)
         if cross:
             self.canvas.create_line(x-8,y,x+8,y,fill=color,width=2); self.canvas.create_line(x,y-8,x,y+8,fill=color,width=2)
         else: self.canvas.create_oval(x-4,y-4,x+4,y+4,outline=color,width=2)
@@ -197,12 +294,25 @@ class App:
             target = '  |  人工点 · ' + ('标准尖' if self.manual_field == 'cone_manual' else '针尖')
         self.status.set(f'{pointer}{needle}  |  {cone}{target}  |  缩放 {self.zoom:.2f}×')
     def motion(self, e): self.motion_status(e)
-    def point(self, e): return ((e.x-self.ox)/self.zoom, (e.y-self.oy)/self.zoom)
+    def point(self, e): return screen_to_image(e.x, e.y, self.ox, self.oy, self.zoom)
     def wheel(self, e, direction=None):
         factor = 1.25 if (direction or e.delta) > 0 else 1/1.25
-        x,y = self.point(e); self.zoom = max(.02, min(16, self.zoom*factor)); self.ox = e.x-x*self.zoom; self.oy = e.y-y*self.zoom; self.render()
+        x,y = self.point(e); self.zoom = max(.02, min(16, self.zoom*factor)); self.ox = e.x-x*self.zoom; self.oy = e.y-y*self.zoom
+        self.motion_status(e); self._schedule_wheel_render()
     def pan_start(self,e): self.pan = (e.x,e.y,self.ox,self.oy)
-    def pan_move(self,e): self.ox = self.pan[2]+e.x-self.pan[0]; self.oy = self.pan[3]+e.y-self.pan[1]; self.render()
+    def pan_move(self,e):
+        if self.pan is None: return
+        new_ox = self.pan[2]+e.x-self.pan[0]; new_oy = self.pan[3]+e.y-self.pan[1]
+        dx = new_ox - self.ox; dy = new_oy - self.oy
+        self.ox, self.oy = new_ox, new_oy
+        if dx or dy: self.canvas.move('all', dx, dy)
+        self._schedule_pan_render()
+    def pan_end(self, e=None):
+        if self.pan is not None:
+            moved = (self.ox, self.oy) != (self.pan[2], self.pan[3])
+            self.pan = None
+            if moved:
+                self.render(rough=False)
     def down(self,e):
         p = self.point(e); tool = self.tool.get()
         if tool == 'manual': setattr(self.doc, self.manual_field, list(p)); self.dirty = True; self.render()
