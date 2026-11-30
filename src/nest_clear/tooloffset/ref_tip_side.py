@@ -363,6 +363,7 @@ def render_tooloffset_side_overlay(
     delta_mm: float | None = None,
     gap_mm: float | None = None,
     status_text: str = "",
+    holds=None,
 ) -> np.ndarray:
     """绘制对刀相机工具尖、标定尖与过工具尖 Z 方向直线叠加图。"""
     arr = np.asarray(image)
@@ -393,6 +394,11 @@ def render_tooloffset_side_overlay(
         if tool_uv is not None:
             cv2.line(out, (int(round(tool_uv[0])), int(round(tool_uv[1]))), (rx, ry), (210, 80, 220), 1, cv2.LINE_AA)
 
+    held_labels = []
+    if holds:
+        from nest_clear.baseline.tip_display_image import held_marker
+        for hold in holds:
+            held_marker(out, hold['values']['tip_uv'], held_labels)
     rgb = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(rgb)
     font = _load_font(max(16, round(w * 28 / 640)))
@@ -415,5 +421,7 @@ def render_tooloffset_side_overlay(
     text = "\n".join(lines)
     _, _, _, bottom = draw.multiline_textbbox((8, 4), text, font=font)
     draw.rectangle((0, 0, w, bottom + 4), fill=(255, 255, 255))
-    draw.multiline_text((8, 4), text, font=font, fill=(25, 35, 50))
+    draw.multiline_text((8, 4), text, font=font, fill=(112, 112, 112) if holds else (25, 35, 50))
+    for (x, y), label, _, _, _ in held_labels:
+        draw.text((x, y), label, font=font, fill=(112, 112, 112), stroke_width=1, stroke_fill=(255, 255, 255))
     return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)

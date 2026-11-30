@@ -15,6 +15,9 @@ from nest_clear.devices.calib_cameras import enumerate_capture_devices
 from nest_clear.devices.tooltip_camera_store import load_settings, save_measurement, measurement_for_device
 from nest_clear.devices.tooltip_exposure import auto_exposure, measure
 from nest_clear.devices.v4l2_controls import DEFAULTS as CAMERA_DEFAULTS
+from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig
+from nest_clear.baseline.tip_display_image import held_marker
+from nest_clear.record.live import write_tip_images
 from nest_clear.paths import tooltip_preview_file
 from nest_clear.tooltip.detector import SilhouetteTipDetector
 from nest_clear.tooltip.factory import make_tip_detector
@@ -239,7 +242,7 @@ def analyze_tip(frame, detection, tracker, scale, min_contrast, threshold=127, *
     return status, reason, metrics, tracked
 
 
-def draw_tip_preview(frame, name, detection, ui_config, scale):
+def draw_tip_preview(frame, name, detection, ui_config, scale, *, hold=None):
     from nest_clear.baseline.session import _draw_labels
     readiness = ui_config.get('_live_readiness') if isinstance(ui_config, dict) else None
     tracked = ui_config.get('_live_tracked') if isinstance(ui_config, dict) else None
@@ -251,6 +254,15 @@ def draw_tip_preview(frame, name, detection, ui_config, scale):
         cx, cy = map(round, center)
         cv2.drawMarker(image, (cx, cy), (160, 165, 175), cv2.MARKER_CROSS, 24, 1)
     labels = []
+    if hold:
+        values = hold['values']
+        held_marker(image, values['tip_uv'], labels)
+        pct, edge = values.get('percent'), values.get('edge_width_px')
+        pct = f'{pct:.0f}%' if pct is not None else '—'
+        edge = f'{edge:.2f}px' if edge is not None else '—'
+        labels.append(((20, 20), f'暂未识别 · 清晰度 {pct} · 边缘 {edge}',
+                       f'Tip temporarily lost · Focus {pct} · Edge {edge}', (112, 112, 112), 32))
+        return _draw_labels(image, labels)
     if isinstance(detection, TridentResult):
         if detection.axis and detection.sampling_rows:
             p, d = detection.axis['point'], detection.axis['direction']
@@ -777,6 +789,7 @@ class Preparation:
             last = None
             last_exposure = None
             last_seq = 0
+            display = TipDisplay(getattr(getattr(self.config, 'tool_calibration', None), 'tip_display', TipDisplayConfig()))
             while not stop.is_set():
                 if last is not None:
                     delay = .2 - (self._monotonic() - last)
@@ -848,14 +861,9 @@ class Preparation:
                 preview_cfg = {**self.ui_config, '_live_readiness': readiness, '_live_tracked': tracked}
                 image = draw_tip_preview(frame, name, detection, preview_cfg, scale)
                 image = cv2.resize(image, (960, max(1, round(frame.shape[0]*960/frame.shape[1]))), interpolation=cv2.INTER_AREA)
-                ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 85])
                 with stream.condition:
                     if item.generation != stream.generation:
                         continue
-                if ok:
-                    target = Path(self.events.directory) / 'live' / f'baseline_{name}.jpg'
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    temporary = target.with_suffix('.preview.tmp'); temporary.write_bytes(encoded.tobytes()); os.replace(temporary, target)
                 with self.lock:
                     self.state[name].update(exposure_ms=exposure)
                     published = time.monotonic()
@@ -882,6 +890,13 @@ class Preparation:
                         image_size=image_size,
                         readiness=readiness,
                     )
+                    payload = self._preview_cameras[name]
+                    payload['tip_hold'] = hold = display.observe(payload)
+                held = None
+                if hold:
+                    held = draw_tip_preview(frame, name, detection, preview_cfg, scale, hold=hold)
+                    held = cv2.resize(held, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_AREA)
+                write_tip_images(self.events.directory, 'baseline_' + name, image, held_image=held, hold=hold, quality=85)
                 self._write_preview_file(now=now)
                 last_sum = self._last_summary[name]
                 if last_sum is None or now - last_sum >= self.summary_interval:

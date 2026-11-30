@@ -21,10 +21,12 @@ from PIL import Image, ImageDraw, ImageFont
 import yaml
 
 from nest_clear.guard import GuardError
-from nest_clear.paths import live_image_file
 from nest_clear.tooloffset.store import _read, save_mapping
 from nest_clear.tooltip import SilhouetteTipDetector, ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import baseline_detector_warning, make_tip_detector
+from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, active_hold
+from nest_clear.baseline.tip_display_image import held_marker
+from nest_clear.record.live import write_tip_images
 from nest_clear.baseline.preparation import (
     ReadinessTracker,
     analyze_tip,
@@ -480,6 +482,8 @@ class BaselineSession:
         self.manual_points: dict[str, list[float]] = {}
         self.manual_clicks: dict[str, dict[str, Any]] = {}
         self.live_snapshots: dict[str, dict[str, Any]] = {}
+        display_config = getattr(config.tool_calibration, 'tip_display', TipDisplayConfig())
+        self.tip_display = {name: TipDisplay(display_config) for name in ('front', 'side')}
         self._last_live_emit = 0.0
         self._live_last_ts: float | None = None
         self.start_time = events.clock().isoformat()
@@ -571,188 +575,201 @@ class BaselineSession:
         return ((image.shape[1] - 1) / 2.0, (image.shape[0] - 1) / 2.0)
 
     def _annotate(self, images: dict[str, np.ndarray], detections: dict[str, Any]) -> None:
-        """在主/辅助整幅画面及右侧放大小窗绘制针尖、轮廓与清晰度就绪状态（无容许圆红绿判定）。"""
-        cfg = getattr(self, "cfg", DEFAULTS)
-        snapshots = getattr(self, "live_snapshots", {}) or {}
-        manual_pts = getattr(self, "manual_points", {}) or {}
-        for name in ("front", "side"):
-            raw = images[name]
-            base_bgr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR) if raw.ndim == 2 else raw.copy()
-            h, w = base_bgr.shape[:2]
-            d = detections.get(name)
-            scale_um = float(cfg["main_um_per_px"] if name == "front" else cfg["aux_um_per_px"])
-            crop_size = max(60, round(min(w, h) * 0.125))
-            if crop_size % 2:
-                crop_size += 1
-            inset_size = max(280, round(h * 0.625))
-            zoom = inset_size / crop_size
-
-            tip_uv = tuple(float(x) for x in d.point_uv) if d and d.point_uv is not None else None
-            manual_uv = (
-                tuple(float(x) for x in self.candidate["pixels"][name])
-                if self.candidate and name in self.candidate.get("click", {}) and self.candidate["pixels"].get(name)
-                else (tuple(float(x) for x in manual_pts[name]) if name in manual_pts else None)
-            )
-            eval_uv = manual_uv if manual_uv is not None else tip_uv
-            roi_center = eval_uv if eval_uv is not None else ((w - 1) / 2.0, (h - 1) / 2.0)
-
-            # 放大图取原图加轮廓，避免整幅图线标遮挡细节。
-            zoom_src = base_bgr.copy()
-            detection_cfg = getattr(getattr(self.config, "tool_calibration", None), "detection", {}) or {}
-            threshold = (detection_cfg.get(name) or {}).get("threshold", 127)
-            mask = (raw <= threshold).astype(np.uint8)
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if contours:
-                largest = max(contours, key=cv2.contourArea)
-                cv2.drawContours(base_bgr, [largest], -1, (255, 120, 0), 1)
-                cv2.drawContours(zoom_src, [largest], -1, (255, 120, 0), 1)
-
-            labels: list[tuple[tuple[int, int], str, str, tuple[int, int, int], int]] = []
-            center_ref = self._target(raw) if name == "front" else None
-            if center_ref is not None:
-                cx, cy = round(center_ref[0]), round(center_ref[1])
-                cv2.drawMarker(base_bgr, (cx, cy), (160, 165, 175), cv2.MARKER_CROSS, 24, 1)
-
-            if tip_uv is not None:
-                tip_pt = (round(tip_uv[0]), round(tip_uv[1]))
-                cv2.circle(base_bgr, tip_pt, 7, (0, 140, 255), 2, cv2.LINE_AA)
-                cv2.drawMarker(base_bgr, tip_pt, (0, 220, 255), cv2.MARKER_CROSS, 24, 2)
-            if manual_uv is not None:
-                click_pt = (round(manual_uv[0]), round(manual_uv[1]))
-                cv2.circle(base_bgr, click_pt, 8, (180, 0, 255), 2, cv2.LINE_AA)
-                cv2.drawMarker(base_bgr, click_pt, (255, 0, 180), cv2.MARKER_TILTED_CROSS, 24, 2)
-                labels.append(((min(w - 70, click_pt[0] + 10), max(4, click_pt[1] - 20)), "人工点", "MANUAL", (180, 0, 220), 14))
-
-            if name == "front":
-                if eval_uv is not None and center_ref is not None:
-                    dx, dy = ((eval_uv[i] - center_ref[i]) * scale_um / 1000.0 for i in (0, 1))
-                    labels.append((
-                        (12, 8),
-                        f"中心偏差（参考）横向 {dx:+.3f}mm  竖向 {dy:+.3f}mm",
-                        f"Ref center dx {dx:+.3f}mm dy {dy:+.3f}mm",
-                        (100, 110, 125),
-                        16,
-                    ))
-                else:
-                    labels.append(((12, 8), "等待识别针尖", "Waiting tip", (100, 110, 125), 16))
-
+        """写常规实时画面，保持期间另写灰色标记版本供 UI 按时切换。"""
+        snapshots = getattr(self, 'live_snapshots', {})
+        manual = getattr(self, 'manual_points', {})
+        for name in ('front', 'side'):
+            raw, detection = images[name], detections.get(name)
             snap = snapshots.get(name) or {}
-            axis_hint = CAMERA_AXES[name]["jog_hint"]
-            pct = snap.get("percent")
-            pct_str = f"{pct:.0f}%" if isinstance(pct, (int, float)) and math.isfinite(pct) else "--%"
-            readiness = evaluate_camera_readiness(
-                name,
-                {
-                    **snap,
-                    "detection_status": snap.get("detection_status")
-                    or ("未识别" if not d or d.point_uv is None else "粗定位" if d.coarse else "精定位"),
-                    "detection_reason": getattr(d, "diagnostic", "") if d else "",
-                    "tip_uv": list(eval_uv) if eval_uv is not None else None,
-                    "image_size": [w, h],
-                    "edge_width_px": snap.get("edge_width_px") if snap.get("edge_width_px") is not None else (d.edge_width_px if d else None),
-                },
-                config=cfg,
-                manual_confirmed=(name in manual_pts),
-            )
-            color_map = {"green": (0, 155, 0), "yellow": (0, 145, 220), "red": (0, 0, 220), "gray": (100, 110, 125)}
+            hold = active_hold(snap.get('tip_hold')) if name not in manual and (not detection or detection.point_uv is None) else None
+            held = self._annotate_view(raw, name, detection, hold['values'], hold) if hold else None
+            write_tip_images(self.events.directory, 'baseline_' + name, self._annotate_view(raw, name, detection, snap),
+                             held_image=held, hold=hold, quality=85)
 
-            if d and (d.point_uv is not None or name in manual_pts):
-                edge_val = snap.get("edge_width_px") if snap.get("edge_width_px") is not None else d.edge_width_px
-                edge_text = f"{edge_val:.2f}px" if edge_val is not None else "--"
-                if edge_val is not None and math.isfinite(edge_val) and edge_val > 0:
-                    good_px = float(cfg.get("focus_good_px", 2.0))
-                    warn_px = float(cfg.get("focus_warn_px", 3.0))
-                    if edge_val <= good_px:
-                        focus_cn, focus_en, focus_color = "清晰", "GOOD", (0, 155, 0)
-                    elif edge_val <= warn_px:
-                        focus_cn, focus_en, focus_color = "稍虚", "WARN", (0, 145, 220)
-                    else:
-                        focus_cn, focus_en, focus_color = "偏糊", "BLUR", (0, 0, 220)
-                else:
-                    focus_cn = "清晰" if d.focused else "偏糊"
-                    focus_en = "OK" if d.focused else "FAIL"
-                    focus_color = (0, 155, 0) if d.focused and not d.coarse else (0, 0, 220)
-                if readiness["edge_near"]:
-                    focus_color = (0, 0, 220)
-                elif readiness["ready"]:
-                    focus_color = (0, 155, 0)
-                coarse_cn = " 粗定位" if d.coarse else ""
-                manual_cn = " 人工确认" if name in manual_pts else ""
-                ready_tag = f" [{readiness['stage_text']}]" if not readiness["edge_near"] else ""
+    def _annotate_view(self, raw, name, d, snap, hold=None):
+        cfg = getattr(self, 'cfg', DEFAULTS)
+        manual_pts = getattr(self, 'manual_points', {})
+        base_bgr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR) if raw.ndim == 2 else raw.copy()
+        h, w = base_bgr.shape[:2]
+        scale_um = float(cfg["main_um_per_px"] if name == "front" else cfg["aux_um_per_px"])
+        crop_size = max(60, round(min(w, h) * 0.125))
+        if crop_size % 2:
+            crop_size += 1
+        inset_size = max(280, round(h * 0.625))
+        zoom = inset_size / crop_size
+
+        tip_uv = tuple(float(x) for x in d.point_uv) if d and d.point_uv is not None else None
+        manual_uv = (
+            tuple(float(x) for x in self.candidate["pixels"][name])
+            if self.candidate and name in self.candidate.get("click", {}) and self.candidate["pixels"].get(name)
+            else (tuple(float(x) for x in manual_pts[name]) if name in manual_pts else None)
+        )
+        held_uv = hold['values']['tip_uv'] if hold else None
+        eval_uv = manual_uv or tip_uv or held_uv
+        roi_center = eval_uv if eval_uv is not None else ((w - 1) / 2.0, (h - 1) / 2.0)
+
+        # 放大图取原图加轮廓，避免整幅图线标遮挡细节。
+        zoom_src = base_bgr.copy()
+        detection_cfg = getattr(getattr(self.config, "tool_calibration", None), "detection", {}) or {}
+        threshold = (detection_cfg.get(name) or {}).get("threshold", 127)
+        mask = (raw <= threshold).astype(np.uint8)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            cv2.drawContours(base_bgr, [largest], -1, (255, 120, 0), 1)
+            cv2.drawContours(zoom_src, [largest], -1, (255, 120, 0), 1)
+
+        labels: list[tuple[tuple[int, int], str, str, tuple[int, int, int], int]] = []
+        center_ref = self._target(raw) if name == "front" else None
+        if center_ref is not None:
+            cx, cy = round(center_ref[0]), round(center_ref[1])
+            cv2.drawMarker(base_bgr, (cx, cy), (160, 165, 175), cv2.MARKER_CROSS, 24, 1)
+
+        if held_uv is not None:
+            held_marker(base_bgr, held_uv, labels)
+        if tip_uv is not None:
+            tip_pt = (round(tip_uv[0]), round(tip_uv[1]))
+            cv2.circle(base_bgr, tip_pt, 7, (0, 140, 255), 2, cv2.LINE_AA)
+            cv2.drawMarker(base_bgr, tip_pt, (0, 220, 255), cv2.MARKER_CROSS, 24, 2)
+        if manual_uv is not None:
+            click_pt = (round(manual_uv[0]), round(manual_uv[1]))
+            cv2.circle(base_bgr, click_pt, 8, (180, 0, 255), 2, cv2.LINE_AA)
+            cv2.drawMarker(base_bgr, click_pt, (255, 0, 180), cv2.MARKER_TILTED_CROSS, 24, 2)
+            labels.append(((min(w - 70, click_pt[0] + 10), max(4, click_pt[1] - 20)), "人工点", "MANUAL", (180, 0, 220), 14))
+
+        if name == "front":
+            if eval_uv is not None and center_ref is not None:
+                dx, dy = ((eval_uv[i] - center_ref[i]) * scale_um / 1000.0 for i in (0, 1))
                 labels.append((
-                    (12, 34 if name == "front" else 10),
-                    f"清晰度 {pct_str}  边缘 {edge_text}  {focus_cn}{coarse_cn}{manual_cn}{ready_tag}",
-                    f"focus {pct_str} edge {edge_text} {focus_en}",
-                    focus_color,
-                    15,
+                    (12, 8),
+                    f"中心偏差（参考）横向 {dx:+.3f}mm  竖向 {dy:+.3f}mm",
+                    f"Ref center dx {dx:+.3f}mm dy {dy:+.3f}mm",
+                    (100, 110, 125),
+                    16,
                 ))
-                if readiness["edge_near"]:
-                    labels.append(((12, 58 if name == "front" else 34), EDGE_MARGIN_MESSAGE, "Near image edge", (0, 0, 220), 14))
-                elif readiness.get("wide_edge_note"):
-                    labels.append(((12, 58 if name == "front" else 34), readiness["wide_edge_note"], "Wide edge accepted", (0, 145, 220), 14))
-                if not readiness["edge_near"] and readiness.get("peak_update_note"):
-                    base_y = (58 if name == "front" else 34) + (20 if readiness.get("wide_edge_note") else 0)
-                    peak_en = "Peak updated, confirm kept" if readiness.get("peak_confirmed") else "New peak >= margin, re-overshoot"
-                    labels.append(((12, base_y), readiness["peak_update_note"], peak_en, (0, 145, 220), 14))
             else:
-                labels.append((
-                    (12, 34 if name == "front" else 10),
-                    f"未检测到针尖（{axis_hint}）",
-                    "NO TIP / focus FAIL",
-                    (0, 0, 220),
-                    15,
-                ))
+                labels.append(((12, 8), "等待识别针尖", "Waiting tip", (100, 110, 125), 16))
 
-            # 右侧放大小窗：围绕针尖局部放大，展示清晰度与调焦引导。
-            matrix = np.array(
-                [
-                    [zoom, 0.0, inset_size / 2.0 - roi_center[0] * zoom],
-                    [0.0, zoom, inset_size / 2.0 - roi_center[1] * zoom],
-                ],
-                dtype=np.float32,
-            )
-            zoomed = cv2.warpAffine(zoom_src, matrix, (inset_size, inset_size), flags=cv2.INTER_NEAREST, borderValue=(235, 235, 235))
-            if tip_uv is not None:
-                zx = (tip_uv[0] - roi_center[0]) * zoom + inset_size / 2.0
-                zy = (tip_uv[1] - roi_center[1]) * zoom + inset_size / 2.0
-                if 0 <= zx < inset_size and 0 <= zy < inset_size:
-                    cv2.circle(zoomed, (round(zx), round(zy)), 6, (0, 0, 0), -1, cv2.LINE_AA)
-                    cv2.circle(zoomed, (round(zx), round(zy)), 5, (0, 220, 255), -1, cv2.LINE_AA)
-            if manual_uv is not None:
-                mx = (manual_uv[0] - roi_center[0]) * zoom + inset_size / 2.0
-                my = (manual_uv[1] - roi_center[1]) * zoom + inset_size / 2.0
-                if 0 <= mx < inset_size and 0 <= my < inset_size:
-                    cv2.circle(zoomed, (round(mx), round(my)), 6, (255, 255, 255), -1, cv2.LINE_AA)
-                    cv2.circle(zoomed, (round(mx), round(my)), 5, (200, 0, 220), -1, cv2.LINE_AA)
+        axis_hint = CAMERA_AXES[name]["jog_hint"]
+        pct = snap.get("percent")
+        pct_str = f"{pct:.0f}%" if isinstance(pct, (int, float)) and math.isfinite(pct) else "--%"
+        readiness = evaluate_camera_readiness(
+            name,
+            {
+                **snap,
+                "detection_status": snap.get("detection_status")
+                or ("未识别" if not d or d.point_uv is None else "粗定位" if d.coarse else "精定位"),
+                "detection_reason": getattr(d, "diagnostic", "") if d else "",
+                "tip_uv": list(eval_uv) if eval_uv is not None else None,
+                "image_size": [w, h],
+                "edge_width_px": snap.get("edge_width_px") if snap.get("edge_width_px") is not None else (d.edge_width_px if d else None),
+            },
+            config=cfg,
+            manual_confirmed=(name in manual_pts),
+        )
+        color_map = {"green": (0, 155, 0), "yellow": (0, 145, 220), "red": (0, 0, 220), "gray": (100, 110, 125)}
 
-            panel_w = inset_size + 24
-            panel_h = max(h, inset_size + 102)
-            canvas = np.full((panel_h, w + panel_w, 3), (246, 248, 250), dtype=np.uint8)
-            canvas[:h, :w] = base_bgr
-            cv2.line(canvas, (w, 0), (w, panel_h - 1), (208, 213, 221), 1)
-            ix, iy = w + 12, 34
-            canvas[iy:iy + inset_size, ix:ix + inset_size] = zoomed
-            cv2.rectangle(canvas, (ix - 1, iy - 1), (ix + inset_size, iy + inset_size), (150, 160, 175), 1)
+        if hold:
+            edge = hold['values'].get('edge_width_px')
+            edge_text = f'{edge:.2f}px' if edge is not None else '—'
+            labels.append(((12, 34 if name == 'front' else 10),
+                           f'暂未识别 · 清晰度 {pct_str} · 边缘 {edge_text}',
+                           f'Tip temporarily lost · Focus {pct_str} · Edge {edge_text}', (112, 112, 112), 20))
+        elif d and (d.point_uv is not None or name in manual_pts):
+            edge_val = snap.get("edge_width_px") if snap.get("edge_width_px") is not None else d.edge_width_px
+            edge_text = f"{edge_val:.2f}px" if edge_val is not None else "--"
+            if edge_val is not None and math.isfinite(edge_val) and edge_val > 0:
+                good_px = float(cfg.get("focus_good_px", 2.0))
+                warn_px = float(cfg.get("focus_warn_px", 3.0))
+                if edge_val <= good_px:
+                    focus_cn, focus_en, focus_color = "清晰", "GOOD", (0, 155, 0)
+                elif edge_val <= warn_px:
+                    focus_cn, focus_en, focus_color = "稍虚", "WARN", (0, 145, 220)
+                else:
+                    focus_cn, focus_en, focus_color = "偏糊", "BLUR", (0, 0, 220)
+            else:
+                focus_cn = "清晰" if d.focused else "偏糊"
+                focus_en = "OK" if d.focused else "FAIL"
+                focus_color = (0, 155, 0) if d.focused and not d.coarse else (0, 0, 220)
+            if readiness["edge_near"]:
+                focus_color = (0, 0, 220)
+            elif readiness["ready"]:
+                focus_color = (0, 155, 0)
+            coarse_cn = " 粗定位" if d.coarse else ""
+            manual_cn = " 人工确认" if name in manual_pts else ""
+            ready_tag = f" [{readiness['stage_text']}]" if not readiness["edge_near"] else ""
+            labels.append((
+                (12, 34 if name == "front" else 10),
+                f"清晰度 {pct_str}  边缘 {edge_text}  {focus_cn}{coarse_cn}{manual_cn}{ready_tag}",
+                f"focus {pct_str} edge {edge_text} {focus_en}",
+                focus_color,
+                15,
+            ))
+            if readiness["edge_near"]:
+                labels.append(((12, 58 if name == "front" else 34), EDGE_MARGIN_MESSAGE, "Near image edge", (0, 0, 220), 14))
+            elif readiness.get("wide_edge_note"):
+                labels.append(((12, 58 if name == "front" else 34), readiness["wide_edge_note"], "Wide edge accepted", (0, 145, 220), 14))
+            if not readiness["edge_near"] and readiness.get("peak_update_note"):
+                base_y = (58 if name == "front" else 34) + (20 if readiness.get("wide_edge_note") else 0)
+                peak_en = "Peak updated, confirm kept" if readiness.get("peak_confirmed") else "New peak >= margin, re-overshoot"
+                labels.append(((12, base_y), readiness["peak_update_note"], peak_en, (0, 145, 220), 14))
+        else:
+            labels.append((
+                (12, 34 if name == "front" else 10),
+                f"未检测到针尖（{axis_hint}）",
+                "NO TIP / focus FAIL",
+                (0, 0, 220),
+                15,
+            ))
 
-            title_cn = f"针尖局部放大 {zoom:.1f}× ({crop_size}×{crop_size}px)"
-            title_en = f"Zoom {zoom:.1f}x ({crop_size}x{crop_size}px)"
-            labels.append(((ix, 8), title_cn, title_en, (30, 41, 59), 15))
+        # 右侧放大小窗：围绕针尖局部放大，展示清晰度与调焦引导。
+        matrix = np.array(
+            [
+                [zoom, 0.0, inset_size / 2.0 - roi_center[0] * zoom],
+                [0.0, zoom, inset_size / 2.0 - roi_center[1] * zoom],
+            ],
+            dtype=np.float32,
+        )
+        zoomed = cv2.warpAffine(zoom_src, matrix, (inset_size, inset_size), flags=cv2.INTER_NEAREST, borderValue=(235, 235, 235))
+        if held_uv is not None:
+            held_marker(zoomed, (inset_size / 2, inset_size / 2), [], radius=30)
+        if tip_uv is not None:
+            zx = (tip_uv[0] - roi_center[0]) * zoom + inset_size / 2.0
+            zy = (tip_uv[1] - roi_center[1]) * zoom + inset_size / 2.0
+            if 0 <= zx < inset_size and 0 <= zy < inset_size:
+                cv2.circle(zoomed, (round(zx), round(zy)), 6, (0, 0, 0), -1, cv2.LINE_AA)
+                cv2.circle(zoomed, (round(zx), round(zy)), 5, (0, 220, 255), -1, cv2.LINE_AA)
+        if manual_uv is not None:
+            mx = (manual_uv[0] - roi_center[0]) * zoom + inset_size / 2.0
+            my = (manual_uv[1] - roi_center[1]) * zoom + inset_size / 2.0
+            if 0 <= mx < inset_size and 0 <= my < inset_size:
+                cv2.circle(zoomed, (round(mx), round(my)), 6, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(zoomed, (round(mx), round(my)), 5, (200, 0, 220), -1, cv2.LINE_AA)
 
-            ly = iy + inset_size + 8
-            labels.append(((ix, ly), "黄实心点：自动检测  紫实心点：人工确认", "Yellow: Auto  Purple: Manual", (60, 70, 85), 13))
-            labels.append(((ix, ly + 22), CAMERA_AXES[name]["geometry_hint"], f"Adjust {CAMERA_AXES[name]['axis']}", (60, 70, 85), 13))
-            status_cn = "状态：已最清晰（可作为对刀基准）" if readiness["ready"] else f"状态：{readiness['short_reason']}"
-            status_en = "Status: Ready" if readiness["ready"] else f"Status: Adjust {CAMERA_AXES[name]['axis']}"
+        panel_w = inset_size + 24
+        panel_h = max(h, inset_size + 102)
+        canvas = np.full((panel_h, w + panel_w, 3), (246, 248, 250), dtype=np.uint8)
+        canvas[:h, :w] = base_bgr
+        cv2.line(canvas, (w, 0), (w, panel_h - 1), (208, 213, 221), 1)
+        ix, iy = w + 12, 34
+        canvas[iy:iy + inset_size, ix:ix + inset_size] = zoomed
+        cv2.rectangle(canvas, (ix - 1, iy - 1), (ix + inset_size, iy + inset_size), (150, 160, 175), 1)
+
+        title_cn = f"针尖局部放大 {zoom:.1f}× ({crop_size}×{crop_size}px)"
+        title_en = f"Zoom {zoom:.1f}x ({crop_size}x{crop_size}px)"
+        labels.append(((ix, 8), title_cn, title_en, (30, 41, 59), 15))
+
+        ly = iy + inset_size + 8
+        labels.append(((ix, ly), "黄实心点：自动检测  紫实心点：人工确认", "Yellow: Auto  Purple: Manual", (60, 70, 85), 13))
+        labels.append(((ix, ly + 22), CAMERA_AXES[name]["geometry_hint"], f"Adjust {CAMERA_AXES[name]['axis']}", (60, 70, 85), 13))
+        status_cn = "状态：已最清晰（可作为对刀基准）" if readiness["ready"] else f"状态：{readiness['short_reason']}"
+        status_en = "Status: Ready" if readiness["ready"] else f"Status: Adjust {CAMERA_AXES[name]['axis']}"
+        if hold:
+            labels.append(((ix, ly + 44), '状态：暂未识别', 'Tip temporarily lost', (112, 112, 112), 14))
+        else:
             labels.append(((ix, ly + 44), status_cn, status_en, color_map.get(readiness["color_key"], (0, 0, 220)), 14))
 
-            annotated = _draw_labels(canvas, labels)
-            path = live_image_file(self.events.directory, "baseline_" + name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            ok, encoded = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            if ok:
-                temporary = path.with_suffix(".tmp")
-                temporary.write_bytes(encoded.tobytes())
-                os.replace(temporary, path)
+        return _draw_labels(canvas, labels)
 
     def _archive(self, images: dict[str, np.ndarray]) -> dict[str, str]:
         """存档当前测量帧原图到运行目录 baseline/ 并记录事件。"""
@@ -1051,6 +1068,8 @@ class BaselineSession:
             self.manual_points.clear()
             self.manual_clicks.clear()
             self.live_snapshots.clear()
+            for tracker in getattr(self, 'tip_display', {}).values():
+                tracker.reset()
             self.tool = tool
             self.notice = self._selection_notice(tool, self.existing())
             self.phase = "live"
@@ -1266,6 +1285,8 @@ class BaselineSession:
                 readiness=readiness,
                 manual_confirmed=is_manual,
             )
+            if hasattr(self, 'tip_display'):
+                payload['tip_hold'] = self.tip_display[name].observe(payload)
             self.live_snapshots[name] = payload
             cameras_payload[name] = payload
             raw_sharpness = metrics.get("band_gradient") if metrics.get("band_gradient") is not None else tracked.get("raw")

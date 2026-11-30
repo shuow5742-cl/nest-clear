@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 
+from nest_clear.baseline.ref_cone_guard import ConeClearance
 from nest_clear.baseline.focus_rules import CAMERA_AXES, is_near_edge
 from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
@@ -21,6 +22,7 @@ class AutoBaselineFailed(Exception):
 class Sample:
     xyz: tuple
     views: dict
+    clearance: ConeClearance | None = None
 
     @property
     def detected(self):
@@ -69,13 +71,17 @@ def fit_peak(points, count):
 
 
 class AutoSearch:
-    def __init__(self, config, travel):
+    def __init__(self, config, travel, mm_per_px=None):
         self.cfg = config
         self.travel = travel
         self.stage = 'prepare'
         self.round = 0
         self.moves = 0
         self.initial = None
+        self.current = None
+        self.mm_per_px = mm_per_px or {n: .0135 for n in VIEWS}
+        self.vertical_slopes = {}
+        self.z_constraints = []
         self.origin = None
         self.z_travel_mm = 0.0
         self.peak_samples = {name: [] for name in VIEWS}
@@ -91,6 +97,7 @@ class AutoSearch:
         self.target = next(self.generator)
 
     def step(self, sample):
+        self.current = sample
         try:
             self.target = self.generator.send(sample)
         except StopIteration:
@@ -110,8 +117,85 @@ class AutoSearch:
         if self.origin and math.dist(point[:2], self.origin[:2]) > self.cfg.xy_limit_mm + xy_roundoff + 1e-8:
             raise AutoBaselineFailed(f'超出 XY 搜索范围 {self.cfg.xy_limit_mm:g}mm，请先将针尖移近两路焦点')
 
-    def move(self, target):
+    def check_hard_xy(self, target):
+        if self.initial is None:
+            raise AutoBaselineFailed('缺少起点实际坐标，请重新发起自动建立')
+        limit = self.cfg.xy_hard_limit_mm
+        # Check both the planned target and the exact REAL32 coordinates the PLC will receive.
+        if any(abs(v - start) > limit or abs(float(np.float32(v)) - start) > limit
+               for v, start in zip(target[:2], self.initial[:2])):
+            raise AutoBaselineFailed(f'目标超出起点 ±{limit:g}mm 安全范围，请将工具移近焦点后重试')
+
+    def cone_gap(self):
+        if self.cfg.ref_cone_guard == 'off':
+            return None
+        if self.current.clearance is None:
+            raise AutoBaselineFailed('标准尖识别未就绪，请确认标准尖检测后重新发起')
+        try:
+            return self.current.clearance.minimum(self.cfg.cone_agreement_mm)
+        except ValueError as exc:
+            raise AutoBaselineFailed(f'{exc}，请检查两路标准尖视野和识别状态') from exc
+
+    def constrain_z(self, target, *, center=False, clip_upper=False):
+        current = self.current
+        z = current.xyz[2]
+        want = float(target[2])
+        clearance = self.cone_gap()
+        if clearance is not None:
+            floor = z + self.cfg.min_clearance_mm - clearance
+            if min(want, float(np.float32(want))) < floor - 1e-9:
+                if center and want < z and floor <= z:
+                    allowed = min(z, self.wire_inside(floor, lower=True))
+                    self.record_z_limit(want, allowed, '标准尖间隙下限')
+                    want = allowed
+                else:
+                    raise AutoBaselineFailed(f'预测标准尖间隙 {clearance + want - z:.3f}mm 低于 '
+                                             f'{self.cfg.min_clearance_mm:g}mm，请抬高工具或检查标准尖')
+        if want > z:
+            ceilings = []
+            for name in VIEWS:
+                uv = current.views[name]['uv']
+                if uv is None:
+                    raise AutoBaselineFailed(f'{CAMERA_AXES[name]["label"]}未识别到针尖，无法预测 Z 上限，请调整视野')
+                # Before the first Z probe, assume motion toward the top edge in
+                # both views at their calibrated pixel/mm scale.
+                slope = self.vertical_slopes.get(name, -1 / self.mm_per_px[name])
+                margin = uv[1] - self.cfg.edge_margin_px
+                ceiling = z + max(0., margin) / -slope if slope < 0 else z if margin < 0 else math.inf
+                ceilings.append(ceiling)
+            ceiling = min(ceilings)
+            if max(want, float(np.float32(want))) > ceiling:
+                allowed = max(z, self.wire_inside(ceiling, lower=False))
+                self.record_z_limit(want, allowed, '两路相机图像上边缘')
+                if clip_upper:
+                    want = allowed
+                else:
+                    raise AutoBaselineFailed('目标 Z 超出两路相机上边缘允许范围，请调整针尖起始位置')
+        return axis_point(target, 2, want)
+
+    @staticmethod
+    def wire_inside(value, *, lower):
+        encoded = np.float32(value)
+        if (lower and float(encoded) < value) or (not lower and float(encoded) > value):
+            encoded = np.nextafter(encoded, np.float32(math.inf if lower else -math.inf))
+        return float(encoded)
+
+    def record_z_limit(self, requested, allowed, reason):
+        self.z_constraints.append({'stage': self.stage, 'actual_xyz': self.current.xyz,
+                                   'requested_z': requested, 'allowed_z': allowed, 'reason': reason})
+
+    def check_target(self, target):
+        self.check_hard_xy(target)
         self.check_position(target)
+        self.constrain_z(target)
+
+    def move(self, target, *, center=False):
+        self.check_hard_xy(target)
+        requested = target
+        target = self.constrain_z(target, center=center, clip_upper=True)
+        if target == self.current.xyz and (center or target != requested):
+            return self.current
+        self.check_target(target)
         if self.moves >= self.cfg.max_moves:
             raise AutoBaselineFailed(f'超过 {self.cfg.max_moves} 步，请将针尖移近两路焦点后重试')
         self.moves += 1
@@ -130,7 +214,7 @@ class AutoSearch:
 
     def move_center_z(self, previous, target):
         self.check_z_distance(self.z_travel_mm + abs(target[2] - previous.xyz[2]))
-        sample = yield from self.move(target)
+        sample = yield from self.move(target, center=True)
         self.z_travel_mm += abs(sample.xyz[2] - previous.xyz[2])
         self.check_z_distance(self.z_travel_mm)
         return sample
@@ -145,11 +229,16 @@ class AutoSearch:
         self.require_detection(probe, 'Z 居中探测')
         displacement = probe.xyz[2] - first.xyz[2]
         delta_v = probe.views['front']['uv'][1] - first.views['front']['uv'][1]
-        slope = delta_v / displacement if abs(displacement) > self.cfg.arrival_tol_mm else 0
+        if abs(displacement) > self.cfg.arrival_tol_mm:
+            self.vertical_slopes = {n: (probe.views[n]['uv'][1] - first.views[n]['uv'][1]) / displacement
+                                    for n in VIEWS}
+        slope = self.vertical_slopes.get('front', 0)
         self.z_probe = {'before': first.xyz, 'after': probe.xyz, 'dv_dz': slope,
-                        'delta_uv': {n: [b-a for a, b in zip(first.views[n]['uv'], probe.views[n]['uv'])]
+                        'dv_dz_by_view': self.vertical_slopes, 'delta_uv': {n: [b-a for a, b in zip(first.views[n]['uv'], probe.views[n]['uv'])]
                                      for n in VIEWS}}
         current = probe
+        if abs(displacement) <= self.cfg.arrival_tol_mm and self.z_constraints:
+            return current
         for iteration in range(self.cfg.z_center_iterations + 1):
             view = current.views['front']
             error = view['size'][1] / 2 - view['uv'][1]
@@ -158,8 +247,11 @@ class AutoSearch:
             if abs(slope) < 1e-6 or iteration == self.cfg.z_center_iterations:
                 break
             target = (first.xyz[0], first.xyz[1], current.xyz[2] + error / slope)
+            limits = len(self.z_constraints)
             current = yield from self.move_center_z(current, target)
             self.require_detection(current, 'Z 居中')
+            if len(self.z_constraints) > limits:
+                return current
         raise AutoBaselineFailed('Z 居中未收敛，请检查主对刀相机安装方向并点动针尖到画面中央')
 
     def axis_bounds(self, xyz, axis):
@@ -265,13 +357,8 @@ class AutoSearch:
 
     def approach(self, point, stage):
         self.stage = stage
-        # XY scans are in the positive direction. Return from +Z through a
-        # lower Z waypoint as well, then approach the final point once.
-        if stage == 'jacobian':
-            before = axis_point(point, 2, point[2] - self.cfg.approach_mm)
-        else:
-            diagonal = self.cfg.approach_mm / math.sqrt(2)
-            before = (point[0] - diagonal, point[1] - diagonal, point[2])
+        diagonal = self.cfg.approach_mm / math.sqrt(2)
+        before = (point[0] - diagonal, point[1] - diagonal, point[2])
         yield from self.move(before)
         sample = yield from self.move(point)
         if not self.at_position(sample, point):
@@ -359,8 +446,10 @@ class AutoSearch:
 
     def search(self):
         first = yield None
-        self.initial = first.xyz
+        if self.initial is None:
+            self.initial = first.xyz
         self.check_position(first.xyz)
+        self.cone_gap()
         if not first.detected or any(is_near_edge(v['uv'], v['size'], self.cfg.edge_margin_px) for v in first.views.values()):
             raise AutoBaselineFailed('请把针尖移进两路对刀相机视野，并留出足够边缘距离')
         centered = yield from self.center_z(first)
@@ -368,8 +457,13 @@ class AutoSearch:
         best, grade = yield from self.search_xy(centered)
         self.stage = 'jacobian'
         probe = yield from self.move(axis_point(best.xyz, 2, best.xyz[2] + self.cfg.z_probe_mm))
+        if probe.xyz[2] - best.xyz[2] <= self.cfg.arrival_tol_mm:
+            raise AutoBaselineFailed('Z 上限处没有足够空间测雅可比，请调整针尖起点后重试')
         self.require_detection(probe, '雅可比探测')
-        returned = yield from self.approach(best.xyz, 'jacobian')
+        return_target = axis_point(best.xyz, 2, self.wire_inside(best.xyz[2], lower=True))
+        returned = yield from self.move(return_target)
+        if returned.xyz[2] < best.xyz[2] or not self.at_position(returned, best.xyz):
+            raise AutoBaselineFailed('雅可比回位超差，请检查 PLC 到位信号和模组重复定位')
         self.require_detection(returned, '最佳点复测')
         threshold = self.cfg.pass_ratio if grade == 'pass' else self.cfg.fallback_ratio
         if not self.accepted(returned, threshold):

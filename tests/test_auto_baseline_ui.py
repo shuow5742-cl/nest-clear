@@ -15,11 +15,13 @@ def test_automatic_baseline_tk_page(tmp_path):
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.modules.update(dict.fromkeys(('cv2', 'numpy', 'yaml')))
 from PIL import Image
-from nest_clear.paths import live_image_file, main_status_file, supervisor_state_file
+from nest_clear.baseline.tip_display import HOLD_FG, TipDisplay, TipDisplayConfig, hold_image_path, publish_hold_deadline
+from nest_clear.paths import live_image_file, main_status_file, supervisor_state_file, tooltip_preview_file
 from nest_clear.tooloffset.commands import command_path
 from nest_clear.ui.app import App
 
@@ -70,6 +72,74 @@ try:
     main_path.write_text(json.dumps(main))
     app.refresh()
     assert app.tabs.select() == str(app.baseline)
+
+    hit = {'tip_uv': [753.4, 502.6], 'edge_width_px': 1.35, 'detection_status': '精定位',
+           'image_size': [1920, 1080], 'percent': 97, 'peak': 1.0}
+    miss = {**hit, 'tip_uv': None, 'detection_status': '未识别', 'percent': None, 'edge_width_px': None}
+    tracker = TipDisplay()
+    assert tracker.observe(hit, now=100) is None
+    for i in range(4):
+        hold = tracker.observe(miss, now=100.1 + .05*i)
+        assert hold['values'] == hit
+    assert tracker.observe(miss, now=100.3) is None
+    assert tracker.observe(hit, now=101) is None
+    assert tracker.observe(miss, now=101.1) is not None
+    assert tracker.observe(miss, now=101.6) is None
+    assert tracker.observe(hit, now=101.61) is None
+    assert tracker.observe(miss, now=101.62) is not None
+    assert TipDisplay(TipDisplayConfig(loss_frames=1)).observe(miss, now=100) is None
+
+    def wait_image(picture, expected):
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            picture.poll()
+            app.root.update_idletasks()
+            if getattr(picture, 'shown_path', None) == expected:
+                return
+            time.sleep(.015)
+        raise AssertionError(f'图像未切换到 {expected}')
+
+    hold = {'until': time.time() + 10, 'values': hit}
+    preview_path = tooltip_preview_file(directory)
+    raw = {**miss, 'updated_at': time.time(), 'tip_hold': hold}
+    preview_path.write_text(json.dumps({'cameras': {'front': raw}}))
+    for phase, preview in [('live', {}), ('prepare', {'front': {'on': True}})]:
+        baseline = {'baseline': {'phase': phase, 'tool': 1, 'preview': preview}}
+        app.update_baseline(baseline, {'child_pid': 123})
+        front = app.baseline_views['front']
+        assert front['focus_badge'].cget('text') == '暂未识别'
+        assert '753.40' in front['detail'].cget('text') and front['detail'].cget('fg') == HOLD_FG
+        assert '暂未识别' in app.baseline_overall.cget('text')
+        assert not app.baseline_measure.instate(['!disabled'])
+    normal = front['picture'].path
+    normal.parent.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (640, 480), 'white').save(normal)
+    Image.new('RGB', (640, 480), 'gray').save(hold_image_path(normal))
+    publish_hold_deadline(normal, hold)
+    wait_image(front['picture'], hold_image_path(normal))
+    raw['tip_hold']['until'] = time.time() - 1
+    raw['updated_at'] = time.time()
+    publish_hold_deadline(normal, raw['tip_hold'])
+    preview_path.write_text(json.dumps({'cameras': {'front': raw}}))
+    app.update_baseline(baseline, {'child_pid': 123})
+    assert front['focus_badge'].cget('text') != '暂未识别'
+    wait_image(front['picture'], normal)
+    preview_path.write_text(json.dumps({'cameras': {'front': {**hit, 'updated_at': time.time()}}}))
+    app.update_baseline(baseline, {'child_pid': 123})
+    assert '753.40' in front['detail'].cget('text') and front['detail'].cget('fg') != HOLD_FG
+
+    hold['until'] = time.time() + 1
+    state.update(session='t97-hold', active=True, outcome=None, views={'front': {'uv': None}},
+                 tip_holds={'front': {'until': hold['until'], 'values': {'tip_uv': hit['tip_uv'], 'edge': 1.35, 'ratio': .97}}})
+    app.update_baseline({'auto_baseline': state}, {'child_pid': 123})
+    assert '暂未识别' in panel.metrics['front'].cget('text') and panel.metrics['front'].cget('fg') == HOLD_FG
+    state.update(views={'front': {'uv': hit['tip_uv'], 'edge': 1.35}}, tip_holds={})
+    app.update_baseline({'auto_baseline': state}, {'child_pid': 123})
+    assert '暂未识别' not in panel.metrics['front'].cget('text')
+    app.update_tip({'tip_holds': {'front': hold}, 'tip_readings': {'front': miss}})
+    assert '753.40' in app.tip_readouts['front'].cget('text') and app.tip_readouts['front'].cget('fg') == HOLD_FG
+    app.update_tip({'tip_readings': {'front': hit}})
+    assert '已识别' in app.tip_readouts['front'].cget('text') and app.tip_readouts['front'].cget('fg') != HOLD_FG
 finally:
     app.root.destroy()
 ''', str(tmp_path)], cwd=root, env={**os.environ, 'PYTHONPATH': str(root / 'src')},

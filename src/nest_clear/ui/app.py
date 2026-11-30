@@ -1,5 +1,6 @@
 """基于共享文件的 Tk 界面；预览命令写入文件，图片解码与缩放在后台线程完成。"""
 import json
+import math
 import logging
 import os
 import time
@@ -14,6 +15,7 @@ from tkinter import font as tkfont, ttk, messagebox
 
 from PIL import Image, ImageGrab, ImageTk
 
+from nest_clear.baseline.tip_display import HOLD_FG, HOLD_TEXT, active_hold, hold_image_path, hold_state_path
 from nest_clear.depthcal.exposure import validate_depthcal_exposure
 from nest_clear.paths import live_image_file, main_alive_file, main_status_file, supervisor_state_file, ui_command_file, tooltip_preview_file
 from .auto_baseline import AutoBaselinePanel, auto_session_key
@@ -250,8 +252,20 @@ class Picture(tk.Label):
         self.bind('<Button-1>', self.enlarge)
 
     def poll(self):
+        wanted = self.path
+        if getattr(self, 'tip_hold_enabled', False):
+            try:
+                hold = active_hold(json.loads(hold_state_path(wanted).read_text(encoding='utf-8')))
+            except (OSError, ValueError):
+                hold = None
+        else:
+            hold = None
+        if hold:
+            held = hold_image_path(wanted)
+            if held.is_file():
+                wanted = held
         try:
-            stamp = self.path.stat().st_mtime_ns
+            stamp = wanted.stat().st_mtime_ns
         except OSError:
             stamp = None
         if stamp is not None and self.min_mtime_ns and stamp < self.min_mtime_ns:
@@ -261,9 +275,9 @@ class Picture(tk.Label):
             if not getattr(self, 'keep_on_missing', False) and (self.image is not None or self.photo is not None or self.mtime is not None):
                 self.image = self.photo = self.mtime = self.size = None
                 self.configure(image='', text='暂无图像')
-        elif (stamp != self.mtime or size != self.size) and not self.busy and min(size) > 1:
+        elif (stamp != self.mtime or size != self.size or wanted != getattr(self, 'shown_path', None)) and not self.busy and min(size) > 1:
             self.busy = True
-            path = self.path
+            path = wanted
             def load():
                 try:
                     with Image.open(path) as source:
@@ -279,9 +293,9 @@ class Picture(tk.Label):
         except queue.Empty:
             return
         self.busy = False
-        if original is not None and path == self.path and (not self.min_mtime_ns or (stamp is not None and stamp >= self.min_mtime_ns)):
+        if original is not None and path == wanted and (not self.min_mtime_ns or (stamp is not None and stamp >= self.min_mtime_ns)):
             old_size = self.image.size if self.image is not None else None
-            self.image, self.mtime, self.size = original, stamp, size
+            self.image, self.mtime, self.size, self.shown_path = original, stamp, size, path
             self.photo = ImageTk.PhotoImage(preview)
             self.configure(image=self.photo, text='')
             if self.aspect_changed and (old_size is None or old_size[0] * original.height != original.width * old_size[1]):
@@ -349,6 +363,7 @@ class App:
         self.film_banner = tk.Label(self.root, text='主流程测试模式（菲林片）已开启：识别菲林片目标，非燕窝挑毛',
                                     bg='#b00020', fg='white', font=self.theme.status, anchor='center', padx=8, pady=5)
         self.pick_z_banner = tk.Label(self.root, text='', bg='#fef0c7', fg='#b42318', font=self.theme.title, anchor='center', padx=8, pady=4)
+        self._tip_hold_deadlines = []
         self.tail = EventTail(root); self.pictures = []; self.cache = {}; self.events = []; self.files = {}
         initial_status = read_json(main_status_file(self.directory)) if page is not None else {}
         self.last_mode = initial_status.get('mode') if page is not None else None
@@ -415,6 +430,13 @@ class App:
         widget.grid(row=0, column=0, sticky='nsew')
         self.pictures.append(widget)
         return widget
+
+    def watch_tip_hold(self, picture, metadata):
+        hold = active_hold(metadata)
+        picture.tip_hold_enabled = True
+        if hold:
+            self._tip_hold_deadlines.append(hold['until'])
+        return hold
 
     def build_status(self):
         bar = tk.Frame(self.root, bg=BG)
@@ -752,6 +774,8 @@ class App:
         side_box.rowconfigure(0, weight=1)
         self.offset_front_pic = self.picture(front_box, 'tooloffset_front_latest')
         self.offset_side_pic = self.picture(side_box, 'tooloffset_side_latest')
+        for picture in (self.offset_front_pic, self.offset_side_pic):
+            picture.tip_hold_enabled = True
         tk.Label(front_box, text='正面相机 (X / Z)', bg=WHITE, fg=MUTED, font=(self.theme.body[0], 10)).grid(row=1, column=0, sticky='ew')
         tk.Label(side_box, text='侧面相机 (Y / Z)', bg=WHITE, fg=MUTED, font=(self.theme.body[0], 10)).grid(row=1, column=0, sticky='ew')
 
@@ -1256,6 +1280,7 @@ class App:
         manual_confirmed = data.get('manual_confirmed') or {}
         session_live = phase in ('live', 'fail') and bool(tool) and not no_main
         live_by_cam = {}
+        held_cameras = []
         any_cam_active = session_live
         for name, widgets in self.baseline_views.items():
             may_prepare, blocked_reason = permissions[name]
@@ -1343,15 +1368,24 @@ class App:
             focus_live = None if (display['failed'] or (not display['on'] and not display.get('session_live')) or display['no_live_data']) else display['live']
             if focus_live is not None:
                 live_by_cam[name] = focus_live
+            hold = self.watch_tip_hold(widgets['picture'], (focus_live or {}).get('tip_hold'))
+            if hold:
+                held_cameras.append(title)
+                focus_live = hold['values']
+                if name == 'front' and focus_live.get('delta_uv'):
+                    scale = float(cfg_ui.get('main_um_per_px', 13.5)) / 1000
+                    dx, dy = (value * scale for value in focus_live['delta_uv'])
+                    self.baseline_live.config(text=f'中心偏差（参考）：横向 {dx:+.3f} mm / 竖向 {dy:+.3f} mm',
+                                              fg=HOLD_FG)
             good_px = (focus_live or {}).get('focus_good_px', cfg_ui.get('focus_good_px', 2.0))
             warn_px = (focus_live or {}).get('focus_warn_px', cfg_ui.get('focus_warn_px', 3.0))
             focus_info = baseline_focus_status(focus_live, good_px=good_px, warn_px=warn_px)
             cam_ready = evaluate_camera_readiness(
                 name, focus_live, config=cfg_ui, manual_confirmed=bool(manual_confirmed.get(name))
             )
-            bar_bg, bar_fg, bar_border, badge_bg, badge_fg = focus_palettes[focus_info['color_key']]
+            bar_bg, bar_fg, bar_border, badge_bg, badge_fg = focus_palettes['gray' if hold else focus_info['color_key']]
             widgets['focus_bar'].config(bg=bar_bg, highlightbackground=bar_border)
-            widgets['focus_badge'].config(text=focus_info['badge'], bg=badge_bg, fg=badge_fg)
+            widgets['focus_badge'].config(text=HOLD_TEXT if hold else focus_info['badge'], bg=badge_bg, fg=badge_fg)
             summary_text = focus_info['summary']
             if focus_live is not None:
                 summary_text += f" · {cam_ready['stage_text']}"
@@ -1383,7 +1417,7 @@ class App:
                 except (KeyError, ValueError, TypeError):
                     pass
             else:
-                src = display['live']
+                src = focus_live
                 pct = src.get('percent')
                 percent_text = f'{pct:.0f}' if isinstance(pct, (int, float)) else '—'
                 axis_hint = CAMERA_AXES[name]['jog_hint']
@@ -1432,18 +1466,21 @@ class App:
                         pass
                     detail += f'　帧龄 {age:.0f} ms' + ('　画面延迟' if age > 1000 else '')
                     delay_warning = age > 1000
+            if hold:
+                text, color = f'{HOLD_TEXT}　{text}', HOLD_FG
+                hint_text, hint_color = HOLD_TEXT, HOLD_FG
             widgets['info'].config(text=text, fg=color)
             widgets['hint'].config(text=hint_text, fg=hint_color)
             if hint_text: widgets['hint'].grid()
             else: widgets['hint'].grid_remove()
-            widgets['detail'].config(text=detail, fg=COLORS['red'] if delay_warning else INK)
-            values = display.get('history') or []
+            widgets['detail'].config(text=detail, fg=HOLD_FG if hold else COLORS['red'] if delay_warning else INK)
+            values = (focus_live.get('history') if hold else display.get('history')) or []
             for graph in (widgets['graph'], widgets['focus_graph']):
                 graph.delete('all')
                 if len(values) > 1:
                     width = max(2, graph.winfo_width()); height = max(2, graph.winfo_height())
                     points = [coord for i, v in enumerate(values) for coord in (i*width/(len(values)-1), height-max(0, min(100, v))*height/100)]
-                    graph.create_line(*points, fill=COLORS['blue'], width=2)
+                    graph.create_line(*points, fill=HOLD_FG if hold else COLORS['blue'], width=2)
 
         if live_by_cam:
             overall = evaluate_baseline_readiness(
@@ -1459,6 +1496,9 @@ class App:
         else:
             ob_bg, ob_fg, ob_bd, _, _ = focus_palettes.get(overall.get('banner_color', 'gray'), focus_palettes['gray'])
             ob_text = overall.get('banner_text', '')
+        if held_cameras:
+            ob_bg, ob_fg, ob_bd, _, _ = focus_palettes['gray']
+            ob_text = '、'.join(held_cameras) + f' {HOLD_TEXT}，显示上一次读数'
         self.baseline_overall_bar.config(bg=ob_bg, highlightbackground=ob_bd)
         self.baseline_overall.config(text=ob_text, bg=ob_bg, fg=ob_fg)
 
@@ -1891,8 +1931,12 @@ class App:
             button = ttk.Button(head, text=text, style='OffsetPlace.TButton' if name in ('tooltip_confirm_move','tooltip_confirm_result') else 'TButton', command=lambda n=name:self.tip_command(n))
             button.grid(row=1, column=column, padx=3, pady=2, sticky='w'); self.tip_buttons[name] = button
         self.tip_pending = 0; self.tip_ack = 0
-        self.picture(self.card(self.tip, '主相机 · 点击放大', 1, 0), 'calib_front_latest')
-        self.picture(self.card(self.tip, '辅助相机 · 点击放大', 1, 1), 'calib_side_latest')
+        self.tip_pictures, self.tip_readouts = {}, {}
+        for column, (name, title) in enumerate((('front', '主相机'), ('side', '辅助相机'))):
+            camera = self.card(self.tip, title + ' · 点击放大', 1, column)
+            self.tip_pictures[name] = self.picture(camera, f'calib_{name}_latest')
+            self.tip_readouts[name] = self.label(camera, '等待针尖')
+            self.tip_readouts[name].grid(row=1, column=0, sticky='ew', pady=(5, 0))
         iterations = self.card(self.tip, '本次会话迭代', 2, 0)
         cols = ('轮次', '阶段', '主/辅针尖像素', '偏差 mm', 'Δxyz', '下发坐标', '点击', '确认时间')
         self.tiptable = self.table_widget(iterations, cols, (55, 55, 180, 295, 220, 225, 55, 105), stretch=('主/辅针尖像素', '偏差 mm', 'Δxyz', '下发坐标'))
@@ -2836,6 +2880,7 @@ class App:
         self.refresh()
 
     def refresh(self):
+        self._tip_hold_deadlines = []
         supervisor = self.file_data(supervisor_state_file(self.directory))
         main = self.file_data(main_status_file(self.directory))
         try:
@@ -2920,7 +2965,10 @@ class App:
                 values = [display_time(row.get('time'))] + [row.get(k) for k in ('category', 'task_id', 'func', 'phenomenon', 'location', 'suggestion')]
                 self.table.insert('', 'end', iid=str(i), values=values, tags=(f"{row['color']}_{'odd' if i % 2 else 'even'}",))
             self.cache['events'] = key
-        self.root.after(self.interval, self.refresh)
+        wait = self.interval
+        if self._tip_hold_deadlines:
+            wait = min(wait, max(1, math.ceil((min(self._tip_hold_deadlines) - time.time()) * 1000)))
+        self.root.after(wait, self.refresh)
 
     def poll_pictures(self):
         for picture in self.pictures:
@@ -3274,6 +3322,17 @@ class App:
         c.create_text(right, h-2, text='现在', anchor='se', fill='#475569', font=self.theme.table)
 
     def update_tip(self, data):
+        for name, picture in self.tip_pictures.items():
+            hold = self.watch_tip_hold(picture, (data.get('tip_holds') or {}).get(name))
+            raw = (data.get('tip_readings') or {}).get(name)
+            reading = hold['values'] if hold else raw or {}
+            uv, edge = reading.get('tip_uv'), reading.get('edge_width_px')
+            label = HOLD_TEXT if hold else '已识别' if uv else '未识别' if raw else '等待针尖'
+            if uv:
+                label += f'　({uv[0]:.2f}, {uv[1]:.2f}) px'
+            if edge is not None:
+                label += f'　边缘 {edge:.2f} px'
+            self.tip_readouts[name].config(text=label, fg=HOLD_FG if hold else INK if uv or not raw else COLORS['red'])
         key = json.dumps([data, self.tip_pending, getattr(self, 'tip_command_message', '')], ensure_ascii=False, default=str)
         if key == self.cache.get('tip'): return
         self.cache['tip'] = key

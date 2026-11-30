@@ -11,6 +11,8 @@ from nest_clear.tooltip.focus_metrics import focus_metrics
 
 from .auto_search import Sample, VIEWS
 from .session import _draw_labels
+from .tip_display import hold_image_path, publish_hold_deadline
+from .tip_display_image import held_marker
 
 
 class FocusCapture:
@@ -57,6 +59,7 @@ class FocusCapture:
                 'focus': float(np.median([r[1] for r in measured])) if len(measured) >= minimum else None,
                 'edge': float(np.median([r[2] for r in measured])) if len(measured) >= minimum else None,
                 'size': list(frames[0].shape[:2][::-1]),
+                'frame_uvs': [list(map(float, row[0])) if row[0] is not None else None for row in rows],
                 'identified_frames': len(points),
                 'measured_frames': len(measured),
                 'reasons': list(dict.fromkeys(row[3] for row in rows if row[3])),
@@ -76,7 +79,7 @@ def write_image(path, frame):
         temp.unlink(missing_ok=True)
 
 
-def publish_images(root, images, sample, search, *, mark_baseline=False):
+def publish_images(root, images, sample, search, *, mark_baseline=False, holds=None):
     ratios = search.ratios(sample)
     for name in VIEWS:
         frame = images.frames[name][len(images.frames[name]) // 2]
@@ -97,7 +100,17 @@ def publish_images(root, images, sample, search, *, mark_baseline=False):
             cv2.circle(image, (x, y), 20, color, 3)
             cv2.drawMarker(image, (x, y), color, cv2.MARKER_CROSS, 39, 3)
             image = _draw_labels(image, [((x+40, y+16), '基准点（本次建立）', 'New baseline point', color, 28)])
-        write_image(live_image_file(root, f'auto_baseline_{name}'), image)
+        path = live_image_file(root, f'auto_baseline_{name}')
+        hold = (holds or {}).get(name)
+        if hold:
+            labels = []
+            held = image.copy()
+            held_marker(held, hold['values']['tip_uv'], labels)
+            write_image(hold_image_path(path), _draw_labels(held, labels))
+            publish_hold_deadline(path, hold)
+        write_image(path, image)
+        if not hold:
+            publish_hold_deadline(path, None)
 
 
 def archive_images(directory, images, label):

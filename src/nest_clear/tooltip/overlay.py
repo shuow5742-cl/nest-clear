@@ -5,10 +5,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from nest_clear.baseline.tip_display_image import held_marker
 from nest_clear.display import format_number
 
 
-def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manual=False, threshold=127):
+def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manual=False, threshold=127, hold=None):
     """绘制两相机共用的标注，偏差采用未取整的原始像素。"""
     image = np.asarray(image)
     rendered = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
@@ -20,7 +21,10 @@ def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manua
     radius = max(1, round(radius_mm * 1000 / um_per_px))
     cv2.circle(rendered, t, radius, (0, 160, 0), 1)
     cv2.drawMarker(rendered, t, (180, 0, 180), cv2.MARKER_CROSS, 12, 1)
-    if point is not None:
+    labels = []
+    if hold:
+        held_marker(rendered, hold['values']['tip_uv'], labels)
+    elif point is not None:
         p = tuple(round(float(v)) for v in point)
         cv2.circle(rendered, p, 3, (210, 0, 180) if manual else (0, 140, 255), -1)
     # 放大基准局部，确保小于数像素的范围圈仍可检查。
@@ -38,7 +42,13 @@ def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manua
     draw = ImageDraw.Draw(rgb)
     size = max(14, min(24, width // 42))
     font = next((ImageFont.truetype(str(p), size) for p in (Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'), Path('/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc')) if p.is_file()), ImageFont.load_default())
-    if point is None:
+    if hold:
+        point = hold['values']['tip_uv']
+        du, dv = ((float(point[i]) - float(target[i])) * um_per_px / 1000 for i in (0, 1))
+        lines = [('对刀基准点 · 基准范围圈', (95, 0, 110)),
+                 (f'横向 {format_number(du, signed=True)} mm  竖向 {format_number(dv, signed=True)} mm', (112, 112, 112)),
+                 ('状态：暂未识别', (112, 112, 112))]
+    elif point is None:
         lines = [('对刀基准点 · 基准范围圈', (95,0,110)), ('状态：未识别针尖', (180,35,24))]
     else:
         du, dv = ((float(point[i])-float(target[i])) * um_per_px / 1000 for i in (0, 1))
@@ -50,4 +60,6 @@ def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manua
                  ('紫色：人工点选' if manual else '橙色：自动识别', (130,0,140) if manual else (155,85,0))]
     for i, (text, color) in enumerate(lines):
         draw.text((8, 8 + i*(size+4)), text, font=font, fill=color, stroke_width=1, stroke_fill=(255,255,255))
+    for (x, y), text, _, _, _ in labels:
+        draw.text((x, y), text, font=font, fill=(112, 112, 112), stroke_width=1, stroke_fill=(255,255,255))
     return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)

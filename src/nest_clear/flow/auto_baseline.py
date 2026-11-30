@@ -2,7 +2,7 @@
 
 from collections import deque
 import csv
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import logging
 import math
@@ -14,6 +14,8 @@ from autoweaver.motion_policy.nodes.node import Status
 
 from nest_clear.baseline.auto_capture import FocusCapture, archive_images, publish_images
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, fit_peak
+from nest_clear.baseline import ref_cone_guard
+from nest_clear.baseline.tip_display import TipDisplay, display_frames
 from nest_clear.baseline.session import persist_baseline, refresh_existing
 from nest_clear.guard import diagnostic
 from nest_clear.paths import live_image_file
@@ -21,7 +23,7 @@ from nest_clear.preview.control import close_previews_for
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import detector_identity
 from nest_clear.tooltip.store import load_tools
-from .calibration import change_mode
+from .calibration import change_mode, view_settings
 from .modes import Mode
 from .sampling import DeviceSampling
 
@@ -53,12 +55,24 @@ class AutoSession:
         run = getattr(ctx.events, 'run_directory', None) or ctx.events.directory
         self.directory = Path(run) / 'baseline' / self.key
         self.cfg = ctx.config.tool_calibration.auto_baseline
-        self.search = AutoSearch(self.cfg, ctx.config.travel)
+        visual = view_settings()
+        self.mm_per_px = {n: visual['main_um_per_px' if n == 'front' else 'aux_um_per_px'] / 1000 for n in VIEWS}
+        self.search = AutoSearch(self.cfg, ctx.config.travel, self.mm_per_px)
         self.capture = None
         self.abort_requested = False
         self.confirmation = None
         self.saved_path = None
         self.latest = None
+        self.display = {name: TipDisplay(ctx.config.tool_calibration.tip_display) for name in VIEWS}
+        self.holds = {}
+
+    def update_tip_display(self, sample, images):
+        ratios = self.search.ratios(sample)
+        for name in VIEWS:
+            view = sample.views[name]
+            values = {'tip_uv': view['uv'], 'edge': view['edge'], 'ratio': ratios[name]}
+            frames = display_frames(view.get('frame_uvs', ()), getattr(images, 'capture_times', {}).get(name))
+            self.holds[name] = self.display[name].observe(values, frames=frames or None)
 
     def event(self, event, **fields):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -89,6 +103,9 @@ class AutoSession:
         if phase in ('scan_x', 'scan_y', 'verify') and s.round:
             stage = f'第 {s.round} 轮 {stage}'
         best = s.best
+        if not message and s.z_constraints:
+            bound = s.z_constraints[-1]
+            message = f'Z 受{bound["reason"]}限制，允许 Z {bound["allowed_z"]:.3f} mm'
         current = self.latest if phase == 'failed' else best or self.latest
         scans = s.scans
         curves = {name: sorted(points) for name, points in s.curves.items()}
@@ -105,14 +122,14 @@ class AutoSession:
                              p0=best.xyz if best else None, jacobian=bool(s.jacobian),
                              views=current.views if current else {}, ratios=s.ratios(current) if current else {},
                              curves=curves, scan_axis=('Y' if scans[-1]['view'] == 'front' else 'X') if scans else None,
-                             curve_peaks=curve_peaks, **details)
+                             curve_peaks=curve_peaks, tip_holds=self.holds, **details)
 
     def result(self, conclusion, reason=None):
         s = self.search
         best = s.best
         data = {'session': self.key, 'tool': self.tool, 'parameters': asdict(self.cfg),
                 'initial_xyz': s.initial, 'z_probe': getattr(s, 'z_probe', None),
-                'z_travel_mm': s.z_travel_mm, 'xy_origin': s.origin,
+                'z_travel_mm': s.z_travel_mm, 'z_constraints': s.z_constraints, 'xy_origin': s.origin,
                 'scans': s.scans, 'rounds': s.rounds, 'steps': s.moves, 'conclusion': conclusion,
                 'failure_reason': reason, 'grade': s.grade, 'jacobian': s.jacobian,
                 'elapsed_s': round(time.monotonic()-self.started, 2), 'confirmation': self.confirmation,
@@ -137,6 +154,8 @@ class AutoBaseline(DeviceSampling):
 
     def reply(self, code, target=None):
         bb = self._blackboard
+        if target is not None:
+            self.session.search.check_target(target)
         bb.write('reply_func', code, self.name)
         bb.write('reply_coordinates', {f'calibration{self.session.tool}_xyz': target} if target is not None else {}, self.name)
         bb.write('reply_tool', self.session.tool, self.name)
@@ -171,7 +190,7 @@ class AutoBaseline(DeviceSampling):
         try:
             if not preserve:
                 self.session.result('failed' if business else 'error', reason)
-                self.session.state('failed', reason, active=False, blocked_manual=blocked_manual)
+                self.session.state('failed', reason, active=False, blocked_manual=blocked_manual, reply_code=code)
             else:
                 self.session.event('protocol_error', reason=reason)
         except Exception:
@@ -236,6 +255,8 @@ class AutoBaseline(DeviceSampling):
             point = tuple(map(float, self._blackboard.read('auto_actual')))
             if len(point) != 3 or not all(map(math.isfinite, point)):
                 raise ValueError('PLC 实时坐标无效')
+            if self.session.search.initial is None:
+                self.session.search.initial = point
             self.samples.append((now, point))
             self.next_read = now + cfg.arrival_window_s / (cfg.arrival_samples - 1)
             values = [sample for _, sample in self.samples]
@@ -305,22 +326,28 @@ class AutoBaseline(DeviceSampling):
         bb.write('auto_images', None, self.name)
         sample = session.capture.measure(images, self.arrival['actual'])
         session.latest = sample
+        session.update_tip_display(sample, images)
         stage = 'confirm' if self.confirming else search.stage
         session.trace(bb.read('task_id'), stage, self.expected, sample, self.arrival)
         try:
             if self.confirming:
-                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True)
+                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds)
                 return self.confirm(sample, images)
             if search.best is not None:
                 if not search.at_position(sample, search.best.xyz):
                     raise AutoBaselineFailed('工具已偏离最佳点，请重新建立对刀基准')
-                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True)
+                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds)
                 return self.reply(111 if session.tool == 1 else 121)
+            if session.cfg.ref_cone_guard == 'required':
+                clearance = ref_cone_guard.measure_ref_cone(images.frames, sample.views, session.mm_per_px)
+                sample = replace(sample, clearance=clearance)
+                session.event('ref_cone_clearance', task_id=bb.read('task_id'), actual=sample.xyz,
+                              gap=asdict(clearance), difference_mm=clearance.difference_mm)
             target = search.step(sample)
         except AutoBaselineFailed:
-            publish_images(self.ctx.events.directory, images, sample, search)
+            publish_images(self.ctx.events.directory, images, sample, search, holds=session.holds)
             raise
-        publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None)
+        publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None, holds=session.holds)
         session.state()
         if target is not None:
             return self.reply(100 if session.tool == 1 else 110, target)

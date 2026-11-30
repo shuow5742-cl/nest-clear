@@ -19,6 +19,7 @@ from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.summary import write_tooltip_summary
 from nest_clear.tooltip import check_quality, compute_compensation, is_aligned, solve_correction, fit_view_jacobian
 from nest_clear.tooltip.factory import baseline_detector_warning
+from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, display_frames
 from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_frames
 from nest_clear.tooltip.store import load_baseline, save_tools
 from nest_clear.tooltip.click import confirm_tip, _DISPLAY_ERROR
@@ -153,6 +154,7 @@ class StartCalibration(Instant):
     def perform(self) -> None:
         bb = self._blackboard
         tool = 1 if bb.read("request_func") == 100 else 2
+        self.ctx.events.tooltip_display_trackers = None
         self.ctx.events.emit("tooltip_start", task_id=bb.read("task_id"), start_task_id=bb.read("task_id"),
                              start_token=self.ctx.events.clock().isoformat(), tool=tool, plc_tool_id=bb.read('plc_tool_id'),
                              phase='starting', message='检查基准和到位')
@@ -318,6 +320,24 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
         fail(f"会碰到标定尖（预测竖直间隙 {gap:.3f} mm < {min_gap:g} mm）", "请抬高工具 Z 坐标或调整工具高度后重试。")
 
 
+def publish_tip_display(ctx, points, focus, measurement=None):
+    """Publish transient recognition readouts alongside the unfiltered flow state."""
+    trackers = getattr(ctx.events, 'tooltip_display_trackers', None)
+    if trackers is None:
+        cfg = getattr(ctx.config.tool_calibration, 'tip_display', TipDisplayConfig())
+        trackers = ctx.events.tooltip_display_trackers = {view: TipDisplay(cfg) for view in ('front', 'side')}
+    holds, readings = {}, {}
+    for view, point in points.items():
+        readings[view] = values = {'tip_uv': point, 'edge_width_px': focus[view].get('edge_width_px')}
+        report = (measurement or {}).get('views', {}).get(view, {})
+        rows = report.get('frames', [])
+        stamps = [row['capture_mono'] for row in rows if row.get('capture_mono') is not None]
+        frames = display_frames([row.get('uv') for row in rows], stamps)
+        holds[view] = trackers[view].observe(values, frames=frames or None)
+    ctx.events.emit('tooltip_display', tip_readings=readings, tip_holds=holds)
+    return holds
+
+
 class DetectTips(Instant):
     """Check all ten frames and pass camera medians to the solver."""
     def __init__(self, ctx: FlowContext) -> None:
@@ -363,6 +383,7 @@ class DetectTips(Instant):
                            **report['detector']}
         bb.write("tooltip_focus", focus, self.name)
         session = bb.read("tooltip_session")
+        holds = publish_tip_display(self.ctx, points, focus, measurement)
         paths = session["images"][-1]
         archive = getattr(self.ctx.events, "archive", None)
         targets = {view.name: view.target_uv for view in bb.read("tooltip_baseline").views}
@@ -372,7 +393,8 @@ class DetectTips(Instant):
                 images[view], session["tool"], bb.read("task_id"), paths["iteration"], view,
                 points[view], targets[view], paths["raw"].get(view), focus=focus,
                 um_per_px=visual['main_um_per_px' if view == 'front' else 'aux_um_per_px'],
-                radius_mm=visual['main_tol_mm'], threshold=cfg.detection[view]['threshold']) if archive else None
+                radius_mm=visual['main_tol_mm'], threshold=cfg.detection[view]['threshold'],
+                hold=holds.get(view)) if archive else None
         bb.write("tooltip_points", points, self.name)
         if reason:
             self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=False,
@@ -535,6 +557,7 @@ class ReliableTips(TreeNode):
                 focus[view].update(coarse=False, focused=True, width_px=None)
             bb.write("tooltip_points", points, self.name)
             bb.write("tooltip_focus", focus, self.name)
+            publish_tip_display(self.ctx, points, focus)
             try:
                 solve = SolveTips(self.ctx); solve._blackboard = bb; solve.perform()
                 return Status.SUCCESS
@@ -790,6 +813,7 @@ class ConfirmCalibration(TreeNode):
                     session.setdefault('tip_clicks', []).append(info)
                     points[view] = r.point_uv; focus[view].update(coarse=False, focused=True, width_px=None)
                 bb.write('tooltip_points', points, self.name); bb.write('tooltip_focus', focus, self.name)
+                publish_tip_display(self.ctx, points, focus)
                 archive = getattr(self.ctx.events, 'archive', None)
                 if archive:
                     visual = view_settings(); paths = session['images'][-1]

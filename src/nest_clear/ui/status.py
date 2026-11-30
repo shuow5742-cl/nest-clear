@@ -89,7 +89,9 @@ class MainStatus:
             if e == 'mode_change' and row.get('mode') == '对刀基准建立中':
                 d.pop('auto_baseline', None)
             if e == 'tooltip_start': d['tooltip'] = {}
-            if e.startswith('tooltip_') and not e.startswith(('tooltip_preview_', 'tooltip_exposure_', 'tooltip_camera_', 'tooltip_preparation_', 'tooltip_focus_', 'tooltip_runout_')):
+            if e == 'tooltip_display':
+                d['tooltip'].update(tip_readings=row['tip_readings'], tip_holds=row['tip_holds'])
+            elif e.startswith('tooltip_') and not e.startswith(('tooltip_preview_', 'tooltip_exposure_', 'tooltip_camera_', 'tooltip_preparation_', 'tooltip_focus_', 'tooltip_runout_')):
                 d['tooltip'].update(row)
                 if e in ('tooltip_detect','tooltip_offset','tooltip_reliability'): d['tooltip'].setdefault('history', []).append(dict(row))
             now = time.monotonic()

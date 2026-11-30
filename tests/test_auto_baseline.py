@@ -16,6 +16,7 @@ from autoweaver.worker.clock import BTClock
 from nest_clear.baseline.auto_capture import FocusCapture
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS
+from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
 from nest_clear.comm import load_contract
 from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.handshake import Handshake
@@ -32,6 +33,7 @@ from nest_clear.workers.plc import PlcWorker
 
 TRAVEL = ((-10, 10),) * 3
 START = (-.96, -.72, 300 / 74)
+SIM_CONFIG = AutoBaselineConfig(ref_cone_guard='off')
 J = {'front': np.array([[74, 3, 2], [3, -1, 74]]),
      'side': np.array([[1, 74, -2], [-2, 3, 74]])}
 
@@ -84,7 +86,7 @@ class FocusPlanes:
         return frame
 
 
-def drive_search(model, start=START, config=AutoBaselineConfig(), miss=(), sample=None):
+def drive_search(model, start=START, config=SIM_CONFIG, miss=(), sample=None):
     search = AutoSearch(config, TRAVEL)
     position = start
     while True:
@@ -118,7 +120,7 @@ def test_search_range_step_limit_and_missing_retry():
     with pytest.raises(AutoBaselineFailed, match='XY 搜索范围'):
         drive_search(FocusPlanes(0, optimum=(0, 2.30)), start=(0, 0, 0))
     with pytest.raises(AutoBaselineFailed, match='超过 3 步'):
-        drive_search(FocusPlanes(0), config=replace(AutoBaselineConfig(), max_moves=3))
+        drive_search(FocusPlanes(0), config=replace(SIM_CONFIG, max_moves=3))
     model = FocusPlanes(15)
     sample = lambda search, position: model.sample(position, missing=search.stage == 'scan_y' and search.scans[-1]['attempt'] == 1 and search.round == 1 and position[1] < -1.1)
     search = drive_search(model, sample=sample)
@@ -131,7 +133,7 @@ def test_search_range_step_limit_and_missing_retry():
 @pytest.mark.parametrize('side_ratio,outcome', [(.90, 'pass'), (.88, 'low'), (.78, None)])
 def test_with_asymmetric_measured_focus(side_ratio, outcome):
     model = FocusPlanes(0)
-    cfg = replace(AutoBaselineConfig(), max_rounds=1)
+    cfg = replace(SIM_CONFIG, max_rounds=1)
     # A high side-camera peak in an unusable front frame. The two-view samples
     # near the intersection have the same weaker side score on every revisit.
     def sample(search, xyz):
@@ -153,7 +155,7 @@ def test_with_asymmetric_measured_focus(side_ratio, outcome):
 
 
 def test_five_frame_following_roi_on_synthetic_trident_images():
-    cfg = AutoBaselineConfig()
+    cfg = SIM_CONFIG
     capture = FocusCapture({n: {'method': 'trident'} for n in VIEWS}, cfg)
     model = FocusPlanes(30, noise=.5)
     results = []
@@ -176,7 +178,7 @@ def test_five_frame_following_roi_on_synthetic_trident_images():
 def test_search_finds_intersection_from_rendered_frames(angle, monkeypatch):
     cv2.setNumThreads(1)
     model = FocusPlanes(angle)
-    cfg = AutoBaselineConfig()
+    cfg = SIM_CONFIG
     capture = FocusCapture({n: {'method': 'trident'} for n in VIEWS}, cfg)
     measure_frame = capture.measure_frame
 
@@ -239,24 +241,35 @@ class MemoryCamera(AsyncRequestWorker):
         self.model = model
         self.shift = 0
         self.error = None
+        self.cone_rows = None
+        self.targets = []
 
     def execute(self, payload):
         if self.error:
             raise self.error
         images = CaptureImages()
+        images.sample = self.model.sample(payload['actual'], shift_px=self.shift)
+        self.targets.append(payload.get('target'))
         for n in VIEWS:
             frame = np.full((8, 8), 225, np.uint8)
+            if self.cone_rows:
+                frame = np.full((1080, 96), 225, np.uint8)
+                tip = round(images.sample.views[n]['uv'][1])
+                cv2.line(frame, (18, 0), (18, tip), 15, 4)
+                y = self.cone_rows[n]
+                # Flat top and widening sides distinguish the fixed cone from the hanging tool.
+                cv2.fillConvexPoly(frame, np.array([(45, y), (55, y), (69, 1079), (31, 1079)]), 15)
             images.frames[n] = [frame] * payload['frames_per_view']
-        images.sample = self.model.sample(payload['actual'], shift_px=self.shift)
         images.camera_settings = {n: {'backend': 'mock'} for n in VIEWS}
         return images
 
 
 @pytest.fixture
-def plc_loop(tmp_path, monkeypatch):
+def plc_loop(tmp_path, monkeypatch, request):
+    guard_mode = getattr(request, 'param', 'off')
     raw = load_config('config/nest_clear.yaml')
     automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001,
-                        arrival_timeout_s=.025, max_rounds=3)
+                        arrival_timeout_s=.025, max_rounds=3, ref_cone_guard=guard_mode)
     config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic))
     registers = MemoryRegisters()
     board = WorldBoard()
@@ -272,7 +285,7 @@ def plc_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(FocusCapture, 'measure', lambda self, images, xyz: images.sample)
     task = 0
 
-    def request(func, position, tool_id=3):
+    def send_request(func, position, tool_id=3):
         nonlocal task
         task += 1
         registers.write_real32_block(40911, position)
@@ -291,14 +304,14 @@ def plc_loop(tmp_path, monkeypatch):
         pytest.fail(f'未提交应答 {task} / {func}')
 
     try:
-        yield request, registers, camera, batch, events, config
+        yield send_request, registers, camera, batch, events, config
     finally:
         clock.shutdown()
 
 
-def run_plc_search(loop, tool):
+def run_plc_search(loop, tool, start=START):
     request, registers, _, _, _, _ = loop
-    position = START
+    position = start
     function, done, address = (100, 111, 40948) if tool == 1 else (110, 121, 40954)
     for _ in range(251):
         reply = request(function, position)
@@ -371,3 +384,99 @@ def test_manual_session_conflict(plc_loop):
     assert request(110, START) == 131
     assert batch.blackboard.read('mode') == Mode.BASELINE
     assert '手动对刀基准进行中' in events.status.data['auto_baseline']['message']
+
+
+class GuardFocusPlanes(FocusPlanes):
+    def point(self, name, xyz, center):
+        u, _ = super().point(name, xyz, center)
+        return np.array((u, center[1] - xyz[2] / .0135))
+
+
+def simulated_cone(frames, tips, mm_per_px):
+    gaps = {}
+    for name in VIEWS:
+        frame = frames[name][len(frames[name]) // 2]
+        rows = np.flatnonzero(frame[:, 50] < 50)
+        tip = tips[name]['uv']
+        gaps[name] = (ConeGap((float(rows[0]) - tip[1])*mm_per_px[name]) if tip and len(rows)
+                      else ConeGap(None, '合成标准尖不在画面内'))
+    return ConeClearance(**gaps)
+
+
+@pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
+def test_missing_guard_interlocks_before_target_registers(plc_loop):
+    request, registers, _, batch, events, config = plc_loop
+    assert config.tool_calibration.auto_baseline.ref_cone_guard == 'required'
+    assert request(100, START) == 131
+    assert registers.writes == [40935, 40934, 40933]
+    assert batch.blackboard.read('mode') is Mode.IDLE
+    assert '标准尖识别未就绪' in events.status.data['auto_baseline']['message']
+
+
+@pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
+@pytest.mark.parametrize('limited', [False, True])
+def test_simulated_standard_cone_and_jacobian_return(plc_loop, monkeypatch, limited):
+    request, registers, camera, batch, events, _ = plc_loop
+    camera.model = GuardFocusPlanes(15)
+    camera.cone_rows = {name: 504 if limited else 950 for name in VIEWS}
+    monkeypatch.setattr('nest_clear.flow.auto_baseline.ref_cone_guard.measure_ref_cone', simulated_cone)
+    p0 = run_plc_search(plc_loop, 1, start=(*START[:2], 2.0))
+    session = batch.blackboard.read('auto_baseline_session')
+    assert session.search.stage == 'wait_confirm'
+    assert session.search.best.xyz[2] == pytest.approx(p0[2], abs=1e-7)
+    assert camera.targets[-2][2] > p0[2] and all(point[2] >= p0[2] for point in camera.targets[-2:])
+    if limited:
+        assert p0[2] == pytest.approx(.986, abs=.01)
+        assert session.search.z_constraints[-1]['reason'] == '标准尖间隙下限'
+        assert '间隙下限' in events.status.data['auto_baseline']['message']
+    else:
+        assert abs(p0[2]) < .03
+    assert request(130, p0) == 130
+    assert registers.writes == [40935, 40934, 40933]
+
+
+@pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
+def test_disagreeing_cone_blocks_next_target(plc_loop, monkeypatch):
+    request, registers, camera, _, events, _ = plc_loop
+    camera.model = GuardFocusPlanes(15)
+    camera.cone_rows = {name: 950 for name in VIEWS}
+    monkeypatch.setattr('nest_clear.flow.auto_baseline.ref_cone_guard.measure_ref_cone', simulated_cone)
+    assert request(110, (*START[:2], 2.0)) == 110
+    target = registers.read_real32_block(40954, 3)
+    camera.cone_rows['side'] += 3
+    assert request(110, target) == 131
+    assert registers.writes == [40935, 40934, 40933]
+    assert '两路标准尖间隙不一致' in events.status.data['auto_baseline']['message']
+
+
+def test_xy_guard_uses_first_plc_read_even_when_window_moves(plc_loop):
+    request, registers, _, batch, events, _ = plc_loop
+    registers.actual_reads = [(START[0] - 3.1, *START[1:]), START, START, START]
+    assert request(100, START) == 131
+    assert registers.writes == [40935, 40934, 40933]
+    assert '±3mm 安全范围' in events.status.data['auto_baseline']['message']
+
+
+def test_xy_hard_guard_is_per_axis_and_runs_after_search_offset():
+    search = AutoSearch(SIM_CONFIG, TRAVEL)
+    search.initial = (1., 1., 0.)
+    search.origin = (2.9, 1., 0.)
+    search.current = FocusPlanes().sample(search.origin)
+    search.check_hard_xy((4., 4., 0.))
+    with pytest.raises(AutoBaselineFailed, match='目标超出起点 ±3mm 安全范围'):
+        next(search.move((4.1, 1., 0.)))
+
+
+def test_upper_clip_uses_more_restrictive_camera_and_never_writes_beyond_it():
+    search = AutoSearch(SIM_CONFIG, TRAVEL)
+    search.initial = (0., 0., 0.)
+    search.current = GuardFocusPlanes().sample(search.initial)
+    search.current.views['front']['uv'][1] = 80
+    search.current.views['side']['uv'][1] = 50
+    search.vertical_slopes = {'front': -60, 'side': -100}
+    pending = search.move((0., 0., .2), center=True)
+    target = next(pending)
+    assert target[2] <= .10
+    assert 50 - 100 * target[2] >= 40
+    assert search.z_constraints[-1]['reason'] == '两路相机图像上边缘'
+    search.check_target(target)

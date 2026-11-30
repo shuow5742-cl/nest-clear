@@ -3,6 +3,8 @@
 import tkinter as tk
 from tkinter import ttk
 
+from nest_clear.baseline.tip_display import HOLD_FG, HOLD_TEXT
+
 
 LABELS = {'front': '主对刀相机（正面）', 'side': '辅助对刀相机（侧面）'}
 INK = '#182639'
@@ -99,10 +101,14 @@ class AutoBaselinePanel:
         progress = f'{state.get("stage", "准备")}    |    步数 {state.get("steps", 0)} / {state.get("max_moves", 250)}'
         if active and (state.get('abort_requested') or session == self.abort_session):
             progress += '    |    已点击放弃，下一次 PLC 请求将回 131'
+        if active and message and not state.get('abort_requested'):
+            progress += f'    |    {message}'
         self.progress.config(text=progress)
         color_bg, color_fg, badge = ACCENTS.get(state.get('outcome'), RUNNING)
         if state.get('saved'):
             badge += '  ·  已保存'
+        elif state.get('reply_code'):
+            badge += f'  ·  PLC {state["reply_code"]}'
         point = state.get('p0')
         p0 = '    '.join(f'{axis} {value:.3f}' for axis, value in zip('XYZ', point)) + ' mm' if point else '—'
         summary = (f'{badge}     P0  {p0}     雅可比  '
@@ -113,13 +119,17 @@ class AutoBaselinePanel:
         self.result.config(text=summary, bg=color_bg, fg=color_fg)
         for name in LABELS:
             view = (state.get('views') or {}).get(name) or {}
-            uv = view.get('uv')
-            edge = view.get('edge')
-            ratio = (state.get('ratios') or {}).get(name)
+            hold = self.app.watch_tip_hold(self.pictures[name], (state.get('tip_holds') or {}).get(name))
+            reading = hold['values'] if hold else view
+            uv = reading.get('tip_uv' if hold else 'uv')
+            edge = reading.get('edge')
+            ratio = reading.get('ratio') if hold else (state.get('ratios') or {}).get(name)
             pixel_text = f'({uv[0]:.2f}, {uv[1]:.2f}) px' if uv else '—'
             edge_text = f'{edge:.2f} px' if edge is not None else '—'
             focus_text = f'{ratio:.1%}' if ratio is not None else '—'
-            self.metrics[name].config(text=f'针尖 {pixel_text}     边缘宽度 {edge_text}     清晰度 / 拟合峰值 {focus_text}')
+            label = HOLD_TEXT if hold else '针尖' if uv else '未识别' if view else '等待针尖'
+            self.metrics[name].config(text=f'{label} {pixel_text}     边缘宽度 {edge_text}     清晰度 / 拟合峰值 {focus_text}',
+                                      fg=HOLD_FG if hold else '#334155' if uv or not view else '#b42318')
             self.draw_curve(name)
 
     def draw_curve(self, name):

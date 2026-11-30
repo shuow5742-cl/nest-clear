@@ -175,19 +175,24 @@ class ImageArchive:
                     view: str, point: tuple[float, float] | None = None,
                     target: tuple[float, float] | None = None, raw_path: str | None = None,
                     focus: dict[str, Any] | None = None, um_per_px: float = 15.2,
-                    radius_mm: float = .05, manual: bool = False, threshold: float = 127) -> str | None:
+                    radius_mm: float = .05, manual: bool = False, threshold: float = 127, hold=None) -> str | None:
         """提交对刀原图或针尖与目标像素叠加图，沿用同一限流队列。"""
         stem = f"calib_{tool}_{task_id}_{iteration}_{view}_{self.events.clock().strftime('%H%M%S_%f')}"
         if point is None and target is None:
-            from nest_clear.record.live import write_live
-            self.executor.submit(write_live, self.events.directory, f"calib_{view}_latest", image.copy())
+            from nest_clear.record.live import write_tip_images
+            self.executor.submit(write_tip_images, self.events.directory, f"calib_{view}_latest", image.copy())
             return self._submit(image, None, iteration, task_id, raw_path, stem)
         from nest_clear.tooltip.overlay import render_tooltip
         rendered = render_tooltip(image, target, point, um_per_px=um_per_px, radius_mm=radius_mm,
                                   manual=manual, threshold=threshold)
         path = self._submit(rendered, [], iteration, task_id, raw_path, stem)
-        from nest_clear.record.live import write_live
-        self.executor.submit(write_live, self.events.directory, f"calib_{view}_latest", rendered.copy())
+        from nest_clear.record.live import write_tip_images
+        held = None
+        if hold:
+            held = render_tooltip(image, target, point, um_per_px=um_per_px, radius_mm=radius_mm,
+                                  manual=manual, threshold=threshold, hold=hold)
+        self.executor.submit(write_tip_images, self.events.directory, f"calib_{view}_latest", rendered.copy(),
+                             held_image=held, hold=hold)
         return path
 
     def _submit(

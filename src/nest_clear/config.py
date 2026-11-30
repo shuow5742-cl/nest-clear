@@ -10,6 +10,7 @@ from typing import Any, NoReturn
 import yaml
 
 from .baseline.auto_config import AutoBaselineConfig
+from .baseline.tip_display import TipDisplayConfig
 from .depth_config import DEFAULTS as DEPTH_DEFAULTS, METRICS
 from .guard import GuardError
 from .vision.hair.config import HairDetectConfig
@@ -118,6 +119,7 @@ class ToolCalibrationConfig:
     exposure_scan: dict[str, Any] = field(default_factory=dict)
     frame_std_max_px: float = 0.3
     auto_baseline: AutoBaselineConfig = field(default_factory=AutoBaselineConfig)
+    tip_display: TipDisplayConfig = field(default_factory=TipDisplayConfig)
 
 
 @dataclass(frozen=True)
@@ -796,11 +798,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))
     tc_data = root["tool_calibration"]
     if isinstance(tc_data, dict):
-        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, **tc_data}
+        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, **tc_data}
     tc = _mapping(tc_data, "tool_calibration", [
         "directory", "cameras", "detection", "position_tolerance_mm", "tip_tolerance_mm",
         "consistency_tolerance_mm", "max_iterations", "max_residual_mm", "max_condition",
-        "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_total_mm", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline",
+        "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_total_mm", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display",
     ])
     if type(tc["enabled"]) is not bool or type(tc["quality_hard_fail"]) is not bool:
         _fail("tool_calibration.enabled", "应为布尔值")
@@ -893,8 +895,14 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     click_timeout = _number(tc["click_timeout_s"], "tool_calibration.click_timeout_s", True)
     try:
         auto_baseline = AutoBaselineConfig.parse(tc["auto_baseline"])
+        if auto_baseline.ref_cone_guard == 'off' and any(c['backend'] != 'mock' for c in cameras.values()):
+            raise ValueError('ref_cone_guard=off 只允许两路 mock 对刀相机')
     except ValueError as exc:
         _fail("tool_calibration.auto_baseline", str(exc))
+    try:
+        tip_display = TipDisplayConfig.parse(tc["tip_display"])
+    except ValueError as exc:
+        _fail("tool_calibration.tip_display", str(exc))
     tool_calibration = ToolCalibrationConfig(
         directory, cameras, detection,
         _number(tc["position_tolerance_mm"], "tool_calibration.position_tolerance_mm", True),
@@ -910,7 +918,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _number(tc["max_total_mm"], "tool_calibration.max_total_mm", True),
         common_controls, ae, exposure_scan,
         _number(tc["frame_std_max_px"], "tool_calibration.frame_std_max_px", True),
-        auto_baseline,
+        auto_baseline, tip_display,
     )
     ensure_calibration_files(directory)
     tools_path = Path(directory) / "tools.yaml"

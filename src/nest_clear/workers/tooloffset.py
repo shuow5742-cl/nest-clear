@@ -5,7 +5,8 @@ from PIL import Image, ImageDraw, ImageFont
 from autoweaver.worker import AsyncRequestWorker
 
 from nest_clear.tooloffset.detection import detect
-from nest_clear.record.live import write_live
+from nest_clear.baseline.tip_display import HOLD_TEXT, TipDisplay, TipDisplayConfig, display_frames
+from nest_clear.record.live import write_live, write_tip_images
 
 RING_COLOR = (60, 220, 60)       # BGR: 绿色圆环中心与拟合线
 CROSS_COLOR = (220, 30, 220)     # 紫色十字中心
@@ -234,6 +235,12 @@ class ToolOffsetWorker(AsyncRequestWorker):
         per_view_delta = {}
         per_view_gap = {}
         jacs = align_session.jacobians
+        display = getattr(self, '_align_display', None)
+        if display is None or step_idx == 1:
+            display_cfg = getattr(ctx.config.tool_calibration, 'tip_display', TipDisplayConfig())
+            display = self._align_display = {
+                (kind, view): TipDisplay(display_cfg) for kind in ('tool', 'ref') for view in ('front', 'side')
+            }
         for view in ('front', 'side'):
             t_uv = dual['tool_points'].get(view)
             r_uv = dual['ref_points'].get(view)
@@ -292,7 +299,27 @@ class ToolOffsetWorker(AsyncRequestWorker):
                     raise OSError(f'保存对刀叠加图失败：{ovl_file}')
                 ovl_rel = str(ovl_file.relative_to(ctx.events.directory))
             ovl_paths[view] = ovl_rel
-            write_live(ctx.events.directory, f'tooloffset_{view}_latest', ovl)
+            holds = {}
+            for kind, uv in (('tool', t_uv), ('ref', r_uv)):
+                measurement = dual.get(f'{kind}_measurement', {})
+                records = measurement.get('views', {}).get(view, {}).get('frames', [])
+                uvs = [row.get('uv') for row in records]
+                times = getattr(images, 'capture_times', {}).get(view)
+                reading = {'tip_uv': uv, 'delta_mm': delta_v, 'gap_mm': gap_v}
+                hold = display[kind, view].observe(reading, frames=display_frames(uvs, times) or None)
+                if hold:
+                    holds[kind] = hold
+            held = None
+            prior = None
+            if holds:
+                prior = min(holds.values(), key=lambda hold: hold['until'])
+                held = render_tooloffset_side_overlay(
+                    rep_images[view], view, tool_uv=t_uv, ref_uv=r_uv, ref_result=dual['ref_reps'].get(view),
+                    z_dir_uv=z_dir, delta_mm=prior['values']['delta_mm'], gap_mm=prior['values']['gap_mm'],
+                    status_text=HOLD_TEXT, holds=list(holds.values()),
+                )
+            write_tip_images(ctx.events.directory, f'tooloffset_{view}_latest', ovl, held_image=held,
+                             hold=prior)
 
         return {
             'ok': bool(dual['ok']),

@@ -24,6 +24,11 @@ class AutoBaselineConfig:
     line_separation_mm: float = 0.2
     extension_mm: float = 1.0
     xy_limit_mm: float = 2.0
+    xy_hard_limit_mm: float = 3.0
+    # off only bypasses the reference cone for simulations and tests. Production must use required.
+    ref_cone_guard: str = 'required'
+    min_clearance_mm: float = 0.5
+    cone_agreement_mm: float = 0.02
     approach_mm: float = 0.3
     convergence_mm: float = 0.02
     max_rounds: int = 4
@@ -47,6 +52,10 @@ class AutoBaselineConfig:
         if not isinstance(values, dict) or values.keys() - {item.name for item in fields(cls)}:
             raise ValueError('须为 auto_baseline 参数映射，且仅包含已知字段')
         for key, value in values.items():
+            if key == 'ref_cone_guard':
+                if value not in ('required', 'off'):
+                    raise ValueError('ref_cone_guard 须为 required 或 off（仅仿真/测试）')
+                continue
             default = getattr(defaults, key)
             valid = (type(value) is int if type(default) is int else type(value) in (int, float))
             if not valid or not math.isfinite(value) or value <= 0:
