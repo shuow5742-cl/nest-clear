@@ -16,6 +16,7 @@ from PIL import Image, ImageGrab, ImageTk
 
 from nest_clear.depthcal.exposure import validate_depthcal_exposure
 from nest_clear.paths import live_image_file, main_alive_file, main_status_file, supervisor_state_file, ui_command_file, tooltip_preview_file
+from .auto_baseline import AutoBaselinePanel, auto_session_key
 from .model import (EventTail, camcal_progress, command_timeout_message, decode_status, display_time, duration,
                     read_json, status_indicators, parent_process_row, child_process_row, tooltip_progress, preview_controls, edge_corner_label,
                     pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_missing_tools,
@@ -352,6 +353,7 @@ class App:
         initial_status = read_json(main_status_file(self.directory)) if page is not None else {}
         self.last_mode = initial_status.get('mode') if page is not None else None
         self.last_depth_session = depthcal_session_key(initial_status) if page is not None else None
+        self.last_auto_baseline_session = auto_session_key(initial_status)
         self.build_status()
         self.tabs = ttk.Notebook(self.root)
         self.tabs.grid(row=2, column=0, sticky='nsew', padx=6, pady=(0, 6))
@@ -360,6 +362,7 @@ class App:
         self.offset = self.new_page('工具偏移标定'); self.build_offset()
         self.pickacc = self.new_page('挑取精度标定'); self.build_pickacc()
         self.baseline = self.new_page('对刀基准建立'); self.build_baseline()
+        self.auto_baseline_panel = AutoBaselinePanel(self, self.baseline)
         self.tip = self.new_page('换针对刀'); self.build_tip()
         self.depth = self.new_page('下针深度标定'); self.build_depth()
         self.select_page(page if page is not None else '主页')
@@ -1146,6 +1149,8 @@ class App:
     def update_baseline(self, main, supervisor=None):
         data = main.get('baseline') or {}; phase = data.get('phase') or 'idle'
         self.baseline_ack = main.get('command_seq', 0)
+        auto = main.get('auto_baseline') or {}
+        auto_active = bool(auto.get('active'))
         runout = data.get('runout') or {}
         pending_name = getattr(self, 'baseline_pending_name', '')
         ack = (runout.get('reply_seq') or 0) if pending_name.startswith('tooltip_runout_') else self.baseline_ack
@@ -1154,6 +1159,8 @@ class App:
         self.baseline_heading.config(text=f'当前：工具{tool}' if tool else '当前：未选择', bg='#2563eb' if tool == 1 else '#d56713' if tool == 2 else '#667085')
         no_main = supervisor is not None and not supervisor.get('child_pid')
         cmd_message = getattr(self, 'baseline_command_message', '')
+        if auto.get('blocked_manual') and phase not in ('idle', 'done', 'prepare', 'unknown'):
+            cmd_message = cmd_message or auto.get('message', '')
         message = cmd_message or ('上一条命令处理中' if self.baseline_pending else data.get('message') or '请开始对刀基准建立')
         if phase == 'unknown': message = '对刀状态未知或已过期'
         if no_main and not cmd_message.startswith('主程序未运行'):
@@ -1174,7 +1181,7 @@ class App:
         if camera_diffs: notice = '对刀相机设置已变更（' + '；'.join(camera_diffs) + '），基准需重建'
         self.baseline_notice.config(text=notice)
         def enable(widget, condition): widget.config(state='normal' if condition and not self.baseline_pending else 'disabled')
-        enable(self.baseline_start, phase in ('idle', 'done', 'prepare') and (supervisor is None or bool(supervisor.get('child_pid'))))
+        enable(self.baseline_start, not auto_active and phase in ('idle', 'done', 'prepare') and (supervisor is None or bool(supervisor.get('child_pid'))))
         self.baseline_preview = data.get('preview') or {}; self.baseline_devices = data.get('detected_cameras') or []
         preparing = phase in ('idle', 'done', 'prepare') and any(
             (self.baseline_preview.get(n) or {}).get('on') or (self.baseline_preview.get(n) or {}).get('error')
@@ -1460,7 +1467,7 @@ class App:
             enable_main(button, phase == 'select'); button.config(style='Selected.Baseline.TButton' if i == tool else 'Baseline.TButton')
         can_measure_phase = phase in ('live', 'fail', 'success', 'saved') and not no_main
         ready_to_measure = can_measure_phase and bool(overall.get('ready'))
-        enable(self.baseline_measure, ready_to_measure)
+        enable(self.baseline_measure, ready_to_measure and not auto_active)
         if ready_to_measure:
             self.baseline_measure_reason.config(text='')
         elif no_main:
@@ -1504,6 +1511,7 @@ class App:
         self.baseline_existing.config(text='\n'.join(lines))
         if phase == 'confirm' and self.baseline_dialog is None: self.baseline_confirm(data)
         elif phase != 'confirm' and self.baseline_dialog is not None: self.baseline_dialog.destroy(); self.baseline_dialog = None
+        self.auto_baseline_panel.update_state(auto, self.baseline_pending)
 
     def baseline_confirm(self, data):
         tool = data.get('tool'); candidate = data.get('candidate') or {}; old = (data.get('existing') or {}).get(f'tool{tool}') or {}
@@ -2870,6 +2878,11 @@ class App:
         page, self.last_mode, self.last_depth_session = next_auto_page(
             main, self.last_mode, getattr(self, 'last_depth_session', None),
         )
+        auto_session = auto_session_key(main)
+        previous_auto_session = getattr(self, 'last_auto_baseline_session', None)
+        if auto_session and auto_session != previous_auto_session and page in (None, '对刀基准建立') and main.get('mode') in ('空闲', '对刀基准自动建立中'):
+            page = '对刀基准建立'
+        self.last_auto_baseline_session = auto_session
         if page is not None:
             self.select_page(page)
         for name, (color, value) in status_indicators(supervisor, main, supervisor_age=supervisor_age).items():

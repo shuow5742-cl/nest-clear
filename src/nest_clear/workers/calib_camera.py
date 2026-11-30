@@ -229,6 +229,8 @@ class CalibCameraWorker(AsyncRequestWorker):
             finally:
                 if worker.needs_reopen:
                     self.blocked.add(name)
+        if payload.get('camera_settings'):
+            result.camera_settings = {name: camera.settings_snapshot() for name, camera in self.cameras.items()}
         return result
 
     def on_stop(self) -> None:

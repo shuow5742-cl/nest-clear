@@ -172,6 +172,7 @@ def page_for_mode(status):
         '工具偏移标定中': '工具偏移标定',
         '下针深度标定中': '下针深度标定',
         '挑取精度标定中': '挑取精度标定',
+        '对刀基准自动建立中': '对刀基准建立',
         '对刀基准建立中': '对刀基准建立',
         '对刀中(工具1)': '换针对刀',
         '对刀中(工具2)': '换针对刀',
@@ -564,6 +565,7 @@ def supervisor_tooltip_main(main, supervisor, tooltip, *, supervisor_age=None, n
         return _with_baseline_detector_warning(main)
     result = dict(main)
     result['mode'] = '空闲'
+    result.pop('auto_baseline', None)
     pid = supervisor.get('pid')
     alive = False
     if type(pid) is int and pid > 0:

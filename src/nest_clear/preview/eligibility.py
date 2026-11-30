@@ -10,6 +10,7 @@ MODE_CAMERAS = {
     '工具偏移标定中': frozenset({'main', 'front', 'side'}),
     '下针深度标定中': frozenset({'main'}),
     '挑取精度标定中': frozenset({'main'}),
+    '对刀基准自动建立中': frozenset({'front', 'side'}),
     '对刀基准建立中': frozenset({'front', 'side'}),
     '对刀中(工具1)': frozenset({'front', 'side'}),
     '对刀中(工具2)': frozenset({'front', 'side'}),

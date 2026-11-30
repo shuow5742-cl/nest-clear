@@ -1,0 +1,379 @@
+"""PLC 逐点推进的对刀基准搜索。拟合只使用采样时的实际模组坐标。"""
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from nest_clear.baseline.focus_rules import CAMERA_AXES, is_near_edge
+from nest_clear.guard import GuardError
+from nest_clear.plan.scan_path import guard_position
+from nest_clear.tooltip import fit_view_jacobian
+
+VIEWS = ('front', 'side')
+
+
+class AutoBaselineFailed(Exception):
+    """可诊断的业务失败，PLC 回 131。"""
+
+
+@dataclass(frozen=True)
+class Sample:
+    xyz: tuple
+    views: dict
+
+    @property
+    def detected(self):
+        return all(self.views[name]['uv'] is not None for name in VIEWS)
+
+
+def axis_point(xyz, axis, value):
+    point = list(xyz)
+    point[axis] = float(value)
+    return tuple(point)
+
+
+def fit_peak(points, count):
+    """Return position/value/fit diagnostics, or a direction to extend."""
+    points = sorted(points)
+    if len(points) < 3:
+        return None, 0
+    x, y = np.asarray(points, dtype=float).T
+    highest = np.flatnonzero(y == y.max())
+    best = int(highest[len(highest) // 2])
+    if best == 0 or best == len(x) - 1:
+        return None, -1 if best == 0 else 1
+    # Eight-bit quantization can produce a flat top. Include both shoulders
+    # of a local plateau in the fit even when it spans several sample points.
+    low, high = best, best
+    while low > 0 and y[low - 1] == y[best]:
+        low -= 1
+    while high + 1 < len(y) and y[high + 1] == y[best]:
+        high += 1
+    if low == 0 or high == len(y) - 1:
+        return None, 0 if low == 0 and high == len(y) - 1 else -1 if low == 0 else 1
+    start = min(low - 1, max(0, min(best - count // 2, len(x) - count)))
+    stop = min(len(x), max(high + 2, start + count))
+    center = float(x[best])
+    dx = x[start:stop] - center
+    if len(np.unique(dx)) < 3:
+        return None, 0
+    a, b, c = map(float, np.polynomial.polynomial.polyfit(dx, y[start:stop], 2)[::-1])
+    if a >= 0:
+        return None, 0
+    peak = -b / (2 * a)
+    if not x[low - 1] <= center + peak <= x[high + 1]:
+        return None, 0
+    return {'position': center + peak, 'value': c + b * peak + a * peak**2,
+            'center': center, 'coefficients': [a, b, c], 'points': points[start:stop]}, 0
+
+
+class AutoSearch:
+    def __init__(self, config, travel):
+        self.cfg = config
+        self.travel = travel
+        self.stage = 'prepare'
+        self.round = 0
+        self.moves = 0
+        self.initial = None
+        self.origin = None
+        self.z_travel_mm = 0.0
+        self.peak_samples = {name: [] for name in VIEWS}
+        self.peaks = {}
+        self.scans = []
+        self.rounds = []
+        self.curves = {}
+        self.samples = []
+        self.best = None
+        self.grade = None
+        self.jacobian = {}
+        self.generator = self.search()
+        self.target = next(self.generator)
+
+    def step(self, sample):
+        try:
+            self.target = self.generator.send(sample)
+        except StopIteration:
+            self.target = None
+        return self.target
+
+    def check_position(self, point):
+        try:
+            guard_position(point, self.travel, '对刀基准自动建立')
+        except GuardError as exc:
+            raise AutoBaselineFailed(f'{exc.what}，请将针尖移回行程内再重试') from exc
+        if self.initial and abs(point[2] - self.initial[2]) > self.cfg.z_limit_mm + 1e-8:
+            raise AutoBaselineFailed(f'Z 超出起点 ±{self.cfg.z_limit_mm:g}mm，请先将针尖点动到主相机画面中央')
+        # PLC transmits REAL32. Account for at most half a register ULP
+        # per axis at an otherwise valid endpoint, e.g. a search-disk rim.
+        xy_roundoff = math.hypot(*(float(np.spacing(np.float32(abs(v)))) / 2 for v in point[:2]))
+        if self.origin and math.dist(point[:2], self.origin[:2]) > self.cfg.xy_limit_mm + xy_roundoff + 1e-8:
+            raise AutoBaselineFailed(f'超出 XY 搜索范围 {self.cfg.xy_limit_mm:g}mm，请先将针尖移近两路焦点')
+
+    def move(self, target):
+        self.check_position(target)
+        if self.moves >= self.cfg.max_moves:
+            raise AutoBaselineFailed(f'超过 {self.cfg.max_moves} 步，请将针尖移近两路焦点后重试')
+        self.moves += 1
+        sample = yield target
+        self.check_position(sample.xyz)
+        self.samples.append(sample)
+        return sample
+
+    def at_position(self, sample, target):
+        return all(abs(a - b) <= self.cfg.arrival_tol_mm + 1e-8 for a, b in zip(sample.xyz, target))
+
+    def require_detection(self, sample, stage):
+        missing = [CAMERA_AXES[n]['label'] for n in VIEWS if sample.views[n]['uv'] is None]
+        if missing:
+            raise AutoBaselineFailed(f'{stage}时{"、".join(missing)}未识别到针尖，请把针尖移进两路对刀相机视野')
+
+    def move_center_z(self, previous, target):
+        self.check_z_distance(self.z_travel_mm + abs(target[2] - previous.xyz[2]))
+        sample = yield from self.move(target)
+        self.z_travel_mm += abs(sample.xyz[2] - previous.xyz[2])
+        self.check_z_distance(self.z_travel_mm)
+        return sample
+
+    def check_z_distance(self, distance):
+        if distance > self.cfg.z_limit_mm + 1e-8:
+            raise AutoBaselineFailed(f'Z 居中累计行程超过 {self.cfg.z_limit_mm:g}mm，请先将针尖点动到主相机画面中央')
+
+    def center_z(self, first):
+        self.stage = 'z_center'
+        probe = yield from self.move_center_z(first, axis_point(first.xyz, 2, first.xyz[2] + self.cfg.z_probe_mm))
+        self.require_detection(probe, 'Z 居中探测')
+        displacement = probe.xyz[2] - first.xyz[2]
+        delta_v = probe.views['front']['uv'][1] - first.views['front']['uv'][1]
+        slope = delta_v / displacement if abs(displacement) > self.cfg.arrival_tol_mm else 0
+        self.z_probe = {'before': first.xyz, 'after': probe.xyz, 'dv_dz': slope,
+                        'delta_uv': {n: [b-a for a, b in zip(first.views[n]['uv'], probe.views[n]['uv'])]
+                                     for n in VIEWS}}
+        current = probe
+        for iteration in range(self.cfg.z_center_iterations + 1):
+            view = current.views['front']
+            error = view['size'][1] / 2 - view['uv'][1]
+            if abs(error) <= self.cfg.z_center_tol_px:
+                return current
+            if abs(slope) < 1e-6 or iteration == self.cfg.z_center_iterations:
+                break
+            target = (first.xyz[0], first.xyz[1], current.xyz[2] + error / slope)
+            current = yield from self.move_center_z(current, target)
+            self.require_detection(current, 'Z 居中')
+        raise AutoBaselineFailed('Z 居中未收敛，请检查主对刀相机安装方向并点动针尖到画面中央')
+
+    def axis_bounds(self, xyz, axis):
+        cross = 1 - axis
+        remaining = self.cfg.xy_limit_mm**2 - (xyz[cross] - self.origin[cross])**2
+        half = math.sqrt(max(0, remaining))
+        return (max(self.travel[axis][0], self.origin[axis] - half),
+                min(self.travel[axis][1], self.origin[axis] + half))
+
+    def scan_anchor(self, center, axis, name):
+        """If alternation repeats one line, offset it to measure the focal plane slope."""
+        cross = 1 - axis
+        previous = self.peak_samples[name]
+        separation = self.cfg.line_separation_mm
+        if (not previous or abs(center[cross] - previous[-1][cross]) >= separation
+                or self.line(name) is not None):
+            return center
+        lo, hi = self.axis_bounds(center, cross)
+        for sign in (1, -1):
+            shifted = previous[-1][cross] + sign * (separation + 2 * self.cfg.arrival_tol_mm)
+            if lo <= shifted <= hi:
+                return axis_point(center, cross, shifted)
+        return center
+
+    def sweep(self, anchor, axis, lo, hi, step, skip=None):
+        count = math.ceil((hi - lo) / step - 1e-9)
+        rows = []
+        for value in np.linspace(lo, hi, count + 1):
+            if skip is not None and abs(value - skip) < 1e-9:
+                continue
+            sample = yield from self.move(axis_point(anchor, axis, value))
+            rows.append(sample)
+            for name in VIEWS:
+                focus = sample.views[name]['focus']
+                if focus is not None:
+                    self.curves[name].append([sample.xyz[axis], focus])
+        return rows
+
+    def scan(self, center, axis, name):
+        self.stage = 'scan_y' if axis == 1 else 'scan_x'
+        half = self.cfg.first_half_mm if self.round == 1 else self.cfg.next_half_mm
+        step = self.cfg.first_step_mm if self.round == 1 else self.cfg.next_step_mm
+        center = self.scan_anchor(center, axis, name)
+        low_limit, high_limit = self.axis_bounds(center, axis)
+        label = CAMERA_AXES[name]['label']
+        for attempt in (1, 2):
+            self.curves = {n: [] for n in VIEWS}
+            lo = max(low_limit, center[axis] - half)
+            hi = min(high_limit, center[axis] + half)
+            info = {'round': self.round, 'view': name, 'attempt': attempt, 'anchor': center,
+                    'range': [lo, hi], 'bounds': [low_limit, high_limit]}
+            self.scans.append(info)
+            rows = yield from self.sweep(center, axis, lo, hi, step)
+            extended = False
+            while True:
+                complete = [s for s in rows if s.detected and all(s.views[n]['focus'] is not None for n in VIEWS)]
+                pts = [(s.xyz[axis], s.views[name]['focus']) for s in complete]
+                loss = (len(rows) - len(complete)) / len(rows)
+                info.update(samples=len(rows), loss=loss)
+                if loss > self.cfg.max_scan_loss:
+                    if attempt == 2:
+                        raise AutoBaselineFailed(f'扫{"Y" if axis == 1 else "X"}丢点 {loss:.0%}，请检查两路视野、背光和针尖')
+                    half *= self.cfg.retry_range_factor
+                    break
+                peak, direction = fit_peak(pts, self.cfg.fit_points)
+                if peak is not None and peak['value'] > 0:
+                    # Interpolate the other axes from the same actual samples used for the fit.
+                    fit_rows = sorted((s.xyz for s in complete), key=lambda p: p[axis])
+                    point = tuple(float(np.interp(peak['position'], [p[axis] for p in fit_rows],
+                                                  [p[i] for p in fit_rows])) for i in range(3))
+                    info.update(peak=peak, point=point)
+                    self.peaks[name] = peak
+                    self.peak_samples[name].append(point)
+                    return point
+                if not direction:
+                    raise AutoBaselineFailed(f'{label}找不到可拟合的清晰度峰，请检查镜头对焦和背光')
+                endpoint = lo if direction < 0 else hi
+                end = max(low_limit, endpoint - self.cfg.extension_mm) if direction < 0 else min(high_limit, endpoint + self.cfg.extension_mm)
+                if extended or abs(endpoint - end) < 1e-8:
+                    limit = low_limit if direction < 0 else high_limit
+                    suffix = '，已到 XY 搜索范围或行程边界' if abs(end - limit) < 1e-8 else ''
+                    if extended:
+                        suffix = '，已延伸一次，请检查是否超出 XY 搜索范围或行程'
+                    raise AutoBaselineFailed(f'{label}清晰度峰仍在扫描边缘{suffix}，请先将针尖移近焦点')
+                extended = True
+                info['extension'] = [endpoint, end]
+                rows += yield from self.sweep(center, axis, min(end, endpoint), max(end, endpoint), step, skip=endpoint)
+                lo, hi = min(lo, end), max(hi, end)
+
+    def line(self, name):
+        cross = 0 if name == 'front' else 1
+        points = self.peak_samples[name]
+        if len(points) < 2:
+            return None
+        last = points[-1]
+        first = max(points[:-1], key=lambda p: abs(p[cross] - last[cross]))
+        if abs(first[cross] - last[cross]) < self.cfg.line_separation_mm:
+            return None
+        dx, dy = last[0] - first[0], last[1] - first[1]
+        length = math.hypot(dx, dy)
+        a, b = -dy / length, dx / length
+        return {'normal': [a, b], 'constant': a * last[0] + b * last[1], 'points': [first, last]}
+
+    def approach(self, point, stage):
+        self.stage = stage
+        # XY scans are in the positive direction. Return from +Z through a
+        # lower Z waypoint as well, then approach the final point once.
+        if stage == 'jacobian':
+            before = axis_point(point, 2, point[2] - self.cfg.approach_mm)
+        else:
+            diagonal = self.cfg.approach_mm / math.sqrt(2)
+            before = (point[0] - diagonal, point[1] - diagonal, point[2])
+        yield from self.move(before)
+        sample = yield from self.move(point)
+        if not self.at_position(sample, point):
+            raise AutoBaselineFailed('最佳点实时坐标到位超差，请检查 PLC 到位信号和模组重复定位')
+        return sample
+
+    def ratios(self, sample):
+        return {n: (sample.views[n]['focus'] / self.peaks[n]['value']
+                    if n in self.peaks and sample.views[n]['focus'] is not None else None) for n in VIEWS}
+
+    def edge_ok(self, sample, name):
+        view = sample.views[name]
+        return (view['uv'] is not None and view['edge'] is not None
+                and 0 < view['edge'] <= self.cfg.focus_max_px)
+
+    def score(self, sample):
+        return min(value if value is not None else 0.0 for value in self.ratios(sample).values())
+
+    def accepted(self, sample, ratio):
+        return self.score(sample) >= ratio and all(self.edge_ok(sample, n) for n in VIEWS)
+
+    def focus_failure(self, sample):
+        ratios = self.ratios(sample)
+        details = []
+        for name, ratio in ratios.items():
+            label = CAMERA_AXES[name]['label']
+            if ratio is None:
+                details.append(f'{label}未识别到有效针尖清晰度')
+            elif ratio < self.cfg.fallback_ratio:
+                details.append(f'{label}在最佳双路点清晰度只有 {ratio:.0%}')
+            elif not self.edge_ok(sample, name):
+                details.append(f'{label}边缘宽度超限（{self.cfg.focus_max_px:g}px）')
+        return '；'.join(details) + '，请检查对应相机镜头对焦、背光和针尖位置'
+
+    def search_xy(self, centered):
+        center = centered.xyz
+        previous = None
+        validation = centered
+        for self.round in range(1, self.cfg.max_rounds + 1):
+            front = yield from self.scan(center, 1, 'front')
+            side_center = (center[0], front[1], center[2])
+            side = yield from self.scan(side_center, 0, 'side')
+            lines = {name: self.line(name) for name in VIEWS}
+            intersection = None
+            if all(lines.values()):
+                normals = [lines[n]['normal'] for n in VIEWS]
+                if abs(np.linalg.det(normals)) > 1e-6:
+                    xy = np.linalg.solve(normals, [lines[n]['constant'] for n in VIEWS])
+                    intersection = (float(xy[0]), float(xy[1]), center[2])
+            target = intersection or (side[0], front[1], center[2])
+            delta = math.dist(intersection, previous) if intersection is not None and previous is not None else None
+            record = {'round': self.round, 'peaks': dict(self.peaks), 'lines': lines, 'intersection': intersection,
+                      'intersection_delta_mm': delta, 'target': target}
+            self.rounds.append(record)
+            validation = yield from self.approach(target, 'verify')
+            record.update(actual=validation.xyz, ratios=self.ratios(validation))
+            if self.accepted(validation, self.cfg.pass_ratio) and (
+                    (delta is not None and delta < self.cfg.convergence_mm) or self.round == self.cfg.max_rounds):
+                return validation, 'pass'
+            center = (validation.xyz[0], validation.xyz[1], centered.xyz[2])
+            previous = intersection
+        # Use only measurements taken on the centered XY plane.
+        candidates = [s for s in self.samples if abs(s.xyz[2] - centered.xyz[2]) <= self.cfg.arrival_tol_mm
+                      and all(self.edge_ok(s, n) for n in VIEWS)]
+        best = max(candidates, key=self.score, default=validation)
+        if not self.accepted(best, self.cfg.fallback_ratio):
+            raise AutoBaselineFailed(self.focus_failure(best))
+        best = yield from self.approach((best.xyz[0], best.xyz[1], centered.xyz[2]), 'verify')
+        if not self.accepted(best, self.cfg.fallback_ratio):
+            raise AutoBaselineFailed(self.focus_failure(best))
+        return best, 'low'
+
+    def fit_jacobians(self, best, probe, returned):
+        local = [s for s in self.samples if s.detected and math.dist(s.xyz, best.xyz) <= self.cfg.jacobian_radius_mm + 1e-8
+                 and abs(s.xyz[2] - best.xyz[2]) <= self.cfg.arrival_tol_mm]
+        local.append(probe)
+        for name in VIEWS:
+            try:
+                fit = fit_view_jacobian([(np.subtract(s.xyz, returned.xyz), np.subtract(s.views[name]['uv'], returned.views[name]['uv']))
+                                         for s in local])
+            except GuardError as exc:
+                raise AutoBaselineFailed('最佳点附近的样本不足以拟合雅可比，请调整针尖位置后重新建立') from exc
+            self.jacobian[name] = {'matrix': fit.jacobian.tolist(), 'rms_px': fit.rms_px,
+                                   'condition': fit.condition_number, 'samples_xyz': [s.xyz for s in local]}
+
+    def search(self):
+        first = yield None
+        self.initial = first.xyz
+        self.check_position(first.xyz)
+        if not first.detected or any(is_near_edge(v['uv'], v['size'], self.cfg.edge_margin_px) for v in first.views.values()):
+            raise AutoBaselineFailed('请把针尖移进两路对刀相机视野，并留出足够边缘距离')
+        centered = yield from self.center_z(first)
+        self.origin = centered.xyz
+        best, grade = yield from self.search_xy(centered)
+        self.stage = 'jacobian'
+        probe = yield from self.move(axis_point(best.xyz, 2, best.xyz[2] + self.cfg.z_probe_mm))
+        self.require_detection(probe, '雅可比探测')
+        returned = yield from self.approach(best.xyz, 'jacobian')
+        self.require_detection(returned, '最佳点复测')
+        threshold = self.cfg.pass_ratio if grade == 'pass' else self.cfg.fallback_ratio
+        if not self.accepted(returned, threshold):
+            raise AutoBaselineFailed('雅可比探测后返回最佳点时清晰度下降，请检查模组重复定位和镜头对焦')
+        self.fit_jacobians(best, probe, returned)
+        self.best, self.grade = returned, grade
+        self.stage = 'wait_confirm'

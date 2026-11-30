@@ -242,13 +242,13 @@ def _format_measure_failure(measurement: dict[str, Any], detection_cfg: dict[str
 
 
 def baseline_mapping(baseline: ToolTipBaseline) -> dict[str, Any]:
-    """将界面建立的基准对象转换为保留雅可比待定标记的 YAML 映射。"""
+    """将对刀基准转换为含雅可比状态的 YAML 映射。"""
     views = []
     for view in baseline.views:
         item: dict[str, Any] = {
             "name": view.name,
             "target_uv": list(view.target_uv),
-            "jacobian": None,
+            "jacobian": [list(row) for row in view.jacobian] if view.jacobian is not None else None,
         }
         if view.width_px is not None:
             item["width_px"] = view.width_px
@@ -276,13 +276,42 @@ def baseline_mapping(baseline: ToolTipBaseline) -> dict[str, Any]:
         "offset_xyz": list(baseline.offset_xyz),
         "timestamp": baseline.timestamp,
         "note": baseline.note,
-        "jacobian_pending": True,
+        "jacobian_pending": baseline.jacobian_pending,
+        **({"jacobian_measured_at": baseline.jacobian_measured_at} if baseline.jacobian_measured_at else {}),
+        **({"jacobian_session": baseline.jacobian_session} if baseline.jacobian_session else {}),
         **({"detector": baseline.detector} if baseline.detector else {}),
         **({"manual_override": True} if baseline.manual_override else {}),
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
         "views": views,
     }
+
+
+def persist_baseline(baseline, tool, directory, calibration_path, camera_settings=None):
+    """Save through the manual baseline path, including stale-offset clearing."""
+    path = directory / f"tool{tool}_baseline.yaml"
+    offsets_path = calibration_path.parent / "tool_offset.yaml"
+    if not offsets_path.exists() and (directory / "tool_offset.yaml").exists():
+        offsets_path = directory / "tool_offset.yaml"
+    old = path.read_bytes() if path.exists() else None
+    mapping = baseline_mapping(baseline)
+    if camera_settings is not None:
+        mapping['camera_settings'] = camera_settings
+    save_mapping(path, mapping, f"tool{tool}_baseline")
+    try:
+        offsets = _read(offsets_path)
+        if isinstance(offsets.get(f"tool{tool}"), dict) and offsets[f"tool{tool}"].get("baseline_stale"):
+            offsets[f"tool{tool}"]["baseline_stale"] = False
+            save_mapping(offsets_path, offsets, "tool_offset")
+    except Exception:
+        if old is None:
+            path.unlink(missing_ok=True)
+        else:
+            restore = path.with_suffix(".restore")
+            restore.write_bytes(old)
+            os.replace(restore, path)
+        raise
+    return path, offsets_path
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -993,28 +1022,9 @@ class BaselineSession:
             baseline_rule=BASELINE_RULE,
             focus_criteria=criteria,
         )
-        path = directory / f"tool{self.tool}_baseline.yaml"
-        offsets_path = self.calibration_path.parent / "tool_offset.yaml"
-        if not offsets_path.exists() and (directory / "tool_offset.yaml").exists():
-            offsets_path = directory / "tool_offset.yaml"
-        old = path.read_bytes() if path.exists() else None
-        mapping = baseline_mapping(baseline)
-        if hasattr(self.cameras, 'cameras'):
-            mapping['camera_settings'] = {name: camera.settings_snapshot() for name, camera in self.cameras.cameras.items()}
-        save_mapping(path, mapping, f"tool{self.tool}_baseline")
-        try:
-            offsets = _read(offsets_path)
-            if isinstance(offsets.get(f"tool{self.tool}"), dict) and offsets[f"tool{self.tool}"].get("baseline_stale"):
-                offsets[f"tool{self.tool}"]["baseline_stale"] = False
-                save_mapping(offsets_path, offsets, "tool_offset")
-        except Exception:
-            if old is None:
-                path.unlink(missing_ok=True)
-            else:
-                restore = path.with_suffix(".restore")
-                restore.write_bytes(old)
-                os.replace(restore, path)
-            raise
+        camera_settings = ({name: camera.settings_snapshot() for name, camera in self.cameras.cameras.items()}
+                           if hasattr(self.cameras, 'cameras') else None)
+        path, offsets_path = persist_baseline(baseline, self.tool, directory, self.calibration_path, camera_settings)
         self.saved_path = str(path)
         self.events.emit("baseline_saved", tool=self.tool, path=str(path), p0=c["p0"], offset_xyz=list(offset), detector=baseline.detector)
         try:

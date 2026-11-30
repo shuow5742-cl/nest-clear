@@ -660,7 +660,7 @@ def test_restart_clears_old_images_keeps_status(tmp_path, monkeypatch):
         'tooloffset_tri_1', 'tooloffset_tri_2', 'tooloffset_tri_3', 'tooloffset_tri_4', 'tooloffset_tri_5',
         'tooloffset_front_latest', 'tooloffset_side_latest',
         'pickacc_latest', 'pickacc_crop', 'depthcal_roi', 'depthcal_center', 'baseline_front', 'baseline_side',
-        'calib_front_latest', 'calib_side_latest',
+        'calib_front_latest', 'calib_side_latest', 'auto_baseline_front', 'auto_baseline_side',
     )
     old_ns = time.time_ns() - 60_000_000_000
     for name in names:

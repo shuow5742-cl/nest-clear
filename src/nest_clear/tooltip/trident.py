@@ -117,7 +117,7 @@ class TridentTipDetector:
         if isinstance(self.config, dict): self.config = TridentConfig(**self.config)
         self.max_edge_width_px = None
 
-    def detect(self, gray):
+    def detect(self, gray, *, focus_roi_px=None):
         start = perf_counter()
         def done(**kw):
             return TridentResult(elapsed_ms=(perf_counter()-start)*1000, **kw)
@@ -180,12 +180,18 @@ class TridentTipDetector:
             for u, sign, info in ((left_u, -1, left), (right_u, 1, right)):
                 _, edge_width, gradient, body, background = info
                 gradients.append(gradient)
-                if edge_width is not None:
+                if edge_width is not None and (focus_roi_px is None or y >= end - focus_roi_px / 2):
                     widths.append(edge_width)
                 coordinates = u+sign*offsets_esf
                 if coordinates.min() >= 0 and coordinates.max() < width:
                     esf_profiles.append((np.interp(coordinates, pixel_columns, row)-body)/(background-body))
-            band_gradients.extend(np.abs(np.diff(row[int(left_u)-5:int(right_u)+7])))
+            if focus_roi_px is None or y >= end - focus_roi_px / 2:
+                band_lo, band_hi = int(left_u) - 5, int(right_u) + 7
+                if focus_roi_px is not None:
+                    mid = (left_u + right_u) / 2
+                    band_lo = max(band_lo, round(mid - focus_roi_px / 2))
+                    band_hi = min(band_hi, round(mid + focus_roi_px / 2))
+                band_gradients.extend(np.abs(np.diff(row[band_lo:band_hi])))
         if len(rows) < 10:
             return done(diagnostic='有效针身边缘不足')
         edges = np.asarray(edges)

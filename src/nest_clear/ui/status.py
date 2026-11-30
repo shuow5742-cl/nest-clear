@@ -85,6 +85,9 @@ class MainStatus:
             if e == 'depthcal_abort_requested':
                 d['depthcal'].update(abort_requested=True, message='已放弃，下一个 PLC 请求将回 999')
             if e == 'baseline_state': d['baseline'].update(row)
+            if e == 'auto_baseline_state': d['auto_baseline'] = dict(row)
+            if e == 'mode_change' and row.get('mode') == '对刀基准建立中':
+                d.pop('auto_baseline', None)
             if e == 'tooltip_start': d['tooltip'] = {}
             if e.startswith('tooltip_') and not e.startswith(('tooltip_preview_', 'tooltip_exposure_', 'tooltip_camera_', 'tooltip_preparation_', 'tooltip_focus_', 'tooltip_runout_')):
                 d['tooltip'].update(row)

@@ -123,7 +123,8 @@ class WaitRequest(CallWorker):
         baseline_commands = BASELINE_COMMANDS
         preview_commands = PREVIEW_COMMANDS
         depth_commands = {'depthcal_exposure'}
-        abort_commands = set()
+        auto = self._blackboard.read("auto_baseline_session", None)
+        abort_commands = {"auto_baseline_abort"} if auto else set()
         if accuracy_session:
             abort_commands.add("abort")
         if offset_session:
@@ -138,6 +139,8 @@ class WaitRequest(CallWorker):
                 self._blackboard.write('mode', transition(Mode.BASELINE, Mode.IDLE), self.name)
                 self.events.emit('mode_change', previous_mode=Mode.BASELINE.value, mode=Mode.IDLE.value)
             self.events.baseline_session = baseline = None
+        if command and command[0] == 'auto_baseline_abort' and command[1].get('session') == auto.key:
+            auto.request_abort()
         if command and command[0] in preview_commands:
             name, params = command
             if name == 'tooltip_peak_reset' and baseline and not baseline.closed:
@@ -223,6 +226,7 @@ class WaitRequest(CallWorker):
         self._blackboard.write("task_id", task, self.name)
         self._blackboard.write("request_func", func, self.name)
         self._blackboard.write("depth_request", False, self.name)
+        self._blackboard.write("auto_baseline_record", None, self.name)
         self._blackboard.write("plc_tool_id", tool_id, self.name)
         self._blackboard.write("raw_path", None, self.name)
         self._blackboard.write("fine_render_data", None, self.name)
@@ -517,6 +521,20 @@ class CommitReply(Instant):
             elapsed_ms=round((time.monotonic() - bb.read("started")) * 1000, 3),
             **details,
         )
+        auto = bb.read("auto_baseline_record", None)
+        if auto is not None:
+            try:
+                auto.event("reply", task_id=bb.read("task_id"), request_func=bb.read("request_func"), func=func,
+                           pc_tool_id=bb.read("plc_tool_id"), coordinates=bb.read("reply_coordinates"), **details)
+            except Exception:
+                logger.exception("自动建立应答记录写入失败")
+        if func != bb.read("reply_func") and bb.read("mode") == Mode.AUTO_BASELINE:
+            abort = getattr(self.events, "abort_auto_baseline", None)
+            if abort is not None:
+                try:
+                    abort("自动建立移动应答未提交")
+                except Exception:
+                    logger.exception("自动建立中断记录写入失败")
         committed_depth = getattr(self.events, "depth_reply_committed", None)
         if bb.read("depth_request", False) and committed_depth:
             committed_depth(func, details)

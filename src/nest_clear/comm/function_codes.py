@@ -14,5 +14,5 @@ REPLY_FUNCTION_NAMES = MappingProxyType({
 
 
 def uses_tool_id(func: int) -> bool:
-    """工具功能码区间中的请求均回显 40905，包括未知功能码的拒绝应答。"""
+    """工具功能码区间中的请求均回显 40905，包括自动基准的 3 和未知功能码的拒绝应答。"""
     return 90 <= func <= 131 or 150 <= func <= 156

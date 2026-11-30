@@ -448,6 +448,12 @@ class Application:
         if baseline is not None:
             baseline.end('主程序停止')
             baseline.thread.join(timeout=self.config.capture_timeout_s + 2)
+        abort_auto = getattr(self.events, "abort_auto_baseline", None)
+        if abort_auto is not None:
+            try:
+                abort_auto("主程序停止，PLC 初始化或急停时会话中断")
+            except Exception:
+                logger.exception("自动建立中断记录失败")
         abort_depthcal = getattr(self.events, "abort_depthcal", None)
         if abort_depthcal is not None:
             abort_depthcal("主程序停止，PLC 初始化或急停时会话中断")

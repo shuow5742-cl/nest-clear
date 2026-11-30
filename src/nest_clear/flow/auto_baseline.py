@@ -1,0 +1,348 @@
+"""PLC 100/110/130 + 40905=3, with one sampled position per request."""
+
+from collections import deque
+import csv
+from dataclasses import asdict
+import json
+import logging
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+from autoweaver.motion_policy.nodes.node import Status
+
+from nest_clear.baseline.auto_capture import FocusCapture, archive_images, publish_images
+from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, fit_peak
+from nest_clear.baseline.session import persist_baseline, refresh_existing
+from nest_clear.guard import diagnostic
+from nest_clear.paths import live_image_file
+from nest_clear.preview.control import close_previews_for
+from nest_clear.tooltip import ToolTipBaseline, ViewCalib
+from nest_clear.tooltip.factory import detector_identity
+from nest_clear.tooltip.store import load_tools
+from .calibration import change_mode
+from .modes import Mode
+from .sampling import DeviceSampling
+
+logger = logging.getLogger(__name__)
+
+CODES = (100, 110, 130)
+STAGES = {'prepare': '准备', 'z_center': 'Z 居中', 'scan_y': '扫Y', 'scan_x': '扫X',
+          'verify': '验证', 'jacobian': '测雅可比', 'wait_confirm': '等待 PLC 130 确认',
+          'confirm': '130 原地复测', 'saved': '已保存', 'failed': '失败'}
+TRACE_COLUMNS = ['task_id', 'stage', 'round', 'step', 'target_x', 'target_y', 'target_z',
+                 'actual_x', 'actual_y', 'actual_z', 'wait_s', 'arrival', 'window', *(
+                     f'{name}_{key}' for name in VIEWS for key in ('focus', 'edge', 'u', 'v', 'detected',
+                                                                    'identified_frames', 'measured_frames', 'reason'))]
+
+
+def handles_auto(bb):
+    mode = bb.read('mode')
+    return mode == Mode.AUTO_BASELINE or (mode in (Mode.IDLE, Mode.BASELINE)
+           and bb.read('request_func') in CODES and bb.read('plc_tool_id') == 3)
+
+
+class AutoSession:
+    def __init__(self, ctx, tool, task):
+        self.ctx = ctx
+        self.tool = tool
+        self.started = time.monotonic()
+        stamp = ctx.events.clock()
+        self.key = f'{stamp:%H%M%S_%f}_tool{tool or 0}_task{task}'
+        run = getattr(ctx.events, 'run_directory', None) or ctx.events.directory
+        self.directory = Path(run) / 'baseline' / self.key
+        self.cfg = ctx.config.tool_calibration.auto_baseline
+        self.search = AutoSearch(self.cfg, ctx.config.travel)
+        self.capture = None
+        self.abort_requested = False
+        self.confirmation = None
+        self.saved_path = None
+        self.latest = None
+
+    def event(self, event, **fields):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        row = {'event': event, 'wall': self.ctx.events.clock().isoformat(), **fields}
+        with (self.directory / 'events.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+
+    def trace(self, task, stage, target, sample, arrival):
+        s = self.search
+        row = [task, stage, s.round, s.moves, *(target or (None,) * 3), *sample.xyz,
+               arrival['wait_s'], arrival['status'], json.dumps(arrival['window'])]
+        for name in VIEWS:
+            v = sample.views[name]
+            row.extend([v['focus'], v['edge'], *(v['uv'] or (None, None)), v['uv'] is not None,
+                        v['identified_frames'], v['measured_frames'], '；'.join(v['reasons'])])
+        path = self.directory / 'auto_trace.csv'
+        new = not path.exists()
+        with path.open('a', newline='', encoding='utf-8') as stream:
+            writer = csv.writer(stream)
+            if new:
+                writer.writerow(TRACE_COLUMNS)
+            writer.writerow(row)
+
+    def state(self, phase=None, message='', *, active=True, **details):
+        s = self.search
+        phase = phase or s.stage
+        stage = STAGES[phase]
+        if phase in ('scan_x', 'scan_y', 'verify') and s.round:
+            stage = f'第 {s.round} 轮 {stage}'
+        best = s.best
+        current = self.latest if phase == 'failed' else best or self.latest
+        scans = s.scans
+        curves = {name: sorted(points) for name, points in s.curves.items()}
+        curve_peaks = {}
+        for name, points in curves.items():
+            fit, _ = fit_peak(points, self.cfg.fit_points)
+            if fit and fit['value'] > 0:
+                curve_peaks[name] = fit['position']
+        outcome = 'failed' if phase == 'failed' else s.grade
+        self.ctx.events.emit('auto_baseline_state', session=self.key, tool=self.tool, phase=phase, stage=stage,
+                             message=message, active=active, outcome=outcome, saved=bool(self.saved_path),
+                             abort_requested=self.abort_requested, steps=s.moves, rounds=s.round,
+                             max_moves=self.cfg.max_moves, elapsed_s=round(time.monotonic()-self.started, 2),
+                             p0=best.xyz if best else None, jacobian=bool(s.jacobian),
+                             views=current.views if current else {}, ratios=s.ratios(current) if current else {},
+                             curves=curves, scan_axis=('Y' if scans[-1]['view'] == 'front' else 'X') if scans else None,
+                             curve_peaks=curve_peaks, **details)
+
+    def result(self, conclusion, reason=None):
+        s = self.search
+        best = s.best
+        data = {'session': self.key, 'tool': self.tool, 'parameters': asdict(self.cfg),
+                'initial_xyz': s.initial, 'z_probe': getattr(s, 'z_probe', None),
+                'z_travel_mm': s.z_travel_mm, 'xy_origin': s.origin,
+                'scans': s.scans, 'rounds': s.rounds, 'steps': s.moves, 'conclusion': conclusion,
+                'failure_reason': reason, 'grade': s.grade, 'jacobian': s.jacobian,
+                'elapsed_s': round(time.monotonic()-self.started, 2), 'confirmation': self.confirmation,
+                'best': {'p0': best.xyz, 'views': best.views, 'ratios': s.ratios(best)} if best else None,
+                'saved_path': self.saved_path}
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / 'auto_result.json'
+        temp = path.with_suffix('.tmp')
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+        temp.replace(path)
+
+    def request_abort(self):
+        self.abort_requested = True
+        self.state(message='已点击放弃，下一次 PLC 请求将回 131')
+
+
+class AutoBaseline(DeviceSampling):
+    def __init__(self, ctx):
+        super().__init__('对刀基准自动建立')
+        self.ctx = ctx
+        self.call = None
+
+    def reply(self, code, target=None):
+        bb = self._blackboard
+        bb.write('reply_func', code, self.name)
+        bb.write('reply_coordinates', {f'calibration{self.session.tool}_xyz': target} if target is not None else {}, self.name)
+        bb.write('reply_tool', self.session.tool, self.name)
+        return Status.SUCCESS
+
+    def finish(self):
+        if self._blackboard.read('mode') == Mode.AUTO_BASELINE:
+            change_mode(self._blackboard, self.ctx, Mode.IDLE, self.name)
+        self._blackboard.write('auto_baseline_session', None, self.name)
+        self.ctx.events.abort_auto_baseline = None
+
+    def interrupted(self, reason):
+        if self.session.saved_path:
+            return
+        try:
+            self.session.result('interrupted', reason)
+            self.session.state('failed', reason, active=False)
+        finally:
+            self.finish()
+
+    def fail(self, exc, *, preserve=False, blocked_manual=False):
+        business = isinstance(exc, AutoBaselineFailed)
+        code = 131 if business else 999
+        reason = str(exc) if business else f'自动建立程序异常：{exc}，请检查设备连接和主程序日志后重试'
+        details = diagnostic(reason, code='AUTO-BASELINE' if business else 'AUTO-BASELINE-ERROR',
+                             where=self.name, hint='查看对刀基准页和自动建立记录。')
+        self._blackboard.write('error', reason, self.name)
+        self._blackboard.write('reply_diagnostic', details, self.name)
+        if not business:
+            logger.error('自动建立 Task_ID=%s：%s', self._blackboard.read('task_id'), exc,
+                         exc_info=(type(exc), exc, exc.__traceback__))
+        try:
+            if not preserve:
+                self.session.result('failed' if business else 'error', reason)
+                self.session.state('failed', reason, active=False, blocked_manual=blocked_manual)
+            else:
+                self.session.event('protocol_error', reason=reason)
+        except Exception:
+            logger.exception('记录自动建立失败')
+            code = 999
+        if not preserve:
+            self.finish()
+        return self.reply(code)
+
+    def on_start(self):
+        bb = self._blackboard
+        mode, func, tool_id, task = (bb.read(k) for k in ('mode', 'request_func', 'plc_tool_id', 'task_id'))
+        session = bb.read('auto_baseline_session', None)
+        starting = session is None
+        self.session = session or AutoSession(self.ctx, {100: 1, 110: 2}.get(func), task)
+        bb.write('auto_baseline_record', self.session, self.name)
+        self.call = None
+        try:
+            self.session.event('request', task_id=task, func=func, pc_tool_id=tool_id)
+            if mode == Mode.BASELINE:
+                return self.fail(AutoBaselineFailed('手动对刀基准进行中，请先结束手动会话后重试'), blocked_manual=True)
+            if tool_id != 3 or (func not in (130, 100 if self.session.tool == 1 else 110)):
+                reason = f'流程中 40905 从 3 变为 {tool_id}' if tool_id is not None and tool_id != 3 else f'当前自动建立会话不允许功能码 {func}'
+                return self.fail(ValueError(reason), preserve=True)
+            self.confirming = func == 130
+            if self.session.abort_requested:
+                raise AutoBaselineFailed('用户放弃，请重新发起自动对刀基准建立')
+            if self.confirming and self.session.search.best is None:
+                raise AutoBaselineFailed('收到 130 时自动建立尚未完成，请先发起 100/110 并等待 111/121')
+            if starting:
+                cfg = self.ctx.config.tool_calibration
+                if not cfg.enabled:
+                    raise AutoBaselineFailed('对刀功能未启用，请检查 tool_calibration.enabled')
+                for name in VIEWS:
+                    live_image_file(self.ctx.events.directory, f'auto_baseline_{name}').unlink(missing_ok=True)
+                self.session.capture = FocusCapture(cfg.detection, self.session.cfg)
+                bb.write('auto_baseline_session', self.session, self.name)
+                self.ctx.events.abort_auto_baseline = self.interrupted
+                close_previews_for(self.ctx.events, VIEWS, 'plc_request', task, func, mode=mode.value)
+                change_mode(bb, self.ctx, Mode.AUTO_BASELINE, self.name)
+            search = self.session.search
+            self.expected = search.best.xyz if search.best is not None else search.target
+            self.session.state('confirm' if self.confirming else None)
+            self.arrival_started = time.monotonic()
+            self.next_read = self.arrival_started
+            self.samples = deque(maxlen=self.session.cfg.arrival_samples)
+            self.arrival = None
+            self.start_call('plc', {'operation': 'actual'}, 'auto_actual')
+            return Status.RUNNING
+        except Exception as exc:
+            return self.fail(exc)
+
+    def wait_for_position(self):
+        cfg = self.session.cfg
+        if self.call:
+            status = self.tick_call()
+            if status == Status.RUNNING:
+                return
+            if status == Status.FAILURE:
+                raise RuntimeError('读 PLC 实时坐标失败：' + str(self._blackboard.read('error')))
+            now = time.monotonic()
+            point = tuple(map(float, self._blackboard.read('auto_actual')))
+            if len(point) != 3 or not all(map(math.isfinite, point)):
+                raise ValueError('PLC 实时坐标无效')
+            self.samples.append((now, point))
+            self.next_read = now + cfg.arrival_window_s / (cfg.arrival_samples - 1)
+            values = [sample for _, sample in self.samples]
+            stable = len(values) >= cfg.arrival_samples and all(
+                max(axis) - min(axis) <= cfg.arrival_jitter_mm for axis in zip(*values))
+            arrived = self.expected is None or all(
+                max(abs(value - target) for value in axis) <= cfg.arrival_tol_mm + 1e-8
+                for axis, target in zip(zip(*values), self.expected))
+            if (stable and arrived) or now - self.arrival_started >= cfg.arrival_timeout_s:
+                xyz = tuple(float(v) for v in np.mean(values, axis=0))
+                window = [[round(t - self.arrival_started, 4), *p] for t, p in self.samples]
+                self.arrival = {'wait_s': round(now-self.arrival_started, 4), 'status': 'ok' if stable and arrived else 'timeout',
+                                'window': window, 'target': self.expected, 'actual': xyz, 'stable': stable}
+                task = self._blackboard.read('task_id')
+                self.ctx.events.emit('auto_baseline_arrival', task_id=task, **self.arrival)
+                self.session.search.check_position(xyz)
+                self.start_call('calib_camera', {'stage': 'baseline_auto', 'task_id': task, 'actual': xyz,
+                    'target': self.expected, 'frames_per_view': cfg.frames_per_view, 'capture_after': time.monotonic(),
+                    'camera_settings': self.confirming}, 'auto_images')
+        elif time.monotonic() >= self.next_read:
+            self.start_call('plc', {'operation': 'actual'}, 'auto_actual')
+
+    def confirm(self, sample, images):
+        session, search = self.session, self.session.search
+        tolerance = session.cfg.confirm_tol_px
+        pixels = {name: (math.dist(sample.views[name]['uv'], search.best.views[name]['uv'])
+                         if sample.views[name]['uv'] is not None else None) for name in VIEWS}
+        threshold = session.cfg.pass_ratio if search.grade == 'pass' else session.cfg.fallback_ratio
+        session.confirmation = {'actual': sample.xyz, 'views': sample.views, 'pixel_delta': pixels,
+                                'ratios': search.ratios(sample), 'threshold': threshold}
+        archive_images(session.directory, images, 'confirm')
+        if not search.at_position(sample, search.best.xyz):
+            raise AutoBaselineFailed('130 复测时工具已偏离最佳点，请检查 PLC 是否保持原位后重新建立')
+        if any(d is None or d > tolerance for d in pixels.values()):
+            raise AutoBaselineFailed(f'130 复测针尖未识别或像素偏差超过 {tolerance:g}px，请保持在最佳点并重新建立')
+        if not search.accepted(sample, threshold):
+            raise AutoBaselineFailed('130 复测清晰度未达标，请检查两路镜头和工具是否稳定后重新建立')
+        cfg = self.ctx.config
+        tool = session.tool
+        directory = Path(cfg.tool_calibration.directory)
+        calibration = Path(self.ctx.calibration_path or cfg.vision.calibration)
+        offset = load_tools(directory / 'tools.yaml')['tools'][f'tool{tool}']['offset_xyz']
+        ratios = search.ratios(search.best)
+        views = [ViewCalib(n, search.best.views[n]['uv'], search.jacobian[n]['matrix'],
+                           edge_width_px=float(search.best.views[n]['edge']), focus_percent=100*ratios[n],
+                           focus_peak=search.peaks[n]['value'], peak_confirmed=True) for n in VIEWS]
+        stamp = self.ctx.events.clock().isoformat()
+        baseline = ToolTipBaseline(f'tool{tool}', search.best.xyz, views, offset, stamp,
+                                   'PLC 自动建立（双路焦点交会）', False, jacobian_measured_at=stamp,
+                                   jacobian_session=session.key, detector={n: detector_identity(cfg.tool_calibration.detection[n])
+                                                                         for n in VIEWS},
+                                   baseline_rule='auto_focus_intersection_v1', focus_criteria=asdict(session.cfg))
+        path, _ = persist_baseline(baseline, tool, directory, calibration, getattr(images, 'camera_settings', None))
+        session.saved_path = str(path)
+        session.result('saved')
+        self.ctx.events.emit('baseline_saved', tool=tool, path=str(path), p0=baseline.p0, offset_xyz=list(offset),
+                             detector=baseline.detector, task_id=self._blackboard.read('task_id'))
+        refresh_existing(self.ctx)
+        session.state('saved', active=False)
+        self.finish()
+        return self.reply(130)
+
+    def process_capture(self):
+        bb = self._blackboard
+        session, search = self.session, self.session.search
+        images = bb.read('auto_images')
+        bb.write('auto_images', None, self.name)
+        sample = session.capture.measure(images, self.arrival['actual'])
+        session.latest = sample
+        stage = 'confirm' if self.confirming else search.stage
+        session.trace(bb.read('task_id'), stage, self.expected, sample, self.arrival)
+        try:
+            if self.confirming:
+                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True)
+                return self.confirm(sample, images)
+            if search.best is not None:
+                if not search.at_position(sample, search.best.xyz):
+                    raise AutoBaselineFailed('工具已偏离最佳点，请重新建立对刀基准')
+                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True)
+                return self.reply(111 if session.tool == 1 else 121)
+            target = search.step(sample)
+        except AutoBaselineFailed:
+            publish_images(self.ctx.events.directory, images, sample, search)
+            raise
+        publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None)
+        session.state()
+        if target is not None:
+            return self.reply(100 if session.tool == 1 else 110, target)
+        archive_images(session.directory, images, 'best')
+        session.result('wait_confirm')
+        return self.reply(111 if session.tool == 1 else 121)
+
+    def on_running(self):
+        try:
+            if self.arrival is None:
+                self.wait_for_position()
+                return Status.RUNNING
+            status = self.tick_call()
+            if status == Status.RUNNING:
+                return status
+            if status == Status.FAILURE:
+                reason = '双路采图失败：' + str(self._blackboard.read('error'))
+                view = dict(uv=None, edge=None, focus=None, identified_frames=0, measured_frames=0, reasons=[reason])
+                sample = Sample(self.arrival['actual'], {name: view for name in VIEWS})
+                stage = 'confirm' if self.confirming else self.session.search.stage
+                self.session.trace(self._blackboard.read('task_id'), stage, self.expected, sample, self.arrival)
+                raise RuntimeError(reason)
+            return self.process_capture()
+        except Exception as exc:
+            return self.fail(exc)

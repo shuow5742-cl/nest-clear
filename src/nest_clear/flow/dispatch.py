@@ -10,6 +10,7 @@ from autoweaver.motion_policy.nodes.node import TreeNode
 from .camera_calibration import camera_branch, finish
 from .tool_offset import ToolOffset, finish as finish_tooloffset
 from .pick_accuracy import PickAccuracy, finish as finish_pickaccuracy
+from .auto_baseline import AutoBaseline, handles_auto
 from .calibration import finish_branch, change_tool_branch
 from .depth_calibration import DepthCalibration, DEPTH_CODES
 from .context import FlowContext
@@ -111,8 +112,10 @@ class CheckToolID(Instant):
             expected = {Mode.TOOL_OFFSET: 1, Mode.CALIBRATING_1: 2, Mode.CALIBRATING_2: 2}.get(mode)
             page = "tooltip_state" if mode in (Mode.CALIBRATING_1, Mode.CALIBRATING_2) else ("tooloffset_state" if func == 90 or tool_id == 1 or mode == Mode.TOOL_OFFSET else "tooltip_state")
             tool = session["tool"] if session else {100: 1, 110: 2}.get(func)
-        if tool_id not in (1, 2):
-            reason = f"40905={tool_id} 非法，必须为 1 或 2"
+        valid_ids = (1, 2, 3) if func in (100, 110, 130) else (1, 2)
+        if tool_id not in valid_ids:
+            choices = "1、2 或 3" if 3 in valid_ids else "1 或 2"
+            reason = f"40905={tool_id} 非法，必须为 {choices}"
         elif expected is not None and tool_id != expected:
             reason = f"流程中 40905 从 {expected} 变为 {tool_id}"
         elif func == 90 and tool_id != 1:
@@ -138,6 +141,11 @@ def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = Non
                   or bb.read("request_func") in DEPTH_CODES),
         DepthCalibration(ctx),
     ], name="下针深度标定分发")]
+    if branches is None:
+        nodes.insert(0, Sequence([
+            Predicate("对刀基准自动建立请求", handles_auto),
+            Fallback([AutoBaseline(ctx), PrepareError(ctx.events)], name="自动建立或 999"),
+        ], name="对刀基准自动建立分发"))
     for code, (allowed, factory) in entries.items():
         match = Predicate(f"功能码 == {code}", lambda bb, code=code: bb.read("request_func") == code)
         steps = [factory(ctx)]
