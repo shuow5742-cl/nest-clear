@@ -1,14 +1,15 @@
 #!/usr/bin/python3
-"""本地针尖标注工具。"""
+"""本地针尖与标准尖标注工具。"""
 import argparse
 import sys
 import tkinter as tk
 from tkinter import ttk, messagebox, font
 from pathlib import Path
-from PIL import Image, ImageTk
-from core import load, save, paths
+from PIL import Image, ImageDraw, ImageTk
+from core import CONE, derive_cone, load, save, paths
 
-COLORS = {1: '#ef4444', 2: '#22c55e', 3: '#3b82f6'}
+CLASSES = {1: '黑胶', 2: '针身', 3: '针尖', CONE: '标准尖'}
+COLORS = {1: '#ef4444', 2: '#22c55e', 3: '#3b82f6', CONE: '#a78bfa'}
 
 class App:
     def __init__(self, root, directory):
@@ -17,9 +18,10 @@ class App:
         if not self.files: raise ValueError('目录中没有 PNG 图片')
         self.directory = Path(directory); self.index = 0; self.doc = None; self.dirty = False
         self.zoom = 1.; self.ox = self.oy = 0; self.pan = None; self.stroke = []; self.poly = []; self.result = {}
+        self.cone = {}; self.manual_field = 'manual'
         self.cls = tk.IntVar(value=1); self.tool = tk.StringVar(value='brush'); self.size = tk.IntVar(value=8)
         self.alpha = tk.IntVar(value=45); self.visible = tk.BooleanVar(value=True); self.threshold = tk.IntVar(value=127); self.enabled = tk.BooleanVar(value=False)
-        root.title('针尖标注工具'); root.geometry('1400x850')
+        root.title('针尖与标准尖标注工具'); root.geometry('1400x850')
         families = set(font.families(root))
         for name in ('Noto Sans CJK SC', 'WenQuanYi Zen Hei', 'Microsoft YaHei', 'SimHei'):
             if name in families:
@@ -32,8 +34,12 @@ class App:
         ttk.Button(side, text='复制上一张标注到本张', command=self.copy_previous).pack(fill='x', padx=5, pady=5)
         right = ttk.Frame(main); right.pack(side='left', fill='both', expand=True)
         bar = ttk.Frame(right); bar.pack(fill='x')
-        for text, value in [('黑胶 (1)', 1), ('针身 (2)', 2), ('针尖 (3)', 3)]: ttk.Radiobutton(bar, text=text, variable=self.cls, value=value).pack(side='left')
-        for text, value in [('画笔 B', 'brush'), ('橡皮 E', 'erase'), ('多边形 P', 'polygon'), ('人工点 T', 'manual')]: ttk.Radiobutton(bar, text=text, variable=self.tool, value=value, command=self.cancel_polygon).pack(side='left')
+        for value, name in CLASSES.items():
+            ttk.Radiobutton(bar, text=f'{name} ({value})', variable=self.cls, value=value,
+                            command=lambda v=value: self.set_class(v)).pack(side='left')
+        for text, value in [('画笔 B', 'brush'), ('橡皮 E', 'erase'), ('多边形 P', 'polygon'), ('人工点 T / Shift+T', 'manual')]:
+            ttk.Radiobutton(bar, text=text, variable=self.tool, value=value,
+                            command=lambda v=value: self.set_tool(v)).pack(side='left')
         ttk.Button(bar, text='清除人工点', command=self.clear_manual).pack(side='left')
         ttk.Button(bar, text='清除当前类别', command=self.clear_class).pack(side='left')
         ttk.Button(bar, text='清除本张全部', command=self.clear_all).pack(side='left')
@@ -55,7 +61,8 @@ class App:
             self.canvas.bind(f'<ButtonPress-{b}>', self.pan_start); self.canvas.bind(f'<B{b}-Motion>', self.pan_move)
         self.canvas.bind('<Motion>', self.motion)
         for key, val in [('b','brush'), ('e','erase'), ('p','polygon'), ('t','manual')]: root.bind(key, lambda e, v=val: self.set_tool(v))
-        for i in (1, 2, 3): root.bind(str(i), lambda e, n=i: self.cls.set(n))
+        root.bind('<Shift-T>', lambda e: self.set_tool('manual', force_cone=True))
+        for i in CLASSES: root.bind(str(i), lambda e, n=i: self.set_class(n))
         root.bind('h', lambda e: (self.visible.set(not self.visible.get()), self.render()))
         root.bind('[', lambda e: self.size.set(max(1, self.size.get()-1))); root.bind(']', lambda e: self.size.set(min(60, self.size.get()+1)))
         root.bind('<Control-z>', lambda e: self.history(False)); root.bind('<Control-y>', lambda e: self.history(True)); root.bind('<Control-s>', lambda e: self.save(force=True))
@@ -92,9 +99,10 @@ class App:
         if self.index == 0: messagebox.showinfo('提示', '没有上一张图片'); return
         previous = load(self.files[self.index-1])
         if previous.labels.size != self.doc.labels.size: messagebox.showerror('无法复制', '图片尺寸不同'); return
-        self.doc.undo_stack.append(self.doc.labels.copy()); self.doc.undo_stack = self.doc.undo_stack[-30:]; self.doc.redo_stack.clear()
-        self.doc.labels = previous.labels.copy(); self.doc.manual = previous.manual; self.dirty = True; self.derive(); self.render()
-    def derive(self): self.result = self.doc.derive()
+        self.doc.copy_annotations(previous); self.dirty = True; self.derive(); self.render()
+    def derive(self):
+        self.result = self.doc.derive()
+        self.cone = derive_cone(self.doc.labels)
     def fit(self):
         if not self.doc: return
         w, h = self.doc.image.size; cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -111,19 +119,62 @@ class App:
             if self.visible.get():
                 labels = self.doc.labels.crop(box)
                 for v, color in COLORS.items():
-                    mask = labels.point(lambda p, v=v: int(self.alpha.get()*2.55) if p == v else 0)
+                    mask = labels.point(lambda p, v=v: round(self.alpha.get()*255/100) if p == v else 0)
                     img.paste(color, mask=mask)
             img = img.resize((max(1, round((x1-x0)*z)), max(1, round((y1-y0)*z))), Image.Resampling.NEAREST)
             self.photo = ImageTk.PhotoImage(img); self.canvas.create_image(self.ox+x0*z, self.oy+y0*z, image=self.photo, anchor='nw')
-        if self.result.get('status') == 'ok':
+        show_guides = self.visible.get() and self.alpha.get() > 0
+        if show_guides and self.result.get('status') == 'ok':
             axis = self.result['axis']; x,y = axis['point']; dx,dy = axis['direction']; length = max(w,h)*2
             self.canvas.create_line(self.ox+(x-dx*length)*z, self.oy+(y-dy*length)*z, self.ox+(x+dx*length)*z, self.oy+(y+dy*length)*z, fill='yellow', dash=(5,4))
             self.marker(self.result['farthest_tip'], 'cyan', False); self.marker(self.result['tool_tip'], 'yellow', True)
-        if self.doc.manual: self.marker(self.doc.manual, '#ff80ff', True)
+        if show_guides:
+            if self.doc.manual: self.marker(self.doc.manual, '#ff80ff', True)
+            if self.cone.get('status') == 'ok' or self.doc.cone_manual:
+                self.draw_cone_guides(cw, ch)
         if self.poly:
             coords = [v for x,y in self.poly for v in (self.ox+x*z, self.oy+y*z)]
             if len(coords) >= 4: self.canvas.create_line(*coords, fill='white', width=2)
         self.motion_status(None)
+    def draw_cone_guides(self, width, height):
+        overlay = Image.new('RGBA', (width, height))
+        draw = ImageDraw.Draw(overlay)
+        alpha = round(self.alpha.get()*255/100)
+        cyan = (0, 210, 230, alpha)
+        yellow = (255, 238, 0, alpha)
+        orange = (255, 125, 0, alpha)
+        purple = (158, 65, 235, alpha)
+        z = self.zoom
+
+        def screen(point):
+            x, y = point
+            return self.ox+x*z, self.oy+y*z
+
+        if self.cone.get('status') == 'ok':
+            vx, vy = screen(self.cone['vertex'])
+            for name in ('left_side', 'right_side'):
+                side = self.cone[name]
+                y = side['bottom_y']
+                draw.line(((vx, vy), screen((side['slope']*y+side['intercept'], y))),
+                          fill=cyan, width=2)
+            dx, dy = self.cone['axis']['direction']
+            # Limit the dash loop to the portion of the axis on the canvas.
+            end = min(height, self.oy+(self.doc.image.height-1)*z)
+            for y in range(max(0, round(vy)), round(end), 9):
+                y1 = min(y+5, end)
+                draw.line((vx+(y-vy)*dx/dy, y, vx+(y1-vy)*dx/dy, y1), fill=yellow, width=2)
+            draw.ellipse((vx-4, vy-4, vx+4, vy+4), outline=cyan, width=2)
+            x, y = screen(self.cone['tip'])
+            half = max(13, self.cone['platform_width_px']*z/2)
+            draw.line((x+dy*half, y-dx*half, x-dy*half, y+dx*half), fill=orange, width=2)
+            draw.line((x-7, y, x+7, y), fill=orange, width=2)
+            draw.line((x, y-7, x, y+7), fill=orange, width=2)
+        if self.doc.cone_manual:
+            x, y = screen(self.doc.cone_manual)
+            draw.line(((x-10, y), (x, y-10), (x+10, y), (x, y+10), (x-10, y)),
+                      fill=purple, width=2)
+        self.cone_photo = ImageTk.PhotoImage(overlay)
+        self.canvas.create_image(0, 0, image=self.cone_photo, anchor='nw')
     def marker(self, p, color, cross):
         x,y = self.ox+p[0]*self.zoom, self.oy+p[1]*self.zoom
         if cross:
@@ -135,7 +186,16 @@ class App:
             x,y = self.point(e); ix,iy = round(x),round(y)
             if 0 <= ix < self.doc.image.width and 0 <= iy < self.doc.image.height: pointer = f'坐标 ({x:.2f}, {y:.2f}) 灰度 {self.doc.image.getpixel((ix,iy))}  |  '
         r = self.result; tip = r.get('tool_tip')
-        self.status.set(pointer + (f'推导工具尖 ({tip[0]:.2f}, {tip[1]:.2f})' if tip else r.get('status','')) + f'  |  缩放 {self.zoom:.2f}×')
+        needle = f'推导工具尖 ({tip[0]:.2f}, {tip[1]:.2f})' if tip else r.get('status', '')
+        cone = self.cone.get('status', '')
+        if cone == 'ok':
+            x, y = self.cone['tip']
+            cone = (f'推导锥尖 ({x:.2f}, {y:.2f})  半锥角 {self.cone["half_angle_deg"]:.2f}°  '
+                    f'平台宽 {self.cone["platform_width_px"]:.2f}px')
+        target = ''
+        if self.tool.get() == 'manual':
+            target = '  |  人工点 · ' + ('标准尖' if self.manual_field == 'cone_manual' else '针尖')
+        self.status.set(f'{pointer}{needle}  |  {cone}{target}  |  缩放 {self.zoom:.2f}×')
     def motion(self, e): self.motion_status(e)
     def point(self, e): return ((e.x-self.ox)/self.zoom, (e.y-self.oy)/self.zoom)
     def wheel(self, e, direction=None):
@@ -145,7 +205,7 @@ class App:
     def pan_move(self,e): self.ox = self.pan[2]+e.x-self.pan[0]; self.oy = self.pan[3]+e.y-self.pan[1]; self.render()
     def down(self,e):
         p = self.point(e); tool = self.tool.get()
-        if tool == 'manual': self.doc.manual = list(p); self.dirty = True; self.render()
+        if tool == 'manual': setattr(self.doc, self.manual_field, list(p)); self.dirty = True; self.render()
         elif tool == 'polygon': self.poly.append(p); self.render()
         else: self.stroke = [p]
     def move(self,e):
@@ -161,10 +221,18 @@ class App:
             self.doc.polygon(self.poly, self.cls.get(), self.enabled.get()); self.dirty = True; self.derive()
         self.poly = []; self.render()
     def cancel_polygon(self): self.poly = []; self.render()
-    def set_tool(self, tool): self.tool.set(tool); self.cancel_polygon()
-    def clear_manual(self): self.doc.manual = None; self.dirty = True; self.render()
+    def set_class(self, value):
+        self.cls.set(value)
+        self.manual_field = 'cone_manual' if value == CONE else 'manual'
+        self.motion_status(None)
+    def set_tool(self, tool, force_cone=False):
+        self.tool.set(tool)
+        self.manual_field = 'cone_manual' if force_cone or self.cls.get() == CONE else 'manual'
+        self.cancel_polygon()
+    def clear_manual(self):
+        setattr(self.doc, self.manual_field, None); self.dirty = True; self.render()
     def clear_class(self):
-        value = self.cls.get(); name = {1: '黑胶', 2: '针身', 3: '针尖'}[value]
+        value = self.cls.get(); name = CLASSES[value]
         if messagebox.askyesno('确认清除', f'清除本张的{name}标注？', parent=self.root):
             self.doc.clear_class(value); self.dirty = True; self.derive(); self.render()
     def clear_all(self):
@@ -175,7 +243,7 @@ class App:
 
 
 def main():
-    parser = argparse.ArgumentParser(description='本地针尖标注工具'); parser.add_argument('directory', type=Path); args = parser.parse_args()
+    parser = argparse.ArgumentParser(description='本地针尖与标准尖标注工具'); parser.add_argument('directory', type=Path); args = parser.parse_args()
     if not args.directory.is_dir(): parser.error('图片目录不存在')
     root = tk.Tk()
     try: App(root, args.directory)
