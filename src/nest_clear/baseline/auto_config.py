@@ -30,6 +30,7 @@ class AutoBaselineConfig:
     min_clearance_mm: float = 0.5
     dual_gap_tolerance_mm: float = 0.15
     scale_mode_relative_tol: float = 0.03
+    joint_residual_tolerance_px: float = 3.0
     safety_margin_fallback_mm: float = 0.15
     approach_mm: float = 0.3
     convergence_mm: float = 0.02

@@ -40,7 +40,8 @@ TRACE_COLUMNS = ['task_id', 'stage', 'round', 'step', 'target_x', 'target_y', 't
                                                                     'identified_frames', 'measured_frames', 'reason', 'frames')),
                  'front_gap_z_mm', 'side_gap_z_mm', 'front_axis_gap_mm', 'side_axis_gap_mm',
                  'front_gap_mode', 'side_gap_mode', 'gap_difference_mm', 'guard_decision',
-                 'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason', 'prepare_timings']
+                 'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason', 'prepare_timings',
+                 'joint_gap_mm', 'joint_residual_rms_px']
 
 
 @contextmanager
@@ -147,6 +148,7 @@ class AutoSession:
             row.extend([None] * 7)
         row.extend([decision, s.guard_target_z, s.guard_predicted_mm, reason,
                     json.dumps(self.timing_snapshot()) if stage == 'prepare' else None])
+        row.extend([gap.joint_gap_mm, gap.joint_residual_rms_px] if gap else [None, None])
         path = self.directory / 'auto_trace.csv'
         new = not path.exists()
         with path.open('a', newline='', encoding='utf-8') as stream:

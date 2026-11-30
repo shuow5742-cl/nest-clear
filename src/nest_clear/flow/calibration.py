@@ -320,7 +320,7 @@ class CaptureTipFrames(CallWorker):
 
 
 def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
-    """换针对刀前复核底部的标定尖并预测移动后竖直间隙（<1mm 回 999）。"""
+    """换针对刀前复核标定尖，检查当前与移动后的竖直间隙。"""
     ref_error = bb.read("tooltip_ref_error", None)
     if ref_error:
         fail(f"对刀标定尖不可识别：{ref_error}", "检查标定尖是否进入对刀相机视野及背光均匀性。")
@@ -331,11 +331,18 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
     jacobians = {view.name: view.jacobian for view in baseline.views} if baseline is not None else {}
     align_cfg = ctx.config.tool_offset.get("align", {})
     min_gap = float(align_cfg.get("min_gap_mm", 1.0))
-    fallback_um = float(align_cfg.get("fallback_um_per_px", 15.2))
-    from nest_clear.tooloffset.alignment import predict_collision_gap_mm
+    from nest_clear.tooloffset.alignment import AlignConfig, predict_collision_gap_mm
 
-    cur_gap, _ = predict_collision_gap_mm(points, ref_points, jacobians, (0.0, 0.0, 0.0), fallback_um_per_px=fallback_um)
-    pred_gap, _ = predict_collision_gap_mm(points, ref_points, jacobians, move_xyz, fallback_um_per_px=fallback_um)
+    params = {
+        "fallback_um_per_px": float(align_cfg.get("fallback_um_per_px", AlignConfig.fallback_um_per_px)),
+        "joint_residual_tolerance_px": float(align_cfg.get(
+            "joint_residual_tolerance_px", AlignConfig.joint_residual_tolerance_px)),
+    }
+    try:
+        cur_gap, _ = predict_collision_gap_mm(points, ref_points, jacobians, **params)
+        pred_gap, _ = predict_collision_gap_mm(points, ref_points, jacobians, move_xyz, **params)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        fail(str(exc), "检查两路标定尖视野及识别状态。")
     gap = min(cur_gap, pred_gap)
     if gap < min_gap:
         live_session = bb.read("tooltip_session", None)

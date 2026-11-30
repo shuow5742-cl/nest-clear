@@ -12,6 +12,35 @@ from .trident import TridentResult, TridentTipDetector
 JACOBIAN_MODE = '雅可比模式'
 SCALE_MODE = '比例尺模式'
 LATERAL_COLUMN = {'front': 0, 'side': 1}
+DEFAULT_JOINT_RESIDUAL_PX = 3.0
+
+
+def solve_joint_delta(tool_points, ref_points, jacobians):
+    """Solve tip minus cone in module XYZ and return the four-component pixel RMS."""
+    matrices, offsets = [], []
+    for view in LATERAL_COLUMN:
+        j = np.asarray(jacobians[view], dtype=float)
+        tip = np.asarray(tool_points[view], dtype=float)
+        ref = np.asarray(ref_points[view], dtype=float)
+        if j.shape != (2, 3) or not np.isfinite(j).all():
+            raise ValueError('标准尖雅可比必须为有限 2×3 矩阵')
+        if tip.shape != (2,) or ref.shape != (2,) or not (np.isfinite(tip).all() and np.isfinite(ref).all()):
+            raise ValueError('针尖与标准尖像素坐标必须为有限二维坐标')
+        matrices.append(j)
+        offsets.append(tip - ref)
+    matrix, offset = np.vstack(matrices), np.concatenate(offsets)
+    delta, _, rank, _ = np.linalg.lstsq(matrix, offset, rcond=None)
+    if rank < 3:
+        raise ValueError('两路标准尖雅可比无法解算三个模组轴')
+    rms = float(np.linalg.norm(matrix @ delta - offset) / 2)
+    if not np.isfinite(delta).all() or not math.isfinite(rms):
+        raise ValueError('两路标准尖联合间隙无效')
+    return delta, rms
+
+
+def check_joint_residual(rms_px, tolerance_px):
+    if rms_px > tolerance_px:
+        raise ValueError(f'两路间隙不一致（联合像素残差 RMS {rms_px:.3f}px，允许 {tolerance_px:g}px）')
 
 
 @dataclass(frozen=True)

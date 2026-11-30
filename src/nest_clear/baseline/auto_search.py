@@ -174,7 +174,10 @@ class AutoSearch:
         if self.current.clearance is None:
             raise AutoBaselineFailed('缺少本次标准尖采样，请确认两路相机画面')
         try:
-            return self.current.clearance.minimum(self.cfg.dual_gap_tolerance_mm, self.cfg.scale_mode_relative_tol)
+            return self.current.clearance.minimum(
+                self.cfg.dual_gap_tolerance_mm, self.cfg.scale_mode_relative_tol,
+                joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
+            )
         except ValueError as exc:
             raise AutoBaselineFailed(f'{exc}，请检查两路标准尖视野和识别状态') from exc
 
@@ -184,6 +187,26 @@ class AutoSearch:
         self.guard_jacobians = matrices
         if self.current is not None and self.current.clearance is not None:
             self.current = replace(self.current, clearance=self.current.clearance.reproject(self.mm_per_px, matrices))
+
+    def refresh_scan_guard_jacobians(self, previous, axis):
+        """Use a long lateral scan move to refine the short probe's axis response."""
+        current = self.current
+        if not (self.guard_jacobians and current.clearance and previous.detected and current.detected):
+            return
+        delta = np.subtract(current.xyz, previous.xyz)
+        if abs(delta[axis]) < self.cfg.z_probe_mm or max(abs(delta[1 - axis]), abs(delta[2])) > self.cfg.arrival_tol_mm:
+            return
+        matrices = {}
+        for name, saved in self.guard_jacobians.items():
+            matrix = np.array(saved, dtype=float)
+            duv = np.subtract(current.views[name]['uv'], previous.views[name]['uv'])
+            # Use only tool-tip motion, so cone misidentification remains visible in the residual.
+            matrix[:, axis] += (duv - matrix @ delta) / delta[axis]
+            matrices[name] = matrix
+        try:
+            self.set_guard_jacobians(matrices)
+        except ValueError as exc:
+            raise AutoBaselineFailed(str(exc)) from exc
 
     def constrain_z(self, target, *, center=False, clip_upper=False):
         current = self.current
@@ -381,7 +404,10 @@ class AutoSearch:
         for value in np.linspace(lo, hi, count + 1):
             if skip is not None and abs(value - skip) < 1e-9:
                 continue
-            sample = yield from self.move(axis_point(anchor, axis, value))
+            previous = self.current
+            yield from self.move(axis_point(anchor, axis, value))
+            self.refresh_scan_guard_jacobians(previous, axis)
+            sample = self.current
             rows.append(sample)
             for name in VIEWS:
                 focus = sample.views[name]['focus']

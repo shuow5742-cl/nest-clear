@@ -766,9 +766,11 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     offset = (0.25, -0.15, 0.0)
     cameras = {}
     for name, uv, jac in (("front", (140.0, 180.0), j_front), ("side", (410.0, 220.0), j_side)):
+        # 两路图像原点不同，标准尖在模组坐标中同为 P0 的 Z+9 mm。
+        ref_uv = [uv[0], uv[1] + 180.0]
         cam = CalibCamera(
             name,
-            {"backend": "mock", "target_uv": list(uv), "p0": p0, "jacobian": jac, "tip_offset": offset, "ref_tip_uv": [320, 400]},
+            {"backend": "mock", "target_uv": list(uv), "p0": p0, "jacobian": jac, "tip_offset": offset, "ref_tip_uv": ref_uv},
             lambda: bb.read("actual"),
         )
         cam.open()

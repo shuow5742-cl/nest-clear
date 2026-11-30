@@ -33,6 +33,25 @@ from nest_clear.vision.geometry import Calibration
 from sim.fake_plc import FakePLC
 
 
+def test_joint_collision_gap_with_tilted_cameras():
+    jacobians = {
+        'front': np.array([[75., -2., 1.], [3., 12., -75.]]),
+        'side': np.array([[1., 75., 2.], [10., -2., -75.]]),
+    }
+    ref = {view: np.array([320., 395.]) for view in jacobians}
+    tip = {view: ref[view] + j @ [0., 0., 2.] for view, j in jacobians.items()}
+    gap, per_view = predict_collision_gap_mm(tip, ref, jacobians, (0., 1.5, 0.))
+    assert gap == pytest.approx(2.)
+    assert abs(per_view['front'] - gap) > .2
+    moved = {view: tip[view] + j @ [1.5, 1.5, 0.] for view, j in jacobians.items()}
+    assert predict_collision_gap_mm(moved, ref, jacobians)[0] == pytest.approx(2.)
+    assert predict_collision_gap_mm(moved, ref, jacobians, (0., 0., -1.5))[0] == pytest.approx(.5)
+
+    bad_ref = {**ref, 'front': ref['front'] + [0., 10.]}
+    with pytest.raises(ValueError, match='联合像素残差'):
+        predict_collision_gap_mm(moved, bad_ref, jacobians)
+
+
 def _render_backlit_scene(
     tool_tip_uv: tuple[float, float],
     ref_tip_uv: tuple[float, float] | None,

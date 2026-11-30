@@ -29,7 +29,8 @@ from nest_clear.flow.modes import Mode
 from nest_clear.record.events import EventRecorder
 from nest_clear.tooltip.store import load_baseline
 from nest_clear.tooloffset.commands import send
-from nest_clear.tooltip.ref_cone_gap import JACOBIAN_MODE, SCALE_MODE
+from nest_clear.tooltip.ref_cone import RefConeResult
+from nest_clear.tooltip.ref_cone_gap import SCALE_MODE
 from nest_clear.workers.calib_camera import CalibCameraWorker, CaptureImages
 from nest_clear.workers.plc import PlcWorker
 
@@ -471,7 +472,7 @@ def test_dual_gap_tolerance_at_next_wire_target(plc_loop, shift, expected):
         assert .15 < events.status.data['auto_baseline']['cone_clearance']['difference_mm'] < .35
 
 
-def test_field_scale_clearance_and_jacobian_tolerance():
+def test_field_scale_clearance_tolerance():
     visual = view_settings()
     front_px, side_px = 3.888 / .0135, 3.570 / .0135
     front = front_px * visual['main_um_per_px'] / 1000
@@ -490,8 +491,47 @@ def test_field_scale_clearance_and_jacobian_tolerance():
     for gaps in ((front + .4, side), (front, side + .4)):
         with pytest.raises(AutoBaselineFailed, match='两路间隙不一致'):
             check(*gaps, SCALE_MODE)
-    with pytest.raises(AutoBaselineFailed, match='允许 0.15mm'):
-        check(side + .25, side, JACOBIAN_MODE)
+
+
+def test_joint_gap_at_field_y_scan_landing():
+    # 034904_214992_tool1_task1, tasks 6 and 7. The initial matrix is
+    # fitted from task 1 and the Z/X/Y probe observations (tasks 2–4).
+    matrices = {
+        'front': [[-73.932393, 5.230418, 1.826214], [1.941286, .741172, -79.112297]],
+        'side': [[-.083044, -75.887147, 1.516930], [-.373922, .177091, -74.160350]],
+    }
+    positions = [(-10.794883, 222.959284, -34.069019), (-10.794950, 221.453344, -34.069019)]
+    tips = [((956.915300, 539.921448), (811.676889, 577.782898)),
+            ((958.653306, 529.960266), (921.500101, 577.574280))]
+    cones = [((962.273384, 812.996944), (806.940846, 828.916856)),
+             ((962.199561, 812.992758), (806.942034, 828.922668))]
+
+    def sample(step, front_cone_error=0):
+        gaps = {}
+        views = {}
+        for name, tip, (u, v) in zip(VIEWS, tips[step], cones[step]):
+            cone = RefConeResult(ok=True, point_uv=(u, v + (front_cone_error if name == 'front' else 0)),
+                                 axis_direction=(0., -1.), gap_resolvable=True)
+            gaps[name] = ConeGap(None, cone=cone, tip_uv=tip)
+            views[name] = {'uv': tip}
+        clearance = ConeClearance(**gaps).reproject(search.mm_per_px, search.guard_jacobians)
+        return Sample(positions[step], views, clearance)
+
+    search = AutoSearch(AutoBaselineConfig(), TRAVEL)
+    search.set_guard_jacobians(matrices)
+    previous = search.current = sample(0)
+    before = search.cone_gap()
+    search.current = sample(1)
+    with pytest.raises(AutoBaselineFailed, match='联合像素残差'):
+        search.cone_gap()
+    search.refresh_scan_guard_jacobians(previous, axis=1)
+    assert search.cone_gap() == pytest.approx(before, abs=.02)
+    assert search.current.clearance.difference_mm > .15
+    assert search.current.clearance.joint_residual_rms_px < 3
+
+    search.current = sample(1, front_cone_error=10)
+    with pytest.raises(AutoBaselineFailed, match='联合像素残差'):
+        search.cone_gap()
 
 
 def test_dual_gap_tolerance_defaults_and_legacy_config():
@@ -499,6 +539,7 @@ def test_dual_gap_tolerance_defaults_and_legacy_config():
     assert AutoBaselineConfig.parse({}).scale_mode_relative_tol == .03
     assert AutoBaselineConfig.parse({'dual_gap_tolerance_mm': .12}).dual_gap_tolerance_mm == .12
     assert AutoBaselineConfig.parse({'cone_agreement_mm': .05}).dual_gap_tolerance_mm == .05
+    assert AutoBaselineConfig.parse({'joint_residual_tolerance_px': 2}).joint_residual_tolerance_px == 2
 
 
 def test_xy_guard_uses_first_plc_read_even_when_window_moves(plc_loop):

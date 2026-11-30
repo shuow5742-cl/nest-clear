@@ -7,7 +7,8 @@ import numpy as np
 
 from nest_clear.tooltip.ref_cone import RefConeDetector, RefConeResult
 from nest_clear.tooltip.ref_cone_gap import (
-    JACOBIAN_MODE, SCALE_MODE, measure_gap_uv, vertical_scale_from_dv_dz,
+    DEFAULT_JOINT_RESIDUAL_PX, JACOBIAN_MODE, SCALE_MODE, check_joint_residual,
+    measure_gap_uv, solve_joint_delta, vertical_scale_from_dv_dz,
 )
 
 
@@ -25,6 +26,26 @@ class ConeGap:
 class ConeClearance:
     front: ConeGap
     side: ConeGap
+    joint_gap_mm: float | None = None
+    joint_residual_rms_px: float | None = None
+    joint_error: str = ''
+
+    @classmethod
+    def from_views(cls, gaps, jacobians):
+        if all(jacobians.get(name) is not None for name in gaps) and all(
+            gap.cone is not None and gap.cone.ok and gap.cone.gap_resolvable
+            and gap.tip_uv is not None for gap in gaps.values()
+        ):
+            try:
+                delta, rms = solve_joint_delta(
+                    {name: gap.tip_uv for name, gap in gaps.items()},
+                    {name: gap.cone.point_uv for name, gap in gaps.items()},
+                    jacobians,
+                )
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                return cls(**gaps, joint_error=str(exc))
+            return cls(**gaps, joint_gap_mm=float(delta[2]), joint_residual_rms_px=rms)
+        return cls(**gaps)
 
     @property
     def difference_mm(self):
@@ -40,13 +61,19 @@ class ConeClearance:
         return {**asdict(self), 'mode': self.mode, 'difference_mm': self.difference_mm}
 
     def reproject(self, mm_per_px, jacobians):
-        return ConeClearance(**{
+        return self.from_views({
             name: _project(gap.cone, gap.tip_uv, mm_per_px[name], name, jacobians.get(name))
             if gap.cone is not None else gap
             for name, gap in (('front', self.front), ('side', self.side))
-        })
+        }, jacobians)
 
-    def minimum(self, tolerance_mm, scale_mode_relative_tol=0.):
+    def minimum(self, tolerance_mm, scale_mode_relative_tol=0., *,
+                joint_residual_tolerance_px=DEFAULT_JOINT_RESIDUAL_PX):
+        if self.joint_error:
+            raise ValueError(self.joint_error)
+        if self.joint_gap_mm is not None:
+            check_joint_residual(self.joint_residual_rms_px, joint_residual_tolerance_px)
+            return self.joint_gap_mm
         delta = self.difference_mm
         if delta is None:
             missing = [f'{label}：{gap.reason or "无标准尖间隙"}' for label, gap in
@@ -54,8 +81,9 @@ class ConeClearance:
                        if gap.mm is None or not math.isfinite(gap.mm)]
             raise ValueError('；'.join(missing))
         gap_mm = min(self.front.mm, self.side.mm)
-        if self.mode == SCALE_MODE:
-            tolerance_mm += scale_mode_relative_tol * max(0., gap_mm)
+        if self.mode == JACOBIAN_MODE:
+            raise ValueError('缺少两路标准尖联合间隙')
+        tolerance_mm += scale_mode_relative_tol * max(0., gap_mm)
         if delta > tolerance_mm + 1e-9:
             raise ValueError(f'两路间隙不一致（标准尖间隙相差 {delta:.3f}mm，允许 {tolerance_mm:g}mm）')
         return gap_mm
@@ -132,4 +160,4 @@ def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None) -> ConeC
                 reason=f'未识别到可靠针尖（识别成功 {identified}/{total_frames} 帧，要求至少 {minimum}/{total_frames} 帧）',
             )
         gaps[name] = gap
-    return ConeClearance(**gaps)
+    return ConeClearance.from_views(gaps, jacobians or {})
