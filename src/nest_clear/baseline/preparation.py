@@ -333,6 +333,7 @@ class Preparation:
         self.enabled = {'front': False, 'side': False}
         self.state = {name: {'on': False} for name in self.enabled}
         self.stops = {}; self.threads = {}; self.retained = set(); self.retest = {n: threading.Event() for n in self.enabled}
+        self._auto_reuse_stops = set()
         self.lock = threading.RLock()
         self.busy = False
         self.assignment_thread = None
@@ -540,7 +541,11 @@ class Preparation:
                     if item.seq > self.after_seq and item.captured_mono >= self.after_time:
                         self.after_seq = item.seq
                         return item.frame
+        preview_ready = False
         try:
+            release = getattr(self.worker, 'release_preview', None)
+            if release:
+                release(name)
             camera.open()
             self.events.emit('tooltip_preview_open', camera=name)
             path = camera.config.get('settings_path', 'config/calibration/tooltip_cameras.yaml')
@@ -558,6 +563,7 @@ class Preparation:
                 self.retest[name].set()
             while not stop.is_set():
                 if self.retest[name].is_set():
+                    preview_ready = False
                     with self.lock:
                         self.state[name]['exposure_busy'] = True
                         self.retest[name].clear()
@@ -660,11 +666,14 @@ class Preparation:
                     if stop.is_set():
                         self.exposure_reply(name, request.get('_seq'), 'error', '预览已关闭')
                     else:
+                        preview_ready = False
                         self._change_exposure(name, camera, stream, request, path, device, stop)
                 if not stop.is_set():
                     self._capture_frame(camera, stream, stop)
+                    preview_ready = True
         except Exception as exc:
             if not stop.is_set():
+                preview_ready = False
                 stream.finish(exc)
         finally:
             with self.lock:
@@ -674,7 +683,12 @@ class Preparation:
             if request:
                 self.exposure_reply(name, request.get('_seq'), 'error', '预览已关闭')
             stream.finish()
-            if stop not in self.retained:
+            with self.lock:
+                keep_for_auto = stop in self._auto_reuse_stops and preview_ready and not self._closed
+                self._auto_reuse_stops.discard(stop)
+            if keep_for_auto:
+                self.worker.retain_preview(name)
+            elif stop not in self.retained:
                 camera.close()
 
     def _capture_frame(self, camera, stream, stop, preview=True):
@@ -738,7 +752,13 @@ class Preparation:
                 thread = threading.Thread(target=self._run, args=(camera, stop, previous), daemon=True, name='tooltip-'+camera)
                 self.threads[camera] = thread; thread.start()
             elif not on and camera in self.stops:
-                self.stops[camera].set()
+                stop = self.stops[camera]
+                if (hasattr(self.worker, 'retain_preview') and
+                        (params.get('_retain_for_auto') or
+                         (not params.get('_internal') and getattr(self.events, 'process', None) == 'main'))):
+                    with self.lock:
+                        self._auto_reuse_stops.add(stop)
+                stop.set()
                 if not any(self.enabled.values()) and not params.get('_internal'): self._record_finished()
             self.events.emit('baseline_state', phase='prepare' if self.active else 'idle',
                              message='请调焦后开始对刀基准建立' if self.active else '请开始对刀基准建立')
@@ -815,7 +835,7 @@ class Preparation:
                 tip = detection.point_uv
                 target_uv = self.ui_config.get('main_target_uv') or ((frame.shape[1]-1)/2, (frame.shape[0]-1)/2)
                 delta_uv = [tip[0] - target_uv[0], tip[1] - target_uv[1]] if name == 'front' and tip is not None else None
-                scale = self.ui_config.get('main_um_per_px' if name == 'front' else 'aux_um_per_px', 13.5)
+                scale = self.ui_config.get('main_um_per_px', 12.7) if name == 'front' else self.ui_config.get('aux_um_per_px', 13.5)
                 if self.reset_peak[name].is_set():
                     self.trackers[name].reset(); self.readiness_trackers[name].reset(); self.reset_peak[name].clear()
                     self.history[name] = []
@@ -933,22 +953,29 @@ class Preparation:
             key: self.state[name].get(key) for key in ('tenengrad', 'peak', 'percent', 'edge_width_um', 'edge_width_px', 'peak_edge_width_um')
         } for name in self.enabled})
 
-    def stop_previews(self, cameras):
+    def stop_previews(self, cameras, *, retain_for_auto=False):
         """Synchronously stop selected acquisitions and release their devices."""
         assignment = self.assignment_thread
         if assignment and assignment is not threading.current_thread():
             assignment.join()
         stopped = []
+        threads = []
         for name in cameras:
             if name not in self.enabled:
                 continue
             if self.enabled[name]:
-                self.command('tooltip_preview', {'camera': name, 'on': False, '_internal': True})
+                self.command('tooltip_preview', {'camera': name, 'on': False, '_internal': True,
+                                                 '_retain_for_auto': retain_for_auto})
                 stopped.append(name)
             thread = self.threads.get(name)
             if thread and thread is not threading.current_thread() and thread.ident is not None:
-                thread.join()
+                threads.append(thread)
+        for thread in threads:
+            thread.join()
         return stopped
+
+    def handoff_auto(self, cameras):
+        return self.stop_previews(cameras, retain_for_auto=True)
 
     def handoff(self):
         """Stop acquisition without closing devices; joining occurs on session thread."""

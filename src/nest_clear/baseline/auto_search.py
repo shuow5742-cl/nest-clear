@@ -174,7 +174,7 @@ class AutoSearch:
         if self.current.clearance is None:
             raise AutoBaselineFailed('缺少本次标准尖采样，请确认两路相机画面')
         try:
-            return self.current.clearance.minimum(self.cfg.dual_gap_tolerance_mm)
+            return self.current.clearance.minimum(self.cfg.dual_gap_tolerance_mm, self.cfg.scale_mode_relative_tol)
         except ValueError as exc:
             raise AutoBaselineFailed(f'{exc}，请检查两路标准尖视野和识别状态') from exc
 

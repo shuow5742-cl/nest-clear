@@ -1374,7 +1374,7 @@ class App:
                 held_cameras.append(title)
                 focus_live = hold['values']
                 if name == 'front' and focus_live.get('delta_uv'):
-                    scale = float(cfg_ui.get('main_um_per_px', 13.5)) / 1000
+                    scale = float(cfg_ui.get('main_um_per_px', 12.7)) / 1000
                     dx, dy = (value * scale for value in focus_live['delta_uv'])
                     self.baseline_live.config(text=f'中心偏差（参考）：横向 {dx:+.3f} mm / 竖向 {dy:+.3f} mm',
                                               fg=HOLD_FG)
@@ -1548,7 +1548,7 @@ class App:
             lines.append(f"工具{i}：{display_time(old.get('time'))}　P0 {vector(old.get('p0'), 3)}　补偿 {comp}　{flags}".rstrip())
             lines.append(f"　主/辅 {vector(old.get('pixels',{}).get('front'))} / {vector(old.get('pixels',{}).get('side'))}　{offset_note}".rstrip())
         cfg = data.get('config') or {}; selected_comp = data.get('offset_xyz')
-        lines.append(f"当前所选补偿：{vector(selected_comp, 3)}　主/辅比例：{cfg.get('main_um_per_px',13.5)} / {cfg.get('aux_um_per_px',13.5)} μm/px（11-25 实测）")
+        lines.append(f"当前所选补偿：{vector(selected_comp, 3)}　主/辅比例：{cfg.get('main_um_per_px',12.7)} / {cfg.get('aux_um_per_px',13.5)} μm/px（参考）")
         self.baseline_existing.config(text='\n'.join(lines))
         if phase == 'confirm' and self.baseline_dialog is None: self.baseline_confirm(data)
         elif phase != 'confirm' and self.baseline_dialog is not None: self.baseline_dialog.destroy(); self.baseline_dialog = None

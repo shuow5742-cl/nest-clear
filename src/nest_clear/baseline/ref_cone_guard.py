@@ -46,16 +46,19 @@ class ConeClearance:
             for name, gap in (('front', self.front), ('side', self.side))
         })
 
-    def minimum(self, tolerance_mm):
+    def minimum(self, tolerance_mm, scale_mode_relative_tol=0.):
         delta = self.difference_mm
         if delta is None:
             missing = [f'{label}：{gap.reason or "无标准尖间隙"}' for label, gap in
                        (('正面', self.front), ('侧面', self.side))
                        if gap.mm is None or not math.isfinite(gap.mm)]
             raise ValueError('；'.join(missing))
+        gap_mm = min(self.front.mm, self.side.mm)
+        if self.mode == SCALE_MODE:
+            tolerance_mm += scale_mode_relative_tol * max(0., gap_mm)
         if delta > tolerance_mm + 1e-9:
             raise ValueError(f'两路间隙不一致（标准尖间隙相差 {delta:.3f}mm，允许 {tolerance_mm:g}mm）')
-        return min(self.front.mm, self.side.mm)
+        return gap_mm
 
 
 def _project(cone, uv, scale, view, jacobian):

@@ -29,6 +29,7 @@ class AutoBaselineConfig:
     ref_cone_guard: str = 'required'
     min_clearance_mm: float = 0.5
     dual_gap_tolerance_mm: float = 0.15
+    scale_mode_relative_tol: float = 0.03
     safety_margin_fallback_mm: float = 0.15
     approach_mm: float = 0.3
     convergence_mm: float = 0.02
@@ -65,11 +66,15 @@ class AutoBaselineConfig:
                 continue
             default = getattr(defaults, key)
             valid = (type(value) is int if type(default) is int else type(value) in (int, float))
+            if key == 'scale_mode_relative_tol' and valid and value == 0:
+                continue
             if not valid or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{key} 须为有限正数，计数须为整数')
         cfg = cls(**values)
         if not 0 < cfg.fallback_ratio <= cfg.pass_ratio <= 1:
             raise ValueError('须满足 0 < fallback_ratio ≤ pass_ratio ≤ 1')
+        if cfg.scale_mode_relative_tol >= 1:
+            raise ValueError('scale_mode_relative_tol 须小于 1')
         if not (cfg.max_scan_loss < 1 and cfg.retry_range_factor < 1):
             raise ValueError('max_scan_loss 和 retry_range_factor 须小于 1')
         if cfg.fit_points < 3 or cfg.arrival_samples < 2 or cfg.arrival_window_s > cfg.arrival_timeout_s:

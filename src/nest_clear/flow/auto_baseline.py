@@ -1,6 +1,7 @@
 """PLC 100/110/130 + 40905=3, with one sampled position per request."""
 
 from collections import deque
+from contextlib import contextmanager
 import csv
 from dataclasses import asdict, replace
 import json
@@ -15,7 +16,7 @@ from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.baseline.auto_capture import FocusCapture, archive_images, publish_images, publish_raw_images
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, _missing_tip_details, fit_peak
 from nest_clear.baseline import ref_cone_guard
-from nest_clear.baseline.tip_display import TipDisplay, display_frames
+from nest_clear.baseline.tip_display import TipDisplay, display_frames, publish_hold_deadline
 from nest_clear.baseline.session import persist_baseline, refresh_existing
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.paths import live_image_file
@@ -39,7 +40,17 @@ TRACE_COLUMNS = ['task_id', 'stage', 'round', 'step', 'target_x', 'target_y', 't
                                                                     'identified_frames', 'measured_frames', 'reason', 'frames')),
                  'front_gap_z_mm', 'side_gap_z_mm', 'front_axis_gap_mm', 'side_axis_gap_mm',
                  'front_gap_mode', 'side_gap_mode', 'gap_difference_mm', 'guard_decision',
-                 'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason']
+                 'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason', 'prepare_timings']
+
+
+@contextmanager
+def timed(timings, key):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        if timings is not None:
+            timings[key] = timings.get(key, 0.) + time.monotonic() - start
 
 
 def handles_auto(bb):
@@ -75,6 +86,7 @@ class AutoSession:
         self.latest = None
         self.display = {name: TipDisplay(ctx.config.tool_calibration.tip_display) for name in VIEWS}
         self.holds = {}
+        self.prepare_timings = {}
 
     def update_tip_display(self, sample, images):
         ratios = self.search.ratios(sample)
@@ -104,6 +116,20 @@ class AutoSession:
         except (GuardError, ValueError) as exc:
             self.event('ref_cone_calibration', source=str(path), reason=str(exc))
 
+    def timing_snapshot(self):
+        timings = dict(self.prepare_timings)
+        cameras = {}
+        for name, values in timings.get('cameras', {}).items():
+            camera = dict(values)
+            first = camera.pop('first_image_mono', None)
+            if first is not None:
+                camera['first_image_s'] = first - self.started
+            cameras[name] = camera
+        timings['cameras'] = cameras
+        if len(cameras) == len(VIEWS) and all('first_image_s' in camera for camera in cameras.values()):
+            timings['first_pair_s'] = max(camera['first_image_s'] for camera in cameras.values())
+        return timings
+
     def trace(self, task, stage, target, sample, arrival, *, decision='', reason=''):
         s = self.search
         row = [task, stage, s.round, s.moves, *(target or (None,) * 3), *sample.xyz,
@@ -119,7 +145,8 @@ class AutoSession:
                         gap.front.mode, gap.side.mode, gap.difference_mm])
         else:
             row.extend([None] * 7)
-        row.extend([decision, s.guard_target_z, s.guard_predicted_mm, reason])
+        row.extend([decision, s.guard_target_z, s.guard_predicted_mm, reason,
+                    json.dumps(self.timing_snapshot()) if stage == 'prepare' else None])
         path = self.directory / 'auto_trace.csv'
         new = not path.exists()
         with path.open('a', newline='', encoding='utf-8') as stream:
@@ -190,6 +217,13 @@ class AutoBaseline(DeviceSampling):
         bb = self._blackboard
         if target is not None:
             self.session.search.check_target(target)
+        if self.preparing:
+            try:
+                self.session.event('prepare_timing', task_id=bb.read('task_id'),
+                                   reply_code=code, reply_ready_s=time.monotonic() - self.session.started,
+                                   **self.session.timing_snapshot())
+            except OSError:
+                logger.exception('记录准备阶段计时失败，继续应答 PLC')
         bb.write('reply_func', code, self.name)
         bb.write('reply_coordinates', {f'calibration{self.session.tool}_xyz': target} if target is not None else {}, self.name)
         bb.write('reply_tool', self.session.tool, self.name)
@@ -239,6 +273,7 @@ class AutoBaseline(DeviceSampling):
         mode, func, tool_id, task = (bb.read(k) for k in ('mode', 'request_func', 'plc_tool_id', 'task_id'))
         session = bb.read('auto_baseline_session', None)
         starting = session is None
+        self.preparing = starting and func in (100, 110) and mode != Mode.BASELINE
         self.session = session or AutoSession(self.ctx, {100: 1, 110: 2}.get(func), task)
         bb.write('auto_baseline_record', self.session, self.name)
         self.call = None
@@ -259,15 +294,19 @@ class AutoBaseline(DeviceSampling):
                 if not cfg.enabled:
                     raise AutoBaselineFailed('对刀功能未启用，请检查 tool_calibration.enabled')
                 for name in VIEWS:
-                    live_image_file(self.ctx.events.directory, f'auto_baseline_{name}').unlink(missing_ok=True)
+                    path = live_image_file(self.ctx.events.directory, f'auto_baseline_{name}')
+                    path.unlink(missing_ok=True)
+                    publish_hold_deadline(path, None)
                 self.session.capture = FocusCapture(cfg.detection, self.session.cfg)
                 if self.session.cfg.ref_cone_guard == 'required':
                     self.session.load_guard_calibration()
                 bb.write('auto_baseline_session', self.session, self.name)
                 self.ctx.events.abort_auto_baseline = self.interrupted
                 self.session.state('prepare', '准备中：关闭预览、打开相机、采图识别…')
-                close_previews_for(self.ctx.events, VIEWS, 'plc_request', task, func, mode=mode.value)
-                change_mode(bb, self.ctx, Mode.AUTO_BASELINE, self.name)
+                with timed(self.session.prepare_timings, 'close_preview_s'):
+                    close_previews_for(self.ctx.events, VIEWS, 'plc_request', task, func, mode=mode.value,
+                                       retain_for_auto=True)
+                    change_mode(bb, self.ctx, Mode.AUTO_BASELINE, self.name)
             search = self.session.search
             self.expected = search.best.xyz if search.best is not None else search.target
             if self.confirming:
@@ -313,9 +352,12 @@ class AutoBaseline(DeviceSampling):
                 task = self._blackboard.read('task_id')
                 self.ctx.events.emit('auto_baseline_arrival', task_id=task, **self.arrival)
                 self.session.search.check_position(xyz)
+                if self.preparing:
+                    self.session.prepare_timings['arrival_s'] = now - self.arrival_started
                 self.start_call('calib_camera', {'stage': 'baseline_auto', 'task_id': task, 'actual': xyz,
                     'target': self.expected, 'frames_per_view': cfg.frames_per_view, 'capture_after': time.monotonic(),
-                    'camera_settings': self.confirming}, 'auto_images')
+                    'camera_settings': self.confirming,
+                    'prepare_timings': self.session.prepare_timings if self.preparing else None}, 'auto_images')
         elif time.monotonic() >= self.next_read:
             self.start_call('plc', {'operation': 'actual'}, 'auto_actual')
 
@@ -375,25 +417,31 @@ class AutoBaseline(DeviceSampling):
         missing = [name for name in VIEWS if len(images.frames.get(name, ())) != session.cfg.frames_per_view]
         if guarded and missing:
             self.fail_capture('缺少完整双路对刀图像（' + '、'.join(missing) + '）')
-        publish_raw_images(self.ctx.events.directory, images)
+        timings = session.prepare_timings if stage == 'prepare' else None
+        camera_timings = (timings or {}).get('cameras', {})
+        if not all(camera_timings.get(name, {}).get('first_image_mono') for name in VIEWS):
+            publish_raw_images(self.ctx.events.directory, images)
         self._step_archived = False
         if stage == 'prepare':
-            archive_images(session.directory, images, 'prepare')
+            with timed(timings, 'archive_s'):
+                archive_images(session.directory, images, 'prepare')
             self._step_archived = True
         sample = None
         limits = len(search.z_constraints)
         decision = '通过' if guarded else '已关闭'
         reason = ''
         try:
-            sample = session.capture.measure(images, self.arrival['actual'])
-            session.latest = sample
-            session.update_tip_display(sample, images)
+            with timed(timings, 'recognition_s'):
+                sample = session.capture.measure(images, self.arrival['actual'])
+                session.latest = sample
+                session.update_tip_display(sample, images)
             if guarded:
-                clearance = ref_cone_guard.measure_ref_cone(
-                    images.frames, sample.views, session.mm_per_px, search.guard_jacobians)
-                sample = session.latest = replace(sample, clearance=clearance)
-                if not self.arrival['stable']:
-                    raise AutoBaselineFailed('模组实际位置仍不稳定，无法确认标准尖间隙')
+                with timed(timings, 'guard_s'):
+                    clearance = ref_cone_guard.measure_ref_cone(
+                        images.frames, sample.views, session.mm_per_px, search.guard_jacobians)
+                    sample = session.latest = replace(sample, clearance=clearance)
+                    if not self.arrival['stable']:
+                        raise AutoBaselineFailed('模组实际位置仍不稳定，无法确认标准尖间隙')
             if self.confirming or search.best is not None:
                 search.current = sample
                 search.constrain_z(sample.xyz)
@@ -404,7 +452,8 @@ class AutoBaseline(DeviceSampling):
                     raise AutoBaselineFailed('工具已偏离最佳点，请重新建立对刀基准')
                 session.state()
                 return self.reply(111 if session.tool == 1 else 121)
-            target = search.step(sample)
+            with timed(timings, 'guard_s' if guarded else 'search_s'):
+                target = search.step(sample)
             sample = search.current
             if guarded and len(search.z_constraints) > limits:
                 decision = '通过（限幅）'

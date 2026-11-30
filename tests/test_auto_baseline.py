@@ -15,6 +15,7 @@ from autoweaver.worker import AsyncRequestWorker
 from autoweaver.worker.clock import BTClock
 
 from nest_clear.baseline.auto_capture import FocusCapture
+from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS
 from nest_clear.comm import load_contract
@@ -22,13 +23,14 @@ from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.handshake import Handshake
 from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
-from nest_clear.flow.calibration import StartCalibration
+from nest_clear.flow.calibration import StartCalibration, view_settings
 from nest_clear.flow.context import FlowContext, RequestTracker
 from nest_clear.flow.modes import Mode
 from nest_clear.record.events import EventRecorder
 from nest_clear.tooltip.store import load_baseline
 from nest_clear.tooloffset.commands import send
-from nest_clear.workers.calib_camera import CaptureImages
+from nest_clear.tooltip.ref_cone_gap import JACOBIAN_MODE, SCALE_MODE
+from nest_clear.workers.calib_camera import CalibCameraWorker, CaptureImages
 from nest_clear.workers.plc import PlcWorker
 
 TRAVEL = ((-10, 10),) * 3
@@ -406,7 +408,12 @@ def test_manual_session_conflict(plc_loop):
 class GuardFocusPlanes(FocusPlanes):
     def point(self, name, xyz, center):
         u, _ = super().point(name, xyz, center)
-        return np.array((u, center[1] - xyz[2] / .0135))
+        scale = .0127 if name == 'front' else .0135
+        return np.array((u, center[1] - xyz[2] / scale))
+
+
+def physical_cone_rows(side_row, center=540):
+    return {'front': round(center + (side_row - center) * .0135 / .0127), 'side': side_row}
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
@@ -424,7 +431,7 @@ def test_missing_guard_interlocks_before_target_registers(plc_loop):
 def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
     request, registers, camera, batch, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
-    camera.cone_rows = {name: 504 if limited else 950 for name in VIEWS}
+    camera.cone_rows = physical_cone_rows(504 if limited else 950)
     p0 = run_plc_search(plc_loop, 1, start=(*START[:2], 2.0))
     session = batch.blackboard.read('auto_baseline_session')
     assert session.search.stage == 'wait_confirm'
@@ -447,25 +454,49 @@ def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
-@pytest.mark.parametrize('shift,expected', [(6, 110), (13, 131)])
+@pytest.mark.parametrize('shift,expected', [(14, 110), (35, 131)])
 def test_dual_gap_tolerance_at_next_wire_target(plc_loop, shift, expected):
     request, registers, camera, _, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
-    camera.cone_rows = {name: 950 for name in VIEWS}
+    camera.cone_rows = physical_cone_rows(950)
     assert request(110, (*START[:2], 2.0)) == 110
     target = registers.read_real32_block(40954, 3)
     camera.cone_rows['side'] += shift
     assert request(110, target) == expected
     if expected == 131:
         assert registers.writes == [40935, 40934, 40933]
-        assert '允许 0.15mm' in events.status.data['auto_baseline']['message']
+        assert '两路间隙不一致' in events.status.data['auto_baseline']['message']
     else:
         assert registers.writes[:6] == list(range(40954, 40960))
-        assert .05 < events.status.data['auto_baseline']['cone_clearance']['difference_mm'] < .15
+        assert .15 < events.status.data['auto_baseline']['cone_clearance']['difference_mm'] < .35
+
+
+def test_field_scale_clearance_and_jacobian_tolerance():
+    visual = view_settings()
+    front_px, side_px = 3.888 / .0135, 3.570 / .0135
+    front = front_px * visual['main_um_per_px'] / 1000
+    side = side_px * visual['aux_um_per_px'] / 1000
+    assert (front, side) == pytest.approx((3.6576, 3.570))
+    search = AutoSearch(AutoBaselineConfig(), TRAVEL)
+    point = (0., 0., 0.)
+    def check(front_gap, side_gap, mode):
+        clearance = ConeClearance(ConeGap(front_gap, mode=mode), ConeGap(side_gap, mode=mode))
+        search.current = Sample(point, {}, clearance)
+        return search.cone_gap()
+
+    assert check(front, side, SCALE_MODE) == side
+    # The nominal 0.15 mm is augmented by 3% of the smaller gap.
+    assert check(side + .25, side, SCALE_MODE) == side
+    for gaps in ((front + .4, side), (front, side + .4)):
+        with pytest.raises(AutoBaselineFailed, match='两路间隙不一致'):
+            check(*gaps, SCALE_MODE)
+    with pytest.raises(AutoBaselineFailed, match='允许 0.15mm'):
+        check(side + .25, side, JACOBIAN_MODE)
 
 
 def test_dual_gap_tolerance_defaults_and_legacy_config():
     assert AutoBaselineConfig.parse({}).dual_gap_tolerance_mm == .15
+    assert AutoBaselineConfig.parse({}).scale_mode_relative_tol == .03
     assert AutoBaselineConfig.parse({'dual_gap_tolerance_mm': .12}).dual_gap_tolerance_mm == .12
     assert AutoBaselineConfig.parse({'cone_agreement_mm': .05}).dual_gap_tolerance_mm == .05
 
@@ -507,7 +538,7 @@ def test_upper_clip_uses_more_restrictive_camera_and_never_writes_beyond_it():
 def test_scale_mode_extra_margin_blocks_lateral_probe(plc_loop):
     request, registers, camera, batch, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
-    camera.cone_rows = {name: 497 for name in VIEWS}
+    camera.cone_rows = physical_cone_rows(497)
     start = (*START[:2], 1.)
     assert request(100, start) == 131  # predicted ~0.62 mm clears 0.50, but not 0.65
     assert registers.writes == [40935, 40934, 40933]
@@ -536,8 +567,9 @@ def test_saved_measured_jacobian_is_available_before_probe(plc_loop):
 
     request, registers, camera, batch, events, config = plc_loop
     camera.model = GuardFocusPlanes(15)
-    camera.cone_rows = dict.fromkeys(VIEWS, 950)
-    matrices = {name: np.array([J[name][0], [0, 0, -1 / .0135]]) for name in VIEWS}
+    camera.cone_rows = physical_cone_rows(950)
+    matrices = {name: np.array([J[name][0], [0, 0, -1 / (.0127 if name == 'front' else .0135)]])
+                for name in VIEWS}
     baseline = ToolTipBaseline('tool1', START, tuple(ViewCalib(name, (960, 540), matrices[name])
                                                   for name in VIEWS), jacobian_measured_at='simulation')
     save_baseline(baseline, Path(config.tool_calibration.directory) / 'tool1_baseline.yaml')
@@ -574,28 +606,21 @@ def test_real_capture_last_or_middle_dropout_continues_while_2_of_5_fails_with_c
     plc = PlcWorker(Handshake(registers, load_contract('config/plc_contract.yaml'), events=events))
     model = GuardFocusPlanes(15)
 
-    class RealRenderCamera(AsyncRequestWorker):
-        name = 'calib_camera'
-
-        def execute(self, payload):
-            images = CaptureImages()
-            xyz = payload['actual']
-            for view_name in VIEWS:
-                frames = []
-                for idx in range(payload['frames_per_view']):
-                    miss = (view_name == 'front') and (idx in failed_indices)
-                    frames.append(_render_trident_with_cone(model, view_name, xyz, missing_tip=miss))
-                images.frames[view_name] = frames
-                images[view_name] = frames[0]
-            images.camera_settings = {n: {'backend': 'mock'} for n in VIEWS}
-            return images
+    start = (*START[:2], 1.5)
+    camera = CalibCameraWorker({name: {'backend': 'mock', 'warmup': True} for name in VIEWS}, events=events)
+    for name in VIEWS:
+        cone_y = physical_cone_rows(560, center=360)[name]
+        valid = _render_trident_with_cone(model, name, start, cone_y=cone_y)
+        missing = _render_trident_with_cone(model, name, start, cone_y=cone_y, missing_tip=True)
+        sequence = iter([valid] * 3 + [missing if name == 'front' and index in failed_indices else valid
+                                       for index in range(5)])
+        camera.cameras[name].capture = sequence.__next__
 
     clock.attach_worker(plc)
-    clock.attach_worker(RealRenderCamera())
+    clock.attach_worker(camera)
     batch = build_batch(board, config, [(0., 0., 0.)], RequestTracker(0), events)
     handle = clock.submit(batch)
     try:
-        start = (*START[:2], 1.5)
         registers.write_real32_block(40911, start)
         registers.writes.clear()
         registers.words.update({40903: 1, 40904: 100, 40905: 3})
@@ -621,6 +646,19 @@ def test_real_capture_last_or_middle_dropout_continues_while_2_of_5_fails_with_c
         assert sum(1 for item in front_frames if item['ok']) == 5 - len(failed_indices)
         assert all(not front_frames[i]['ok'] and front_frames[i]['reason'] for i in failed_indices)
         session_events = [json.loads(line) for line in (directory / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
+        timing_event, = (row for row in session_events if row['event'] == 'prepare_timing')
+        timings = json.loads(rows[0]['prepare_timings'])
+        for key in ('close_preview_s', 'arrival_s', 'recognition_s', 'guard_s', 'archive_s', 'first_pair_s'):
+            assert timings[key] >= 0
+            assert timing_event[key] == timings[key]
+        assert timing_event['reply_code'] == expected_reply
+        assert timing_event['reply_ready_s'] >= timings['first_pair_s']
+        for name, captured in timings['cameras'].items():
+            assert captured == timing_event['cameras'][name]
+            assert captured['warmup_discarded'] == 3
+            assert captured['open_s'] >= 0 and captured['warmup_s'] > 0
+            assert len(captured['frame_s']) == 5 and min(captured['frame_s']) > 0
+            assert captured['first_image_s'] <= timings['first_pair_s']
         tip_events = [row for row in session_events if row['event'] == 'tip_frames']
         assert len(tip_events) == 1 and len(tip_events[0]['views']['front']['frames']) == 5
         if expected_reply == 100:

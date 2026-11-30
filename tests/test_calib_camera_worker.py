@@ -230,3 +230,76 @@ def test_warmup_discards_frames_until_stable_and_warns_on_timeout(tmp_path, capl
         assert [int(f[0, 0]) for f in uvc_imgs.frames["side"]] == [211, 212, 213, 214, 215]
     finally:
         worker.on_stop()
+
+
+def test_prepare_parallel_preserves_frames_and_recognition(tmp_path):
+    import threading
+
+    from nest_clear.baseline.auto_capture import FocusCapture
+    from nest_clear.baseline.auto_config import AutoBaselineConfig
+    from nest_clear.paths import live_image_file
+    from nest_clear.record.events import EventRecorder
+
+    cameras = {name: {'backend': 'mock', 'warmup': True, 'noise_px': .5} for name in ('front', 'side')}
+    reference = CalibCameraWorker(cameras)
+    events = EventRecorder(tmp_path)
+    worker = CalibCameraWorker(cameras, events=events)
+    rendezvous = threading.Barrier(2)
+    for name, camera in worker.cameras.items():
+        original_open = camera.open
+        original_capture = camera.capture
+        def open_camera(original_open=original_open):
+            rendezvous.wait(3)
+            original_open()
+
+        def capture(name=name, original_capture=original_capture, reads=iter(range(1, 9))):
+            index = next(reads)
+            rendezvous.wait(3)
+            if index == 5:
+                # Read 4 was the first formal frame and must already be visible.
+                assert live_image_file(tmp_path, f'auto_baseline_{name}').exists()
+            return original_capture()
+
+        camera.open = open_camera
+        camera.capture = capture
+
+    try:
+        request = {'frames_per_view': 5, 'stage': 'baseline_auto'}
+        expected = reference.execute(request)
+        timing = {}
+        actual = worker.execute({**request, 'prepare_timings': timing})
+        detector = {name: {'method': 'silhouette', 'direction': [0, 1]} for name in cameras}
+        matcher = FocusCapture(detector, AutoBaselineConfig())
+        for name in cameras:
+            assert len(actual.frames[name]) == len(expected.frames[name]) == 5
+            np.testing.assert_array_equal(actual.frames[name], expected.frames[name])
+            assert timing['cameras'][name]['warmup_discarded'] == 3
+        measured = matcher.measure(actual, (0., 0., 0.))
+        assert measured == matcher.measure(expected, (0., 0., 0.))
+        assert all(view['identified_frames'] == 5 for view in measured.views.values())
+    finally:
+        worker.on_stop()
+        reference.on_stop()
+
+
+def test_prepare_reuses_recent_preview_but_reopens_expired_preview(monkeypatch):
+    from nest_clear.workers import calib_camera
+
+    worker = CalibCameraWorker({name: {'backend': 'mock', 'warmup': True} for name in ('front', 'side')})
+    now = calib_camera.time.monotonic()
+    retained_times = iter([now, now - 2.1])
+    try:
+        for name in worker.cameras:
+            # Simulate that the same process has already opened both streams.
+            worker.cameras[name].open()
+            with monkeypatch.context() as patch:
+                patch.setattr(calib_camera.time, 'monotonic', lambda: next(retained_times))
+                worker.retain_preview(name)
+        timings = {}
+        worker.execute({'stage': 'baseline_auto', 'frames_per_view': 5, 'prepare_timings': timings})
+        assert timings['cameras']['front']['reused_preview']
+        assert timings['cameras']['front']['warmup_discarded'] == 0
+        assert not timings['cameras']['side']['reused_preview']
+        assert timings['cameras']['side']['warmup_discarded'] == 3
+    finally:
+        worker.on_stop()

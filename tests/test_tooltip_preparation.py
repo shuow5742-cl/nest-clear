@@ -169,7 +169,8 @@ def test_assignment_and_swap_are_rejected(tmp_path):
             prep.command(name, {'camera': 'front'})
 
 
-def test_worker_reuses_handed_off_device(tmp_path, monkeypatch):
+@pytest.mark.parametrize('handoff', ['manual', 'auto', 'recent_close'])
+def test_worker_reuses_handed_off_device(tmp_path, monkeypatch, handoff):
     import time
     import numpy as np
     from nest_clear.workers.calib_camera import CalibCameraWorker
@@ -177,24 +178,46 @@ def test_worker_reuses_handed_off_device(tmp_path, monkeypatch):
     path=tmp_path/'settings.yaml'
     save_measurement(path, 'front', {'device':'front'}, {'exposure':100,'p99':220,'saturated_fraction':0,'contrast':100})
     class Camera:
+        backend = 'mock'
         def __init__(self,name): self.config={'device':name,'settings_path':str(path)}; self.device=None; self.opens=0
         def open(self): self.opens+=1; self.device=object()
         def close(self): self.device=None
         def capture(self): time.sleep(.01); return np.full((60,80),220,np.uint8)
         def get_exposure(self): return 100
         def settings_snapshot(self): return {'device':self.config['device']}
-    events=Events(); events.directory=tmp_path
+    events=Events(); events.directory=tmp_path; events.process='main'
     monkeypatch.setattr('nest_clear.baseline.preparation.enumerate_capture_devices',lambda:[])
     worker=CalibCameraWorker({'front':{'backend':'mock'},'side':{'backend':'mock'}})
     worker.cameras={'front':Camera('front'),'side':Camera('side')}
     prep=Preparation(events,worker)
     prep.command('tooltip_preview',{'camera':'front','on':True})
-    until=time.monotonic()+2
-    while worker.cameras['front'].device is None and time.monotonic()<until: time.sleep(.01)
-    prep.handoff(); prep.await_handoff(); worker.open()
-    assert worker.cameras['front'].opens == 1
-    assert worker.cameras['side'].opens == 1
-    worker.on_stop()
+    try:
+        deadline = time.monotonic() + 5
+        preview_image = tmp_path / 'live' / 'baseline_front.jpg'
+        while not preview_image.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert preview_image.exists()
+        if handoff == 'manual':
+            prep.handoff()
+            prep.await_handoff()
+            worker.open()
+        else:
+            if handoff == 'recent_close':
+                prep.command('tooltip_preview', {'camera': 'front', 'on': False})
+                prep.threads['front'].join(2)
+            else:
+                assert prep.handoff_auto(('front', 'side')) == ['front']
+            assert not preview_image.exists()
+            timings = {}
+            worker.execute({'stage': 'baseline_auto', 'frames_per_view': 5, 'prepare_timings': timings})
+            assert timings['cameras']['front']['reused_preview']
+            assert not timings['cameras']['side']['reused_preview']
+        assert worker.cameras['front'].opens == 1
+        assert worker.cameras['side'].opens == 1
+    finally:
+        prep.stop_previews(('front', 'side'))
+        prep.close()
+        worker.on_stop()
 
 
 def test_daily_report_includes_preparation(tmp_path):

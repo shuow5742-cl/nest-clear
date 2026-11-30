@@ -53,8 +53,8 @@ from nest_clear.tooltip.store import load_tools
 DEFAULTS: dict[str, Any] = {
     "main_target_uv": None,
     "main_tol_mm": 0.05,
-    # 11-25 实测：Y 每 0.04mm 侧面平移 2.95px；原估算 15.2。
-    "main_um_per_px": 13.5,
+    # 11-29 竖直实测：正面 12.695、侧面 13.523 µm/px。
+    "main_um_per_px": 12.7,
     "aux_um_per_px": 13.5,
     "min_focus_contrast": 40,
     **FOCUS_DEFAULTS,

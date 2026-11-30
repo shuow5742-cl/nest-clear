@@ -12,7 +12,7 @@ REQUEST_CAMERAS = {
 }
 
 
-def close_previews_for(events, cameras, reason, task_id=None, func=None, *, mode=None):
+def close_previews_for(events, cameras, reason, task_id=None, func=None, *, mode=None, retain_for_auto=False):
     """Release previews before business captures; main host can supply a stop callback."""
     cameras = set(cameras)
     stopped = []
@@ -20,7 +20,9 @@ def close_previews_for(events, cameras, reason, task_id=None, func=None, *, mode
     if preparation and cameras.intersection(('front', 'side')):
         if reason == 'plc_request' and hasattr(preparation, 'runout'):
             preparation.runout.interrupt('被 PLC 请求中断')
-        stopped.extend(preparation.stop_previews(cameras.intersection(('front', 'side'))))
+        handoff = getattr(preparation, 'handoff_auto', None) if retain_for_auto else None
+        stop = handoff or preparation.stop_previews
+        stopped.extend(stop(cameras.intersection(('front', 'side'))))
     stop_main = getattr(events, 'stop_main_preview', None)
     if 'main' in cameras and stop_main and stop_main():
         stopped.append('main')

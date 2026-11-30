@@ -35,7 +35,7 @@ from sim.fake_plc import FakePLC
 
 from autoweaver.motion_policy.nodes.node import Status
 
-from test_auto_baseline import FocusPlanes, GuardFocusPlanes, MemoryCamera, MemoryRegisters, run_plc_search
+from test_auto_baseline import FocusPlanes, MemoryCamera, MemoryRegisters, physical_cone_rows, run_plc_search
 from test_tooloffset_alignment import _oblique_main_cal, _render_backlit_scene, _render_cone_for_pose, _tilted_jacobians
 from test_tooltip_change import Board, Events as TooltipEvents, capture as tooltip_capture, command as tooltip_command, frame as tooltip_frame
 
@@ -89,7 +89,8 @@ class StationFocusPlanes(FocusPlanes):
 class StationGuardPlanes(StationFocusPlanes):
     def point(self, name, xyz, center):
         u, _ = super().point(name, xyz, center)
-        return np.array((u, center[1] - (xyz[2] - self.origin[2]) / 0.0135))
+        scale = .0127 if name == 'front' else .0135
+        return np.array((u, center[1] - (xyz[2] - self.origin[2]) / scale))
 
 
 def _make_auto_loop(tmp_path: Path, monkeypatch, *, guard_mode: str = "required"):
@@ -165,7 +166,7 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
     request, registers, camera, batch, events, config, clock = _make_auto_loop(tmp_path, monkeypatch, guard_mode="required")
     try:
         # 1) 正常在 (-27, 200, -41 + 1.0) 完成：Z 居中至 ~-41.0，远远超出全局 travel (80..180, -10..150, -15..0)
-        camera.cone_rows = dict.fromkeys(VIEWS, 950)
+        camera.cone_rows = physical_cone_rows(950)
         start = (STATION_ORIGIN[0] - 0.5, STATION_ORIGIN[1] + 0.4, STATION_ORIGIN[2] + 1.0)
         p0 = run_plc_search((request, registers, camera, batch, events, config), 1, start=start)
         assert math.dist(p0, STATION_ORIGIN) < 0.08
@@ -174,14 +175,14 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert math.dist(saved.p0, STATION_ORIGIN) < 0.08
 
         # 2) Z 向下仍被标准尖守卫拦截（工具 2 尚未测雅可比走比例尺模式 0.65mm 门限，回 131 且不写目标寄存器）
-        camera.cone_rows = dict.fromkeys(VIEWS, 497)
+        camera.cone_rows = physical_cone_rows(497)
         assert request(110, (*STATION_ORIGIN[:2], STATION_ORIGIN[2] + 1.0)) == 131
         assert registers.writes == [40935, 40934, 40933]
         assert "比例尺模式" in events.status.data["auto_baseline"]["message"]
 
         # 3) Z > 0 起点被拦截回 131，且不写目标寄存器
         camera.model = StationGuardPlanes((STATION_ORIGIN[0], STATION_ORIGIN[1], -0.1), 15)
-        camera.cone_rows = dict.fromkeys(VIEWS, 950)
+        camera.cone_rows = physical_cone_rows(950)
         assert request(100, (STATION_ORIGIN[0], STATION_ORIGIN[1], 0.5)) == 131
         assert registers.writes == [40935, 40934, 40933]
         assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in events.status.data["auto_baseline"]["message"]

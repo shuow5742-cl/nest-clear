@@ -93,10 +93,10 @@ def detect_frames(frames, configs, std_max=0.3):
 def add_coordinates(coords, session, scales):
     maps = [np.eye(2) * scale / 1000 for scale in scales]
     return session.add_press(coords['front'], coords['side'], *maps,
-                             meta={'scale_um_per_px': list(scales), 'scale_source': '11-25 实测：Y 每 0.04mm 侧面平移 2.95px'})
+                             meta={'scale_um_per_px': list(scales), 'scale_source': '对刀相机竖直实测比例（横向按相同比例换算）'})
 
 
-def evaluate_frames(frames, configs, session, std_max=0.3, scales=(13.5, 13.5)):
+def evaluate_frames(frames, configs, session, std_max=0.3, scales=(12.7, 13.5)):
     coords, result = detect_frames(frames, configs, std_max)
     return coords, result if result is not None else add_coordinates(coords, session, scales)
 
@@ -172,7 +172,7 @@ class RunoutController:
                 if not cv2.imwrite(str(directory / f'{attempt:03d}_{n}.png'), frames[n][0]):
                     raise OSError(f'{n} 原图保存失败')
             configs = self.prep.config.tool_calibration.detection if self.prep.config else {}
-            scales = (self.prep.ui_config.get('main_um_per_px', 13.5), self.prep.ui_config.get('aux_um_per_px', 13.5))
+            scales = (self.prep.ui_config.get('main_um_per_px', 12.7), self.prep.ui_config.get('aux_um_per_px', 13.5))
             coords, result = detect_frames(frames, configs, self.prep.ui_config.get('runout_frame_std_max_px', .3))
             if result is None:
                 with self.lock:
