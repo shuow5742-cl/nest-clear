@@ -142,9 +142,19 @@ class TridentTipDetector:
         bg=cv2.dilate(crop, cv2.getStructuringElement(cv2.MORPH_RECT,(61,31)))
         binary=(crop.astype(np.float32) < bg.astype(np.float32)*0.78).astype(np.uint8)
         n, labels, stats, _=cv2.connectedComponentsWithStats(binary,8)
-        choices=[i for i in range(1,n) if stats[i,1]<=2 and stats[i,1]+stats[i,3]<h-1 and stats[i,4]>100]
-        if len(choices)!=1: return done(diagnostic='局部阈值下工具连通域缺失或歧义')
-        idx=choices[0]; comp=(labels==idx); yy,xx=np.nonzero(comp)
+        choices = sorted(
+            ((y + height - 1, area, i) for i, (_, y, _, height, area) in enumerate(stats[1:n], 1)
+             if y <= 2 and y + height < h - 1 and area > 100),
+            reverse=True,
+        )
+        if not choices:
+            return done(diagnostic='局部阈值下工具连通域缺失或歧义')
+        bottom, area, idx = choices[0]
+        if len(choices) > 1:
+            second_bottom, second_area, _ = choices[1]
+            if second_bottom >= 0.70 * bottom and second_area >= 0.30 * area:
+                return done(diagnostic='局部阈值下工具连通域缺失或歧义')
+        comp=(labels==idx); yy,xx=np.nonzero(comp)
         end=int(yy.max()); width=hi-lo
         # Robust straight section: exclude glue above and the final 45 pixels near the prongs. The
         # lower shaft increases leverage when extrapolating the axis to the tip.
