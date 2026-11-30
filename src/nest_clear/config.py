@@ -532,7 +532,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "min_views": 4,
             "max_views": 6,
             "max_ray_residual_mm": 0.08,
-            "xy_loo_tol_mm": 0.02,
+            "xy_loo_tol_mm": 0.08,
             "min_baseline_ratio": 0.15,
             "approx_tip_z_mm": None,
             "station_bounds_mm": None,

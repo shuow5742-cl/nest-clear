@@ -229,7 +229,7 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         assert ui.offset_abort.options['state'] == 'normal'
         assert ui.offset_plc_id.options['text'] == '40905=1'
         assert '第 2/6 视角' in ui.offset_stage.options['text']
-        assert ui.offset_tri_grid.values_data['XY 稳定性'] == '0.0180 / 0.020 mm · 稳定'
+        assert ui.offset_tri_grid.values_data['XY 稳定性'] == '0.0180 / 0.080 mm · 稳定'
         assert ui.offset_tri_pics[0].visible and not ui.offset_tri_pics[1].visible
         assert '515.0' in ui.offset_tri_labels[0].options['text']
         ui.update_offset({'plc_tool_id': 1, 'tooloffset': {'phase': 'failed', 'tool': 1, 'plc_tool_id': 1, 'message': '会碰到标定尖', 'failure_code': 'TOOLOFFSET-COLLISION', 'failure_what': '预测间隙 0.7mm', 'failure_where': '防撞', 'failure_hint': '抬高 Z'}, 'command_seq': 0})

@@ -2006,7 +2006,7 @@ class App:
         loo = tri.get('xy_loo_max_mm')
         if loo is not None:
             xy_conclusion = '稳定' if tri.get('xy_stable') else '不稳定'
-            xy_status = f"{loo:.4f} / {tri.get('xy_loo_tol_mm', 0.02):.3f} mm · {xy_conclusion}"
+            xy_status = f"{loo:.4f} / {tri.get('xy_loo_tol_mm', 0.08):.3f} mm · {xy_conclusion}"
         else:
             xy_status = '无法评估' if tri.get('xy_stable') is False else '—'
         if ratio is not None and angle_deg is not None:

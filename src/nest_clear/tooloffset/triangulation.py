@@ -18,7 +18,7 @@ class TriangulationConfig:
     min_views: int = 4
     max_views: int = 6
     max_ray_residual_mm: float = 0.08
-    xy_loo_tol_mm: float = 0.02
+    xy_loo_tol_mm: float = 0.08
     min_baseline_ratio: float = 0.15
     approx_tip_z_mm: float | None = None
     center_margin_frac: float = 0.10
@@ -266,6 +266,7 @@ class TriangulationSession:
         x, y, z = first_pose
         self.candidates = iter((x + dx, y + dy, z) for dx, dy in VIEW_OFFSETS_MM[1:])
         self.skipped_poses: list[tuple[float, float, float]] = []
+        self.failed_views: list[tuple[int, str]] = []
         self.views: list[TriangulationView] = []
         self.shots = 0
         self.target_pose: tuple[float, float, float] | None = None
@@ -298,7 +299,10 @@ class TriangulationSession:
             self.shots, pose, uv, tuple(origin), tuple(ray), frame_std_uv, quality, raw_path, overlay_path,
         )
         err = ""
-        accepted = not self.exclusion_reason(uv, frame_std_uv)
+        excl = self.exclusion_reason(uv, frame_std_uv)
+        accepted = not excl
+        if not accepted:
+            self.failed_views.append((self.shots, excl))
         if self.tip_est is None or (accepted and not self.views):
             self.tip_est = _estimate_initial_tip(view, self.calibration, self.cfg)
         if accepted:
@@ -324,18 +328,36 @@ class TriangulationSession:
                             self.target_pose = None
                             return "done"
 
+        return self._advance_or_finish(err)
+
+    def add_failed_observation(self, pose: tuple[float, float, float], reason: str) -> str:
+        """记录单个识别失败的视角并继续规划下一视角，返回 'move' / 'done' / 'failed'。"""
+        self.shots += 1
+        self.failed_views.append((self.shots, reason))
+        return self._advance_or_finish(reason)
+
+    def _advance_or_finish(self, err: str = "") -> str:
         self.target_pose = None
         if self.shots < self.cfg.max_views:
             for pose in self.candidates:
+                if self.tip_est is None:
+                    self.target_pose = pose
+                    return "move"
                 predicted = project_point(self.tip_est, pose, self.calibration)
                 if in_center(predicted, self.image_size, self.cfg.center_margin_frac):
                     self.target_pose = pose
                     return "move"
                 self.skipped_poses.append(pose)
 
-        detail = (
-            f"至少需要 {self.cfg.min_views} 个有效视角" if len(self.views) < self.cfg.min_views
-            else self.result.reason if self.result is not None else err
-        )
+        if len(self.views) >= self.cfg.min_views and self.result is not None and self.result.ok:
+            return "done"
+
+        if len(self.views) < self.cfg.min_views:
+            detail = f"至少需要 {self.cfg.min_views} 个有效视角"
+            if self.failed_views:
+                reasons = "；".join(f"视角 {idx}：{msg}" for idx, msg in self.failed_views)
+                detail = f"{detail}（{reasons}）"
+        else:
+            detail = self.result.reason if self.result is not None else err
         self.failure = f"三角定位已采集 {self.shots} 个视角（有效 {len(self.views)}），无可补拍视角：{detail}"
         return "failed"

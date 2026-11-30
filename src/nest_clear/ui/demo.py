@@ -768,7 +768,7 @@ def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=
             'views': views,
             'view_index': 4,
             'view_total': 6,
-            'xy_loo_tol_mm': 0.02,
+            'xy_loo_tol_mm': 0.08,
             'xy_loo_max_mm': 0.0124,
             'xy_stable': True,
             'xyz': [92.008, 30.012, 11.994],

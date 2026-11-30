@@ -731,21 +731,23 @@ class ToolOffset(DeviceSampling):
                 self.stage = 'settle_triangulate'
                 self.publish('triangulate', f'视角 {shot_idx} 识别仅成功 {det["success_count"]}/{det["frame_count"]} 帧，原位重拍')
                 return Status.RUNNING
-            return self.fail(
-                f'原位重拍后仍识别不足：{reason}',
-                code='TOOLOFFSET-REF-TOP',
-                where=f'三角定位第 {shot_idx} 视角',
-                hint='检查标定尖是否在视野内、照明是否均匀以及背景无干扰物。',
+            reason = f'原位重拍后仍识别不足：{reason}'
+            view['reason'] = reason
+            view['ok'] = False
+            if tri is None:
+                tri = s['tri_session'] = TriangulationSession(
+                    ctx.calibration, state['first_pose'], det['size'], ctx.config.tool_offset['triangulation'],
+                )
+            step = tri.add_failed_observation(self.actual, reason)
+        else:
+            step = tri.add_observation(
+                self.actual,
+                det['uv'],
+                frame_std_uv=det['std_uv'],
+                quality=det['quality'],
+                raw_path=det['raw_path'],
+                overlay_path=det['overlay_path'],
             )
-
-        step = tri.add_observation(
-            self.actual,
-            det['uv'],
-            frame_std_uv=det['std_uv'],
-            quality=det['quality'],
-            raw_path=det['raw_path'],
-            overlay_path=det['overlay_path'],
-        )
         state['effective_views'] = len(tri.views)
         state['skipped_poses'] = tri.skipped_poses
         state['used_view_indices'] = [v.index for v in tri.views]

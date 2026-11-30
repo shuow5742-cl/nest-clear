@@ -449,8 +449,12 @@ def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path, run_90):
 
         cam.blank = True
         plc.actual = (162.0, 70.0, 122.0)
-        task += 1
-        func_err, coords_err = request(task, 90)
+        for _ in range(6):
+            task += 1
+            func_err, coords_err = request(task, 90)
+            if func_err != 90:
+                break
+            plc.actual = tuple(float(v) for v in coords_err["scan_xyz"])
         assert (func_err, coords_err) == (99, {"pc_tool_id": 1})
         assert board.read("mode") == Mode.IDLE
 
@@ -512,7 +516,7 @@ def test_bt_90_rings_field_replay(tmp_path, run_90):
         state = board.read("tooloffset_session")["triangulation_state"]
         reference_xy = report["triangulation_rings"]["tip_xyz_mm"][:2]
         assert math.dist(state["target_xy"], reference_xy) <= 0.02
-        assert state["xy_loo_max_mm"] <= 0.02
+        assert state["xy_loo_max_mm"] <= 0.08
         assert state["max_residual_mm"] <= 0.08
         assert 4 <= state["effective_views"] <= 6
         assert record["replies"][-1]["reply_func"] == 91
@@ -567,11 +571,13 @@ def test_bt_90_frame_quality_and_loo(tmp_path, run_90, monkeypatch, scenario):
             scenario == "retry_fail" or scenario == "retry_ok" and (index <= 4 or 9 <= index <= 11)
         ):
             return RefTipTopRingsResult(diagnostic="模拟遮挡")
+        if scenario == "xy_unstable" and pose in ((172.0, 80.0, 122.0), (172.0, 60.0, 122.0)):
+            return RefTipTopRingsResult(diagnostic="模拟遮挡")
         u, v = project_point(tip, pose, cal)
         if scenario == "jitter" and pose == (172.0, 70.0, 122.0):
             u += 3 if index % 2 else -3
-        if scenario == "xy_unstable" and pose == first_pose:
-            u += 0.75
+        if scenario == "xy_unstable" and pose == (162.0, 60.0, 122.0):
+            v += 1.2
         return RefTipTopRingsResult(point_uv=(u, v), focused=True, quality=1.0, extrap_rms_px=0.1)
 
     monkeypatch.setattr(RefTipTopRingsDetector, "detect", detect)
@@ -597,8 +603,11 @@ def test_bt_90_frame_quality_and_loo(tmp_path, run_90, monkeypatch, scenario):
                 assert func == 91
                 assert [a["success_count"] for a in attempts] == [4, 5]
             else:
-                assert func == 99 and task == 1
-                assert "原位重拍后仍识别不足" in record["reason"]
+                assert func == 91 and task == 5
+                assert tri["effective_views"] == 4
+                assert tri["used_view_indices"] == [2, 3, 4, 5]
+                assert tri["views"][0]["ok"] is False
+                assert "原位重拍后仍识别不足" in tri["views"][0]["reason"]
         elif scenario == "jitter":
             assert func == 91 and task == 5
             assert tri["used_view_indices"] == [1, 3, 4, 5]
@@ -608,7 +617,7 @@ def test_bt_90_frame_quality_and_loo(tmp_path, run_90, monkeypatch, scenario):
         else:
             assert func == 99 and task == 6
             assert tri["max_residual_mm"] < 0.08
-            assert tri["xy_loo_max_mm"] > 0.02
+            assert tri["xy_loo_max_mm"] > 0.08
             assert tri["xy_stable"] is False
             assert "留一法 XY 最大变化" in record["reason"]
 
@@ -676,8 +685,12 @@ def test_bt_90_exposure_set_readback_and_restore_all_exits(tmp_path, run_90, exi
     elif exit_case == "fail_blank":
         cam.blank = True
         with run_90(plc, cam, cal_bt, backend="legacy", approx_tip_z_mm=12.0) as (request, _):
-            func_err, _ = request(1, 90)
-            assert func_err == 99
+            for task in range(1, 7):
+                func_err, coords = request(task, 90)
+                if func_err != 90:
+                    break
+                plc.actual = tuple(float(v) for v in coords["scan_xyz"])
+            assert func_err == 99 and task == 6
             assert cam.exposure_us == 6000.0 and cam.exposure_auto == 1
     elif exit_case == "fail_mismatch":
         cam.mismatch_set = True
@@ -770,3 +783,143 @@ def test_bt_90_search_roi_and_frame_outlier_rejection(tmp_path, run_90, monkeypa
         assert v2["success_count"] == 6
         assert [f["frame"] for f in v2["frames"] if f["outlier"]] == [3, 6]
         assert v2["std_uv"] == pytest.approx([0.0, 0.0])
+
+
+FIELD_T112_SESSION = Path(
+    "/home/shuow/nest-clear-field/20261130_tooloffset2/tooloffset/20261130_063732_206836/session_record.json"
+)
+
+
+def test_t112_defaults_and_view_order():
+    """验证 T112 默认门限（0.08mm）与反光视角 (X+10,Y-10) 排在最后。"""
+    from nest_clear.tooloffset.triangulation import VIEW_OFFSETS_MM
+
+    cfg = load_config("config/nest_clear.yaml")
+    tri_cfg = cfg.tool_offset["triangulation"]
+    assert tri_cfg["xy_loo_tol_mm"] == pytest.approx(0.08)
+    assert tri_cfg["max_ray_residual_mm"] == pytest.approx(0.08)
+    assert TriangulationConfig().xy_loo_tol_mm == pytest.approx(0.08)
+    assert TriangulationConfig().max_ray_residual_mm == pytest.approx(0.08)
+    assert VIEW_OFFSETS_MM == ((0, 0), (10, 0), (0, 10), (0, -10), (10, 10), (10, -10))
+
+
+def test_t112_field_replay_and_view6_failure(tmp_path, run_90, monkeypatch):
+    """回放现场 20261130_063732_206836 5 视角数据：0.0617<=0.08 在第 5 视角回 91，模拟第 6 视角失败不影响结果。"""
+    from nest_clear.tooloffset.ref_tip_top_rings import RefTipTopRingsDetector, RefTipTopRingsResult
+
+    cam_path = FIELD_DATA / "camera.yaml"
+    if not FIELD_T112_SESSION.is_file() or not cam_path.is_file():
+        pytest.skip("T112 现场回放数据不存在")
+
+    field_rec = json.loads(FIELD_T112_SESSION.read_text(encoding="utf-8"))
+    field_views = field_rec["triangulation"]["views"]
+    first_pose = tuple(field_rec["triangulation"]["result"]["first_pose"])
+    cal = load_calibration(cam_path)
+    size = tuple(field_views[0]["size"])
+
+    # 1) 直接回放 TriangulationSession：min_views=5 时在第 5 视角即满足 0.0617<=0.08 回 done
+    sess5 = TriangulationSession(cal, first_pose, size, TriangulationConfig(min_views=5))
+    for v in field_views[:5]:
+        step = sess5.add_observation(tuple(v["pose"]), tuple(v["uv"]), frame_std_uv=tuple(v["std_uv"]), quality=v["quality"])
+    assert step == "done"
+    assert sess5.shots == 5
+    assert sess5.result is not None
+    assert sess5.result.xy_loo_max_mm == pytest.approx(0.0616648, abs=1e-4)
+    assert sess5.result.xy_loo_max_mm <= 0.08
+    assert sess5.result.max_residual_mm <= 0.08
+    # 模拟第 6 视角失败不影响已满足的结果
+    step_v6 = sess5.add_failed_observation(tuple(field_views[5]["pose"]), field_views[5]["reason"])
+    assert step_v6 == "done"
+    assert sess5.result.ok is True
+    assert len(sess5.views) == 5
+
+    # 2) 默认 min_views=4 在第 4 视角即满足 (0.0596<=0.08) 回 done（不必拍满）
+    sess4 = TriangulationSession(cal, first_pose, size, TriangulationConfig())
+    for idx, v in enumerate(field_views[:5], 1):
+        step4 = sess4.add_observation(tuple(v["pose"]), tuple(v["uv"]), frame_std_uv=tuple(v["std_uv"]), quality=v["quality"])
+        if step4 != "move":
+            break
+    assert step4 == "done" and idx == 4
+    assert sess4.result is not None
+    assert sess4.result.xy_loo_max_mm <= 0.08
+    assert sess4.result.max_residual_mm <= 0.08
+
+    # 3) 完整 BT 90 状态机回放（min_views=5，第 6 视角置为失败），验证第 5 视角即回 91
+    plc = _SimPLC()
+    plc.actual = tuple(field_views[0]["pose"])
+    plc.first_actual = first_pose
+    # 内参与像素等比缩放 1/4（不改变三维射线方向）以减少 12MP PNG 写入耗时
+    scale = 0.25
+    cal_scaled = replace(cal, K=np.diag([scale, scale, 1.0]) @ cal.K)
+    camera = _SimMainCamera(plc, cal_scaled, (0.0, 0.0, 0.0), (1006, 759))
+    camera.blank = True
+
+    def detect_scaled(_detector, _image, roi=None):
+        matched = min(field_views, key=lambda item: math.dist(item["pose"], plc.actual))
+        if matched["index"] == 6:
+            return RefTipTopRingsResult(diagnostic="模拟强反光失败")
+        u, v = matched["uv"]
+        return RefTipTopRingsResult(
+            point_uv=(u * scale, v * scale),
+            focused=True,
+            quality=float(matched["quality"]),
+            extrap_rms_px=0.5,
+        )
+
+    monkeypatch.setattr(RefTipTopRingsDetector, "detect", detect_scaled)
+    with run_90(plc, camera, cal_scaled, calibration_path=cam_path, min_views=5) as (request, board):
+        for task in range(1, 7):
+            func, coords = request(task, 90)
+            if func != 90:
+                break
+            nxt = tuple(float(v) for v in coords["scan_xyz"])
+            # 使用现场对应视角的实际坐标
+            matched_next = min(field_views, key=lambda item: math.dist(item["pose"], nxt))
+            plc.actual = tuple(matched_next["pose"])
+        assert func == 91 and task == 5
+        state = board.read("tooloffset_session")["triangulation_state"]
+        assert state["effective_views"] == 5
+        assert state["xy_loo_max_mm"] == pytest.approx(0.0616648, abs=1e-3)
+        assert state["xy_loo_max_mm"] <= 0.08
+        assert state["max_residual_mm"] <= 0.08
+        assert state["xy_stable"] is True
+
+
+def test_t112_single_view_fail_continues_and_under_min_views_returns_99(tmp_path, run_90, monkeypatch):
+    """验证单视角失败继续拍下一视角；有效视角 <4 时全部拍完回 99 并写明有效视角数与原因。"""
+    from nest_clear.tooloffset.ref_tip_top_rings import RefTipTopRingsDetector, RefTipTopRingsResult
+
+    cal, _ = _oblique_calibration()
+    cal = replace(cal, K=np.diag([0.25, 0.25, 1.0]) @ cal.K)
+    tip = (92.0, 30.0, 12.0)
+    first_pose = (162.0, 70.0, 122.0)
+
+    # 3 个视角识别失败 -> 6 个规划视角拍完后仅 3 个有效视角 (<4) -> 回 99 且写明有效视角数与原因
+    plc = _SimPLC()
+    plc.actual = first_pose
+    camera = _SimMainCamera(plc, cal, tip, (1006, 759))
+    camera.blank = True
+    fail_poses = {(172.0, 70.0, 122.0), (162.0, 60.0, 122.0), (172.0, 60.0, 122.0)}
+
+    def detect(_detector, _image, roi=None):
+        if plc.actual in fail_poses:
+            return RefTipTopRingsResult(diagnostic="模拟强反光遮挡")
+        u, v = project_point(tip, plc.actual, cal)
+        return RefTipTopRingsResult(point_uv=(u, v), focused=True, quality=1.0, extrap_rms_px=0.1)
+
+    monkeypatch.setattr(RefTipTopRingsDetector, "detect", detect)
+    with run_90(plc, camera, cal, approx_tip_z_mm=12.0) as (request, _):
+        for task in range(1, 7):
+            func, coords = request(task, 90)
+            if func != 90:
+                break
+            plc.actual = tuple(float(v) for v in coords["scan_xyz"])
+        assert func == 99 and task == 6
+        record = json.loads(next(tmp_path.glob("**/session_record.json")).read_text())
+        tri = record["triangulation"]["result"]
+        assert tri["effective_views"] == 3
+        assert len(tri["views"]) == 6
+        assert sum(1 for v in tri["views"] if not v["ok"]) == 3
+        assert "有效 3" in record["reason"]
+        assert "至少需要 4 个有效视角" in record["reason"]
+        assert "原位重拍后仍识别不足" in record["reason"]
