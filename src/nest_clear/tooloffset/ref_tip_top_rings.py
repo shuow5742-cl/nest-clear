@@ -1,0 +1,765 @@
+"""主相机同心车削纹椭圆拟合与半径外推亚像素标定锥尖检测器。"""
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from time import perf_counter
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from scipy.optimize import least_squares
+
+
+@dataclass(frozen=True)
+class RefTipTopRingsConfig:
+    """同心纹标定锥尖检测参数。"""
+
+    min_rings: int = 4
+    min_area_px: int = 1200
+    max_area_px: int = 120000
+    r_min_px: float = 8.0
+    r_max_px: float = 108.0
+    min_axis_ratio: float = 0.80
+    max_ring_rms_px: float = 0.85
+    max_extrap_rms_px: float = 2.0
+    min_ring_points: int = 45
+    n_angles: int = 180
+    red_weight: float = 0.6
+    crop_half_px: int = 190
+    min_osc_score: float = 0.08
+
+
+@dataclass(frozen=True)
+class RingEllipse:
+    """单圈同心车削纹的拟合椭圆参数。"""
+
+    center_uv: tuple[float, float]
+    semi_major_px: float
+    semi_minor_px: float
+    angle_deg: float
+    fit_rms_px: float
+    n_points: int
+    polarity: int
+
+
+@dataclass
+class RefTipTopRingsResult:
+    """同心纹椭圆外推锥尖检测结果与诊断信息。"""
+
+    point_uv: tuple[float, float] | None = None
+    ring_count: int = 0
+    rings: tuple[RingEllipse, ...] = ()
+    extrap_rms_px: float | None = None
+    slope_uv_per_px: tuple[float, float] | None = None
+    quality: float = 0.0
+    focused: bool = False
+    diagnostic: str = ""
+    flat_top_uv: tuple[float, float] | None = None
+    cone_center_uv: tuple[float, float] | None = None
+    cone_radius_px: float | None = None
+    elapsed_ms: float = 0.0
+
+
+def _compute_ndog_and_osc(luma: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """计算局部对比度归一化的 DoG 与同心高频振荡能量图。"""
+    g1 = cv2.GaussianBlur(luma, (0, 0), 0.7)
+    g2 = cv2.GaussianBlur(luma, (0, 0), 2.0)
+    dog = g1 - g2
+    lstd = np.sqrt(cv2.GaussianBlur(dog * dog, (0, 0), 6.0) + 1e-3)
+    ndog = dog / (lstd + 2.5)
+    smooth = cv2.GaussianBlur(luma, (0, 0), 3.0)
+    osc = cv2.GaussianBlur(np.abs(ndog), (0, 0), 6.0) - np.abs(cv2.GaussianBlur(ndog, (0, 0), 6.0))
+    return ndog, smooth, osc
+
+
+def _extract_cone_mask(
+    osc: np.ndarray,
+    smooth: np.ndarray,
+    cfg: RefTipTopRingsConfig,
+) -> tuple[np.ndarray, int, float] | None:
+    """从局部裁剪图像中提取高频环形纹理连通域作为标定锥掩膜。"""
+    osc_valid = osc * (smooth < 248.0)
+    p96 = float(np.percentile(osc_valid, 96))
+    if p96 < cfg.min_osc_score:
+        return None
+    thr = max(0.12, 0.50 * p96)
+    mask = (osc_valid > thr).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if num <= 1:
+        return None
+
+    best_idx = -1
+    best_score = -1.0
+    for idx in range(1, num):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if not (cfg.min_area_px <= area <= cfg.max_area_px):
+            continue
+        comp = labels == idx
+        mean_osc = float(np.mean(osc[comp]))
+        if mean_osc < cfg.min_osc_score:
+            continue
+        score = area * mean_osc
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    if best_idx < 0:
+        return None
+    cmask = (labels == best_idx).astype(np.uint8)
+    return cmask, int(stats[best_idx, cv2.CC_STAT_AREA]), best_score
+
+
+def _coarse_cone_candidates(gray_full: np.ndarray, max_cands: int = 5) -> list[tuple[float, float]]:
+    """在全图低分辨率上基于非饱和 DoG 径向对称投票生成标定锥候选位置。"""
+    h, w = gray_full.shape
+    scale = 0.25 if min(h, w) >= 900 else (0.5 if min(h, w) > 520 else 1.0)
+    if scale < 1.0:
+        small = cv2.resize(gray_full, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA).astype(np.float32)
+    else:
+        small = gray_full.astype(np.float32)
+    non_sat = cv2.erode((small < 248.0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    gx = cv2.Sobel(small, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(small, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy) * non_sat
+    dog = np.abs(cv2.GaussianBlur(small, (0, 0), 0.8) - cv2.GaussianBlur(small, (0, 0), 2.0)) * non_sat
+    ys, xs = np.where((mag > 12.0) & (dog > 1.8))
+    hs, ws = small.shape
+    acc = np.zeros((hs, ws), dtype=np.float32)
+    if len(xs):
+        ux = gx[ys, xs] / (mag[ys, xs] + 1e-6)
+        uy = gy[ys, xs] / (mag[ys, xs] + 1e-6)
+        wt = np.minimum(dog[ys, xs], 30.0)
+        r_lo = max(3, int(round(24 * scale)))
+        r_hi = max(r_lo + 6, int(round(140 * scale)))
+        step = max(2, int(round(12 * scale)))
+        for r in range(r_lo, r_hi, step):
+            for sgn in (-1.0, 1.0):
+                vx = np.rint(xs + sgn * r * ux).astype(int)
+                vy = np.rint(ys + sgn * r * uy).astype(int)
+                ok = (vx >= 0) & (vx < ws) & (vy >= 0) & (vy < hs)
+                np.add.at(acc, (vy[ok], vx[ok]), wt[ok])
+    acc_blur = cv2.GaussianBlur(acc, (17, 17), 4.0)
+    work = acc_blur.copy()
+    cands: list[tuple[float, float]] = []
+    min_sep = max(20, int(round(150 * scale)))
+    for _ in range(max_cands):
+        py, px = np.unravel_index(np.argmax(work), work.shape)
+        if work[py, px] <= 0.0:
+            break
+        cands.append((px / scale, py / scale))
+        cv2.circle(work, (px, py), min_sep, 0.0, -1)
+    return cands
+
+
+def _inner_ring_vote_seed(ndog_g: np.ndarray, dist: np.ndarray, r_base: float) -> tuple[float, float] | None:
+    """使用 8 扇区截断内圈径向梯度投票定位粗锥尖。"""
+    h, w = ndog_g.shape
+    gx = cv2.Sobel(ndog_g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(ndog_g, cv2.CV_32F, 0, 1, ksize=3)
+    gmag = np.hypot(gx, gy)
+    ys, xs = np.where((gmag > 0.25) & (dist > max(6.0, 0.08 * r_base)))
+    if len(xs) < 20:
+        return None
+    ux = gx[ys, xs] / (gmag[ys, xs] + 1e-6)
+    uy = gy[ys, xs] / (gmag[ys, xs] + 1e-6)
+    bins = np.zeros((8, max(8, h // 2), max(8, w // 2)), dtype=np.float32)
+    angles = np.arctan2(uy, ux)
+    bin_idx = np.floor((angles + np.pi) / (2.0 * np.pi) * 8.0).astype(int) % 8
+    r_hi = max(14, int(round(min(18.0, 0.18 * r_base))))
+    for r in range(4, r_hi, 2):
+        wt = 1.0 / (1.0 + r / 8.0)
+        for sgn in (-1.0, 1.0):
+            vx = np.rint((xs + sgn * r * ux) * 0.5).astype(int)
+            vy = np.rint((ys + sgn * r * uy) * 0.5).astype(int)
+            ok = (vx >= 0) & (vx < bins.shape[2]) & (vy >= 0) & (vy < bins.shape[1])
+            b = (bin_idx[ok] + (4 if sgn < 0 else 0)) % 8
+            np.add.at(bins, (b, vy[ok], vx[ok]), wt)
+    for k in range(8):
+        bins[k] = cv2.GaussianBlur(bins[k], (7, 7), 1.5)
+    cap = float(np.percentile(bins, 99.5)) * 0.5 + 1e-3
+    smap = np.sum(np.minimum(bins, cap), axis=0) * (np.sum(bins > 0.15 * cap, axis=0) >= 4)
+    dist_half = cv2.resize(dist, (bins.shape[2], bins.shape[1]), interpolation=cv2.INTER_NEAREST)
+    smap *= dist_half > max(8.0, 0.16 * r_base)
+    if float(smap.max()) <= 0.0:
+        return None
+    py, px = np.unravel_index(np.argmax(smap), smap.shape)
+    return float(px * 2.0), float(py * 2.0)
+
+
+def _flat_top_blob_seed(gray: np.ndarray, dist: np.ndarray, r_base: float) -> tuple[float, float] | None:
+    """使用小尺度 DoG 在锥面内部寻找磨平小平台亮斑亚像素峰值。"""
+    inner = dist > max(8.0, 0.22 * r_base)
+    if not np.any(inner):
+        return None
+    blob = (cv2.GaussianBlur(gray, (0, 0), 2.2) - cv2.GaussianBlur(gray, (0, 0), 5.5)) * inner
+    if float(blob.max()) <= 3.0:
+        return None
+    by, bx = np.unravel_index(np.argmax(blob), blob.shape)
+    h, w = blob.shape
+    dx = dy = 0.0
+    if 1 <= bx < w - 1 and 1 <= by < h - 1:
+        sub = blob[by - 1:by + 2, bx - 1:bx + 2]
+        denom_x = 2.0 * (sub[1, 0] - 2.0 * sub[1, 1] + sub[1, 2])
+        denom_y = 2.0 * (sub[0, 1] - 2.0 * sub[1, 1] + sub[2, 1])
+        if abs(denom_x) > 1e-6:
+            dx = float(np.clip((sub[1, 0] - sub[1, 2]) / denom_x, -0.5, 0.5))
+        if abs(denom_y) > 1e-6:
+            dy = float(np.clip((sub[0, 1] - sub[2, 1]) / denom_y, -0.5, 0.5))
+    return float(bx + dx), float(by + dy)
+
+
+def _refine_base_center(
+    ndog: np.ndarray,
+    tx: float,
+    ty: float,
+    bx_mask: float,
+    by_mask: float,
+    r_base: float,
+) -> tuple[float, float]:
+    """用外圈四象限同心度在掩膜中心附近精修锥底椭圆参考中心。"""
+    h, w = ndog.shape
+    r_out = np.linspace(0.45 * r_base, 0.88 * r_base, 36)[None, :, None]
+    s_out = r_out / r_base
+    th36 = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False)[None, None, :]
+    ct36, st36 = np.cos(th36), np.sin(th36)
+    span = int(min(16, max(8, round(0.14 * r_base))))
+    offs = np.arange(-span, span + 1, 2)
+    oy, ox = np.meshgrid(offs, offs, indexing="ij")
+    cands_b = np.column_stack((bx_mask + ox.ravel(), by_mask + oy.ravel())).astype(np.float32)
+    ix = np.clip(np.rint((1.0 - s_out) * tx + s_out * cands_b[:, 0][:, None, None] + r_out * ct36).astype(int), 0, w - 1)
+    iy = np.clip(np.rint((1.0 - s_out) * ty + s_out * cands_b[:, 1][:, None, None] + r_out * st36).astype(int), 0, h - 1)
+    vals = ndog[iy, ix]
+    med = np.median(vals, axis=2)
+    ac = med - cv2.GaussianBlur(med, (7, 1), 2.0)
+    sc = np.ones(len(cands_b), dtype=np.float32)
+    for q in range(4):
+        qm = np.median(vals[:, :, q * 9:(q + 1) * 9], axis=2)
+        sc *= np.maximum(0.0, np.mean(qm * ac, axis=1))
+    bi = int(np.argmax(sc))
+    if float(sc[bi]) <= 0.0:
+        return bx_mask, by_mask
+    return float(cands_b[bi, 0]), float(cands_b[bi, 1])
+
+
+def _ring_coherence_score(
+    ndog: np.ndarray,
+    tx: float,
+    ty: float,
+    bx: float,
+    by: float,
+    r_base: float,
+    e1: float = 0.0,
+    e2: float = 0.0,
+) -> float:
+    """评估参数化同心纹模型的四象限解释方差得分（越大越同心）。"""
+    rs = np.linspace(max(6.0, 0.10 * r_base), min(0.85 * r_base, 85.0), 40)[:, None]
+    ths = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False)[None, :]
+    ct, st = np.cos(ths), np.sin(ths)
+    sr = rs / r_base
+    mx = ((1.0 - sr) * tx + sr * bx + rs * ((1.0 - e1) * ct - e2 * st)).astype(np.float32)
+    my = ((1.0 - sr) * ty + sr * by + rs * (-e2 * ct + (1.0 + e1) * st)).astype(np.float32)
+    vals = cv2.remap(ndog, mx, my, cv2.INTER_LINEAR)
+    med = np.median(vals, axis=1)
+    ac = med - cv2.GaussianBlur(med.reshape(-1, 1), (1, 7), 2.0).ravel()
+    q_corrs = [max(0.0, float(np.mean(np.median(vals[:, q * 9:(q + 1) * 9], axis=1) * ac))) for q in range(4)]
+    return float(math.pow(max(1e-12, np.prod(q_corrs)), 0.25))
+
+
+def _joint_align_cone(
+    ndog: np.ndarray,
+    smooth: np.ndarray,
+    tx0: float,
+    ty0: float,
+    bx0: float,
+    by0: float,
+    r_base: float,
+    cfg: RefTipTopRingsConfig,
+    *,
+    n_passes: int = 3,
+    max_nfev: int = 60,
+) -> tuple[float, float, float, float, float, float, int]:
+    """多轮联合非线性最小二乘对齐锥尖、轴向偏移与共椭圆度。"""
+    tx, ty, bx, by = tx0, ty0, bx0, by0
+    e1 = e2 = 0.0
+    n_rings = 0
+    ths = np.linspace(0.0, 2.0 * math.pi, cfg.n_angles, endpoint=False, dtype=np.float32)
+    ct, st = np.cos(ths), np.sin(ths)
+    r_hi = min(cfg.r_max_px, 0.94 * r_base)
+    rs = np.arange(cfg.r_min_px, r_hi, 0.5, dtype=np.float32)
+    if len(rs) < 10:
+        return tx, ty, bx, by, e1, e2, 0
+
+    half_bands = (5, 4, 3)[:n_passes]
+    for half_b in half_bands:
+        sr = rs[:, None] / r_base
+        rx_off = rs[:, None] * ((1.0 - e1) * ct[None, :] - e2 * st[None, :])
+        ry_off = rs[:, None] * (-e2 * ct[None, :] + (1.0 + e1) * st[None, :])
+        mx = ((1.0 - sr) * tx + sr * bx + rx_off).astype(np.float32)
+        my = ((1.0 - sr) * ty + sr * by + ry_off).astype(np.float32)
+        polar = cv2.remap(ndog, mx, my, cv2.INTER_LINEAR)
+        polar_sm = cv2.remap(smooth, mx, my, cv2.INTER_LINEAR)
+        prof = np.median(polar, axis=1)
+
+        all_pts: list[tuple[float, float]] = []
+        ring_ids: list[int] = []
+        r_inits: list[float] = []
+        rid = 0
+        min_pts = max(30, cfg.min_ring_points)
+        for sign in (1.0, -1.0):
+            ps = sign * prof
+            pks = np.where((ps[1:-1] > ps[:-2]) & (ps[1:-1] > ps[2:]) & (ps[1:-1] > 0.08))[0] + 1
+            for pk in pks:
+                lo = max(0, int(pk) - half_b)
+                hi = min(len(rs), int(pk) + half_b + 1)
+                pts_k: list[tuple[float, float]] = []
+                for a_i in range(len(ths)):
+                    if polar_sm[pk, a_i] < 20.0:
+                        continue
+                    seg = sign * polar[lo:hi, a_i]
+                    j = int(np.argmax(seg))
+                    if 0 < j < len(seg) - 1 and seg[j] > 0.06:
+                        denom = 2.0 * (seg[j - 1] - 2.0 * seg[j] + seg[j + 1])
+                        dr = float(np.clip((seg[j - 1] - seg[j + 1]) / denom, -0.5, 0.5)) if abs(denom) > 1e-6 else 0.0
+                        r_sub = float(rs[lo + j]) + dr * 0.5
+                        s_sub = r_sub / r_base
+                        px_pt = (1.0 - s_sub) * tx + s_sub * bx + r_sub * ((1.0 - e1) * float(ct[a_i]) - e2 * float(st[a_i]))
+                        py_pt = (1.0 - s_sub) * ty + s_sub * by + r_sub * (-e2 * float(ct[a_i]) + (1.0 + e1) * float(st[a_i]))
+                        pts_k.append((px_pt, py_pt))
+                if len(pts_k) >= min_pts:
+                    all_pts.extend(pts_k)
+                    ring_ids.extend([rid] * len(pts_k))
+                    r_inits.append(float(rs[pk]))
+                    rid += 1
+        if len(r_inits) < 3:
+            break
+        pts_arr = np.asarray(all_pts, dtype=np.float64)
+        rids = np.asarray(ring_ids, dtype=np.int32)
+        p0 = np.array([tx, ty, (bx - tx) / r_base, (by - ty) / r_base, e1, e2, *r_inits], dtype=np.float64)
+
+        def resid(p: np.ndarray) -> np.ndarray:
+            rk = p[6:][rids]
+            dx = pts_arr[:, 0] - (p[0] + p[2] * rk)
+            dy = pts_arr[:, 1] - (p[1] + p[3] * rk)
+            ux = (1.0 + p[4]) * dx + p[5] * dy
+            vy = p[5] * dx + (1.0 - p[4]) * dy
+            return np.hypot(ux, vy) - rk
+
+        opt = least_squares(resid, p0, loss="soft_l1", f_scale=0.35, max_nfev=max_nfev)
+        tx, ty, kx, ky, e1, e2 = [float(v) for v in opt.x[:6]]
+        e1 = float(np.clip(e1, -0.18, 0.18))
+        e2 = float(np.clip(e2, -0.18, 0.18))
+        bx, by = tx + kx * r_base, ty + ky * r_base
+        n_rings = len(r_inits)
+    return tx, ty, bx, by, e1, e2, n_rings
+
+
+def _ellipse_radial_residuals(pts: np.ndarray, cx: float, cy: float, ew: float, eh: float, ang_deg: float) -> np.ndarray:
+    """计算二维点集到拟合椭圆的近似法向像素残差。"""
+    rad = math.radians(ang_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    dx = pts[:, 0] - cx
+    dy = pts[:, 1] - cy
+    rx = max(ew * 0.5, 1e-3)
+    ry = max(eh * 0.5, 1e-3)
+    norm_r = np.hypot((dx * ca + dy * sa) / rx, (-dx * sa + dy * ca) / ry)
+    return np.abs(norm_r - 1.0) * math.sqrt(rx * ry)
+
+
+def _fit_individual_rings_and_extrapolate(
+    ndog: np.ndarray,
+    smooth: np.ndarray,
+    tx: float,
+    ty: float,
+    bx: float,
+    by: float,
+    e1: float,
+    e2: float,
+    r_base: float,
+    offset_xy: tuple[float, float],
+    cfg: RefTipTopRingsConfig,
+) -> tuple[tuple[float, float], float, tuple[float, float], list[RingEllipse]] | None:
+    """在对齐后的锥体坐标系中逐圈独立拟合椭圆并将椭圆中心线性外推至半径 0。"""
+    ths = np.linspace(0.0, 2.0 * math.pi, cfg.n_angles, endpoint=False, dtype=np.float32)
+    ct, st = np.cos(ths), np.sin(ths)
+    r_hi = min(cfg.r_max_px, 0.94 * r_base)
+    rs = np.arange(cfg.r_min_px, r_hi, 0.5, dtype=np.float32)
+    if len(rs) < 10:
+        return None
+    sr = rs[:, None] / r_base
+    rx_off = rs[:, None] * ((1.0 - e1) * ct[None, :] - e2 * st[None, :])
+    ry_off = rs[:, None] * (-e2 * ct[None, :] + (1.0 + e1) * st[None, :])
+    mx = ((1.0 - sr) * tx + sr * bx + rx_off).astype(np.float32)
+    my = ((1.0 - sr) * ty + sr * by + ry_off).astype(np.float32)
+    polar = cv2.remap(ndog, mx, my, cv2.INTER_LINEAR)
+    polar_sm = cv2.remap(smooth, mx, my, cv2.INTER_LINEAR)
+    prof = np.median(polar, axis=1)
+
+    x0, y0 = offset_xy
+    candidates: list[RingEllipse] = []
+    half_b = 4
+    for polarity in (1, -1):
+        ps = float(polarity) * prof
+        pks = np.where((ps[1:-1] > ps[:-2]) & (ps[1:-1] > ps[2:]) & (ps[1:-1] > 0.08))[0] + 1
+        for pk in pks:
+            lo = max(0, int(pk) - half_b)
+            hi = min(len(rs), int(pk) + half_b + 1)
+            pts_2d: list[tuple[float, float]] = []
+            for a_i in range(len(ths)):
+                if polar_sm[pk, a_i] < 20.0:
+                    continue
+                seg = float(polarity) * polar[lo:hi, a_i]
+                j = int(np.argmax(seg))
+                if 0 < j < len(seg) - 1 and seg[j] > 0.06:
+                    denom = 2.0 * (seg[j - 1] - 2.0 * seg[j] + seg[j + 1])
+                    dr = float(np.clip((seg[j - 1] - seg[j + 1]) / denom, -0.5, 0.5)) if abs(denom) > 1e-6 else 0.0
+                    r_sub = float(rs[lo + j]) + dr * 0.5
+                    s_sub = r_sub / r_base
+                    px_pt = (1.0 - s_sub) * tx + s_sub * bx + r_sub * ((1.0 - e1) * float(ct[a_i]) - e2 * float(st[a_i]))
+                    py_pt = (1.0 - s_sub) * ty + s_sub * by + r_sub * (-e2 * float(ct[a_i]) + (1.0 + e1) * float(st[a_i]))
+                    pts_2d.append((px_pt, py_pt))
+            if len(pts_2d) < cfg.min_ring_points:
+                continue
+
+            pts_arr = np.asarray(pts_2d, dtype=np.float32)
+            (cx, cy), (ew, eh), ang = cv2.fitEllipse(pts_arr)
+            for _ in range(3):
+                res = _ellipse_radial_residuals(pts_arr, cx, cy, ew, eh, ang)
+                thr = max(0.65, 2.2 * float(np.median(res)))
+                inl = res < thr
+                if np.count_nonzero(inl) < max(20, cfg.min_ring_points - 10):
+                    break
+                if np.all(inl):
+                    break
+                pts_arr = pts_arr[inl]
+                (cx, cy), (ew, eh), ang = cv2.fitEllipse(pts_arr)
+            res = _ellipse_radial_residuals(pts_arr, cx, cy, ew, eh, ang)
+            rms = float(np.sqrt(np.mean(res * res)))
+            a_maj = max(ew, eh) * 0.5
+            b_min = min(ew, eh) * 0.5
+            if not (math.isfinite(rms) and math.isfinite(a_maj) and a_maj > 0):
+                continue
+            if rms <= cfg.max_ring_rms_px and (b_min / a_maj) >= cfg.min_axis_ratio and len(pts_arr) >= cfg.min_ring_points:
+                candidates.append(
+                    RingEllipse(
+                        center_uv=(float(cx + x0), float(cy + y0)),
+                        semi_major_px=float(a_maj),
+                        semi_minor_px=float(b_min),
+                        angle_deg=float(ang),
+                        fit_rms_px=rms,
+                        n_points=int(len(pts_arr)),
+                        polarity=polarity,
+                    )
+                )
+
+    candidates.sort(key=lambda r: r.semi_major_px)
+    dedup: list[RingEllipse] = []
+    for ring in candidates:
+        if dedup and abs(ring.semi_major_px - dedup[-1].semi_major_px) < 1.5 and ring.polarity == dedup[-1].polarity:
+            if ring.fit_rms_px < dedup[-1].fit_rms_px:
+                dedup[-1] = ring
+        else:
+            dedup.append(ring)
+
+    if len(dedup) < cfg.min_rings:
+        return None
+
+    r_eq = np.array([math.sqrt(r.semi_major_px * r.semi_minor_px) for r in dedup], dtype=np.float64)
+    cx_e = np.array([r.center_uv[0] for r in dedup], dtype=np.float64)
+    cy_e = np.array([r.center_uv[1] for r in dedup], dtype=np.float64)
+    base_w = np.array([1.0 / (r.fit_rms_px + 0.1) for r in dedup], dtype=np.float64)
+    w_fit = base_w.copy()
+    kx = ky = 0.0
+    cx0 = cy0 = 0.0
+    err = np.zeros_like(r_eq)
+    for _ in range(5):
+        kx, cx0 = [float(v) for v in np.polyfit(r_eq, cx_e, 1, w=w_fit)]
+        ky, cy0 = [float(v) for v in np.polyfit(r_eq, cy_e, 1, w=w_fit)]
+        err = np.hypot(cx_e - (kx * r_eq + cx0), cy_e - (ky * r_eq + cy0))
+        mad = max(0.12, 1.4826 * float(np.median(err)))
+        # Tukey 截断：排除明显跳环或畸变的外推异常环
+        u = err / (3.8 * mad + 1e-6)
+        tukey = np.where(u < 1.0, (1.0 - u * u) ** 2, 0.0)
+        if np.count_nonzero(tukey > 0.05) >= max(3, cfg.min_rings):
+            w_fit = base_w * tukey
+        else:
+            w_fit = base_w * np.minimum(1.0, 2.5 * mad / (err + 1e-6))
+
+    inliers = w_fit > 0.05 * base_w
+    if np.count_nonzero(inliers) >= 3:
+        extrap_rms = float(np.sqrt(np.mean(err[inliers] ** 2)))
+        kept_rings = [ring for ring, keep in zip(dedup, inliers) if keep]
+    else:
+        extrap_rms = float(np.sqrt(np.mean(err * err)))
+        kept_rings = dedup
+    return (cx0, cy0), extrap_rms, (kx, ky), kept_rings
+
+
+class RefTipTopRingsDetector:
+    """主相机斜视标定锥尖同心纹椭圆外推检测器。"""
+
+    def __init__(self, config: RefTipTopRingsConfig | dict | None = None) -> None:
+        if isinstance(config, RefTipTopRingsConfig):
+            self.config = config
+        elif isinstance(config, dict):
+            fields = RefTipTopRingsConfig.__dataclass_fields__
+            self.config = RefTipTopRingsConfig(**{k: v for k, v in config.items() if k in fields})
+        else:
+            self.config = RefTipTopRingsConfig()
+
+    def detect(
+        self,
+        image: np.ndarray,
+        roi: tuple[int, int, int, int] | None = None,
+    ) -> RefTipTopRingsResult:
+        """从彩色或灰度主相机图像中自动定位标定锥并用同心纹外推锥尖亚像素位置。"""
+        started = perf_counter()
+
+        def done(**kw) -> RefTipTopRingsResult:
+            return RefTipTopRingsResult(elapsed_ms=(perf_counter() - started) * 1000.0, **kw)
+
+        arr = np.asarray(image)
+        if arr.ndim == 3:
+            gray_full = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        elif arr.ndim == 2:
+            gray_full = arr
+        else:
+            raise ValueError("需要二维灰度图或三通道 BGR 图像")
+        if gray_full.dtype != np.uint8 or not gray_full.size:
+            raise ValueError("需要非空 uint8 图像")
+
+        cfg = self.config
+        h_full, w_full = gray_full.shape
+        rx0, ry0, rx1, ry1 = (0, 0, w_full, h_full) if roi is None else roi
+        rx0 = max(0, int(rx0))
+        ry0 = max(0, int(ry0))
+        rx1 = min(w_full, int(rx1))
+        ry1 = min(h_full, int(ry1))
+        if rx1 - rx0 < 48 or ry1 - ry0 < 48:
+            return done(diagnostic="搜索 ROI 尺寸过小")
+
+        sub_bgr = arr[ry0:ry1, rx0:rx1]
+        sub_gray = gray_full[ry0:ry1, rx0:rx1]
+        sh, sw = sub_gray.shape
+
+        # 定位包含完整标定锥的局部裁剪窗
+        crop_candidates: list[tuple[int, int, int, int]] = []
+        if min(sh, sw) > 520:
+            for cx_c, cy_c in _coarse_cone_candidates(sub_gray, max_cands=5):
+                half = cfg.crop_half_px
+                cx0 = max(0, min(sw - 2 * half, int(round(cx_c)) - half))
+                cy0 = max(0, min(sh - 2 * half, int(round(cy_c)) - half))
+                cx1 = min(sw, cx0 + 2 * half)
+                cy1 = min(sh, cy0 + 2 * half)
+                crop_candidates.append((cx0, cy0, cx1, cy1))
+        if not crop_candidates:
+            crop_candidates = [(0, 0, sw, sh)]
+
+        best_cone = None
+        best_osc_score = -1.0
+        for cx0, cy0, cx1, cy1 in crop_candidates:
+            crop = sub_bgr[cy0:cy1, cx0:cx1]
+            g = sub_gray[cy0:cy1, cx0:cx1].astype(np.float32)
+            if crop.ndim == 3:
+                rw = float(np.clip(cfg.red_weight, 0.0, 1.0))
+                luma = (1.0 - rw) * g + rw * crop[:, :, 2].astype(np.float32)
+            else:
+                luma = g
+            ndog, smooth, osc = _compute_ndog_and_osc(luma)
+            extracted = _extract_cone_mask(osc, smooth, cfg)
+            if extracted is None:
+                continue
+            cmask, area, osc_score = extracted
+            if osc_score > best_osc_score:
+                best_osc_score = osc_score
+                best_cone = (rx0 + cx0, ry0 + cy0, g, luma, ndog, smooth, cmask, area)
+
+        if best_cone is None:
+            return done(diagnostic="未识别到同心纹标定锥：未找到有效环形纹理区域")
+
+        ox, oy, g_raw, luma, ndog, smooth, cmask, area = best_cone
+        dist = cv2.distanceTransform(cmask, cv2.DIST_L2, 5)
+        ys_c, xs_c = np.where(cmask > 0)
+        bx_mask, by_mask = float(xs_c.mean()), float(ys_c.mean())
+        r_base = float(np.clip(math.sqrt(area / math.pi) - 10.0, 35.0, 140.0))
+
+        # 构造初始种子：内圈多扇区梯度投票 + 磨平小平台 DoG 亮斑
+        g1g = cv2.GaussianBlur(g_raw, (0, 0), 0.7)
+        g2g = cv2.GaussianBlur(g_raw, (0, 0), 2.0)
+        dg = g1g - g2g
+        ndog_g = dg / (np.sqrt(cv2.GaussianBlur(dg * dg, (0, 0), 6.0) + 1e-3) + 2.5)
+        vote_seed = _inner_ring_vote_seed(ndog_g, dist, r_base)
+        blob_seed = _flat_top_blob_seed(g_raw, dist, r_base)
+
+        refined_seeds: list[tuple[float, float, float, float]] = []
+        if vote_seed is not None:
+            bx_r, by_r = _refine_base_center(ndog, vote_seed[0], vote_seed[1], bx_mask, by_mask, r_base)
+            # 在投票种子邻域 ±6px 做小范围局部四象限同心度搜索，修正斜视偏置
+            best_vs = vote_seed
+            best_vc = -1.0
+            for dx in range(-6, 7, 2):
+                for dy in range(-6, 7, 2):
+                    sx, sy = vote_seed[0] + dx, vote_seed[1] + dy
+                    c = _ring_coherence_score(ndog, sx, sy, bx_r, by_r, r_base)
+                    if c > best_vc:
+                        best_vc = c
+                        best_vs = (sx, sy)
+            refined_seeds.append((best_vs[0], best_vs[1], bx_mask, by_mask))
+            if math.hypot(bx_r - bx_mask, by_r - by_mask) > 3.0:
+                refined_seeds.append((best_vs[0], best_vs[1], bx_r, by_r))
+        if blob_seed is not None:
+            bx_r, by_r = _refine_base_center(ndog, blob_seed[0], blob_seed[1], bx_mask, by_mask, r_base)
+            refined_seeds.append((blob_seed[0], blob_seed[1], bx_mask, by_mask))
+            if math.hypot(bx_r - bx_mask, by_r - by_mask) > 3.0:
+                refined_seeds.append((blob_seed[0], blob_seed[1], bx_r, by_r))
+        if not refined_seeds:
+            refined_seeds.append((bx_mask, by_mask, bx_mask, by_mask))
+
+        best_align = None
+        best_align_score = -1.0
+        for sx, sy, bx_r, by_r in refined_seeds:
+            tx_a, ty_a, bx_a, by_a, e1_a, e2_a, nr_a = _joint_align_cone(
+                ndog, smooth, sx, sy, bx_r, by_r, r_base, cfg, n_passes=2, max_nfev=35,
+            )
+            if nr_a < cfg.min_rings:
+                continue
+            coh = _ring_coherence_score(ndog, tx_a, ty_a, bx_a, by_a, r_base, e1=e1_a, e2=e2_a)
+            score = coh * math.sqrt(float(nr_a))
+            if score > best_align_score:
+                best_align_score = score
+                best_align = (tx_a, ty_a, bx_a, by_a, e1_a, e2_a)
+
+        if best_align is None:
+            sx, sy, bx_r, by_r = refined_seeds[0]
+            tx_a, ty_a, bx_a, by_a, e1_a, e2_a = sx, sy, bx_r, by_r, 0.0, 0.0
+        else:
+            tx_a, ty_a, bx_a, by_a, e1_a, e2_a = best_align
+        tx_a, ty_a, bx_a, by_a, e1_a, e2_a, _ = _joint_align_cone(
+            ndog, smooth, tx_a, ty_a, bx_a, by_a, r_base, cfg, n_passes=3, max_nfev=60,
+        )
+
+        extrap = _fit_individual_rings_and_extrapolate(
+            ndog, smooth, tx_a, ty_a, bx_a, by_a, e1_a, e2_a, r_base, (ox, oy), cfg,
+        )
+        flat_top_uv = (float(blob_seed[0] + ox), float(blob_seed[1] + oy)) if blob_seed is not None else None
+        cone_center_uv = (float(bx_a + ox), float(by_a + oy))
+        if extrap is None:
+            return done(
+                flat_top_uv=flat_top_uv,
+                cone_center_uv=cone_center_uv,
+                cone_radius_px=r_base,
+                diagnostic=f"有效拟合同心环数不足 {cfg.min_rings} 圈",
+            )
+
+        tip_uv, extrap_rms, slope_uv, rings = extrap
+        reasons: list[str] = []
+        if len(rings) < cfg.min_rings:
+            reasons.append(f"有效拟合圈数 {len(rings)} 少于阈值 {cfg.min_rings}")
+        if extrap_rms > cfg.max_extrap_rms_px:
+            reasons.append(f"椭圆中心外推残差 {extrap_rms:.3f} px 超过阈值 {cfg.max_extrap_rms_px:g} px")
+
+        mean_ring_rms = float(np.mean([r.fit_rms_px for r in rings]))
+        if reasons:
+            return done(
+                point_uv=None,
+                ring_count=len(rings),
+                rings=tuple(rings),
+                extrap_rms_px=extrap_rms,
+                slope_uv_per_px=slope_uv,
+                quality=0.0,
+                focused=False,
+                diagnostic="；".join(reasons),
+                flat_top_uv=flat_top_uv,
+                cone_center_uv=cone_center_uv,
+                cone_radius_px=r_base,
+            )
+
+        extrap_score = max(0.0, 1.0 - extrap_rms / max(cfg.max_extrap_rms_px, 1e-6))
+        ring_score = min(1.0, len(rings) / 18.0)
+        fit_score = max(0.0, 1.0 - mean_ring_rms / max(cfg.max_ring_rms_px, 1e-6))
+        quality = float(np.clip(0.45 * extrap_score + 0.30 * ring_score + 0.25 * fit_score, 0.05, 1.0))
+
+        return done(
+            point_uv=(float(tip_uv[0]), float(tip_uv[1])),
+            ring_count=len(rings),
+            rings=tuple(rings),
+            extrap_rms_px=extrap_rms,
+            slope_uv_per_px=slope_uv,
+            quality=quality,
+            focused=True,
+            diagnostic="同心车削纹标定锥尖识别成功",
+            flat_top_uv=flat_top_uv,
+            cone_center_uv=cone_center_uv,
+            cone_radius_px=r_base,
+        )
+
+
+def render_ref_tip_top_rings_overlay(
+    image: np.ndarray,
+    result: RefTipTopRingsResult,
+    *,
+    legacy_point_uv: tuple[float, float] | None = None,
+    title: str | None = None,
+    crop_size: int = 600,
+) -> np.ndarray:
+    """绘制锥区域放大图（含各圈拟合椭圆、外推锥尖与旧识别器对比点）。"""
+    arr = np.asarray(image)
+    rendered = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR) if arr.ndim == 2 else arr.copy()
+    h, w = rendered.shape[:2]
+
+    # 绘制拟合椭圆与检测点
+    for idx, ring in enumerate(result.rings):
+        color = (0, 210, 255) if ring.polarity > 0 else (255, 190, 60)
+        center = (int(round(ring.center_uv[0])), int(round(ring.center_uv[1])))
+        axes = (int(round(ring.semi_major_px)), int(round(ring.semi_minor_px)))
+        if idx % 2 == 0 or len(result.rings) <= 12:
+            cv2.ellipse(rendered, center, axes, ring.angle_deg, 0, 360, color, 1, cv2.LINE_AA)
+        cv2.circle(rendered, center, 2, (255, 120, 255), -1, cv2.LINE_AA)
+
+    if legacy_point_uv is not None:
+        lp = (int(round(legacy_point_uv[0])), int(round(legacy_point_uv[1])))
+        cv2.drawMarker(rendered, lp, (0, 140, 255), cv2.MARKER_TILTED_CROSS, 24, 2, cv2.LINE_AA)
+
+    if result.point_uv is not None:
+        tp = (int(round(result.point_uv[0])), int(round(result.point_uv[1])))
+        cv2.circle(rendered, tp, 7, (0, 255, 80), 2, cv2.LINE_AA)
+        cv2.drawMarker(rendered, tp, (0, 255, 80), cv2.MARKER_CROSS, 28, 2, cv2.LINE_AA)
+
+    # 裁剪放大区域
+    anchor = result.cone_center_uv or result.point_uv or (w * 0.5, h * 0.5)
+    half = crop_size // 2
+    x0 = max(0, min(w - crop_size, int(round(anchor[0])) - half))
+    y0 = max(0, min(h - crop_size, int(round(anchor[1])) - half))
+    x1 = min(w, x0 + crop_size)
+    y1 = min(h, y0 + crop_size)
+    crop = rendered[y0:y1, x0:x1].copy()
+
+    rgb = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(rgb)
+    font = next(
+        (
+            ImageFont.truetype(str(p), 16)
+            for p in (
+                Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+                Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+            )
+            if p.is_file()
+        ),
+        ImageFont.load_default(),
+    )
+    header = f"{title}  " if title else ""
+    if result.point_uv is not None:
+        lines = [
+            f"{header}新锥尖 ({result.point_uv[0]:.2f}, {result.point_uv[1]:.2f}) px",
+            f"圈数={result.ring_count}  外推RMS={result.extrap_rms_px:.3f}px  质量={result.quality:.2f}",
+        ]
+    else:
+        lines = [f"{header}识别失败：{result.diagnostic}"]
+    if legacy_point_uv is None:
+        lines.append("旧RefTipTopDetector: 失败 (候选不唯一/未检出)")
+    else:
+        lines.append(f"旧RefTipTopDetector: ({legacy_point_uv[0]:.2f}, {legacy_point_uv[1]:.2f})")
+    for i, text in enumerate(lines):
+        draw.text((10, 10 + i * 22), text, font=font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+    return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
