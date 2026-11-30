@@ -46,7 +46,7 @@ def live_image_file(root: str | Path, name: str = 'latest') -> Path:
     allowed = {
         'latest', 'preview_latest', 'camcal_latest', 'tooloffset_latest', 'tooloffset_crop',
         'tooloffset_front_latest', 'tooloffset_side_latest',
-        'tooloffset_tri_1', 'tooloffset_tri_2', 'tooloffset_tri_3', 'tooloffset_tri_4', 'tooloffset_tri_5',
+        'tooloffset_tri_1', 'tooloffset_tri_2', 'tooloffset_tri_3', 'tooloffset_tri_4', 'tooloffset_tri_5', 'tooloffset_tri_6',
         'pickacc_latest', 'pickacc_crop', 'depthcal_roi', 'depthcal_center', 'calib_front_latest', 'calib_side_latest', 'baseline_front', 'baseline_side',
         'auto_baseline_front', 'auto_baseline_side',
     }

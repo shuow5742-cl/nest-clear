@@ -1,7 +1,6 @@
 """主相机多视角视线最小二乘三角定位与下一视角规划。"""
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import math
-from typing import Any
 
 import cv2
 import numpy as np
@@ -14,16 +13,14 @@ from nest_clear.vision.geometry import Calibration, pixel_to_module
 class TriangulationConfig:
     """三角定位配置参数。"""
 
-    frames_per_shot: int = 3
-    frame_std_max_px: float = 0.3
-    baseline_min_mm: float = 20.0
-    baseline_max_mm: float = 30.0
-    min_views: int = 3
-    max_views: int = 5
-    max_ray_residual_mm: float = 0.02
+    frames_per_shot: int = 8
+    frame_std_max_px: float = 2.0
+    min_views: int = 4
+    max_views: int = 6
+    max_ray_residual_mm: float = 0.08
+    xy_loo_tol_mm: float = 0.02
     min_baseline_ratio: float = 0.15
     approx_tip_z_mm: float | None = None
-    station_bounds_mm: dict[str, list[float]] | None = None
     center_margin_frac: float = 0.10
     position_tolerance_mm: float = 0.1
 
@@ -58,6 +55,9 @@ class TriangulationResult:
     depths_mm: list[float]
     ok: bool
     reason: str = ""
+    xy_loo_max_mm: float | None = None
+    xy_loo_deltas_mm: dict[int, tuple[float, float]] | None = None
+    xy_stable: bool | None = None
 
 
 def ray_from_pixel(u: float, v: float, pose: tuple[float, float, float], calibration: Calibration) -> tuple[np.ndarray, np.ndarray]:
@@ -215,101 +215,71 @@ def _estimate_initial_tip(view1: TriangulationView, calibration: Calibration, cf
     return o + 110.0 * d
 
 
-def plan_next_viewpoint(
-    first_pose: tuple[float, float, float],
-    visited_poses: list[tuple[float, float, float]],
-    tip_est_xyz: np.ndarray,
-    calibration: Calibration,
-    travel: tuple[tuple[float, float], ...],
-    image_size: tuple[int, int],
-    cfg: TriangulationConfig,
-) -> tuple[float, float, float] | None:
-    """规划下一拍照坐标：相对第 1 点仅往 X+ 与 ±Y、基线在配置范围内、在行程与可去范围内、预测落入画面中央 80%。"""
-    sb = cfg.station_bounds_mm or {}
-    x_lo = max(float(travel[0][0]), float(first_pose[0]), float(sb["x"][0]) if sb.get("x") else -math.inf)
-    x_hi = min(float(travel[0][1]), float(sb["x"][1]) if sb.get("x") else math.inf)
-    y_lo = max(float(travel[1][0]), float(sb["y"][0]) if sb.get("y") else -math.inf)
-    y_hi = min(float(travel[1][1]), float(sb["y"][1]) if sb.get("y") else math.inf)
-    z = float(first_pose[2])
-    z_lo = max(float(travel[2][0]), float(sb["z"][0]) if sb.get("z") else -math.inf)
-    z_hi = min(float(travel[2][1]), float(sb["z"][1]) if sb.get("z") else math.inf)
-    if not (z_lo <= z <= z_hi) or x_lo > x_hi or y_lo > y_hi:
-        return None
+# Y+10 到 Y-10 已有 20 mm 基线，对角线约 22.4 mm。
+# 110 mm 工作距下基线比分别约 0.18、0.20，沿用 0.15 门限。
+VIEW_OFFSETS_MM = ((0, 0), (10, 0), (0, 10), (0, -10), (10, 10), (10, -10))
 
-    w, h = image_size
-    m = cfg.center_margin_frac
-    u_min, u_max = m * w, (1.0 - m) * w
-    v_min, v_max = m * h, (1.0 - m) * h
 
-    radii = sorted(
-        {round(float(r), 3) for r in np.linspace(cfg.baseline_min_mm, cfg.baseline_max_mm, 5)},
-        key=lambda r: abs(r - 0.5 * (cfg.baseline_min_mm + cfg.baseline_max_mm)),
+def in_center(uv: tuple[float, float] | None, image_size: tuple[int, int], margin: float) -> bool:
+    return uv is not None and all(
+        margin * size <= value <= (1.0 - margin) * size
+        for value, size in zip(uv, image_size)
     )
-    angles_deg = list(range(-90, 91, 10))
-    visited_xy = [np.asarray(p[:2], dtype=float) for p in visited_poses]
 
-    best_score = -math.inf
-    best_pose: tuple[float, float, float] | None = None
-    for r in radii:
-        for deg in angles_deg:
-            rad = math.radians(deg)
-            dx = max(0.0, r * math.cos(rad))
-            dy = r * math.sin(rad)
-            px = float(first_pose[0] + dx)
-            py = float(first_pose[1] + dy)
-            if not (x_lo - 1e-9 <= px <= x_hi + 1e-9 and y_lo - 1e-9 <= py <= y_hi + 1e-9):
-                continue
-            px = float(np.clip(px, x_lo, x_hi))
-            py = float(np.clip(py, y_lo, y_hi))
-            cand_xy = np.array([px, py], dtype=float)
-            actual_r = float(np.linalg.norm(cand_xy - visited_xy[0]))
-            if not (cfg.baseline_min_mm - 1e-6 <= actual_r <= cfg.baseline_max_mm + 1e-6):
-                continue
-            min_dist = min(float(np.linalg.norm(cand_xy - vp)) for vp in visited_xy)
-            if min_dist < 5.0:
-                continue
-            pose = (px, py, z)
-            proj = project_point(tip_est_xyz, pose, calibration)
-            if proj is None:
-                continue
-            u, v = proj
-            if not (u_min <= u <= u_max and v_min <= v <= v_max):
-                continue
-            # 鼓励与已有拍照点张成最大面积三角形/多边形，并给 X+ 分量与画面居中适度加权
-            margin_px = min((u - u_min) / max(w, 1), (u_max - u) / max(w, 1),
-                            (v - v_min) / max(h, 1), (v_max - v) / max(h, 1))
-            if len(visited_xy) >= 2:
-                pts = np.vstack([*visited_xy, cand_xy])
-                centered = pts - pts.mean(axis=0)
-                svals = np.linalg.svd(centered, compute_uv=False)
-                geom_score = float(svals[1]) if len(svals) > 1 else 0.0
-            else:
-                geom_score = min_dist + (2.0 if dx > 1.0 else 0.0)
-            score = geom_score * 10.0 + min_dist + margin_px * 15.0 + 0.2 * dx
-            if score > best_score:
-                best_score = score
-                best_pose = pose
-    return best_pose
+
+def check_xy_stability(result: TriangulationResult, views: list[TriangulationView],
+                       calibration: Calibration, tolerance_mm: float) -> None:
+    """逐个去掉有效视角，比较子集交点与完整交点的 XY 距离。"""
+    deltas = {}
+    for i, view in enumerate(views):
+        try:
+            subset = triangulate_rays(views[:i] + views[i + 1:], calibration)
+            if any(depth <= 0 for depth in subset.depths_mm):
+                raise ValueError("留一交点位于相机后方")
+        except ValueError as exc:
+            detail = f"剔除视角 {view.index} 后无法评估 XY 稳定性：{exc}"
+            break
+        x, y = subset.target_xy_mm
+        full_x, full_y = result.target_xy_mm
+        deltas[view.index] = (x - full_x, y - full_y)
+    else:
+        result.xy_loo_max_mm = max(math.hypot(*delta) for delta in deltas.values())
+        detail = f"留一法 XY 最大变化 {result.xy_loo_max_mm:.4f} mm 超过阈值 {tolerance_mm:.4f} mm"
+
+    result.xy_loo_deltas_mm = deltas
+    result.xy_stable = result.xy_loo_max_mm is not None and result.xy_loo_max_mm <= tolerance_mm
+    if not result.xy_stable:
+        result.ok = False
+        result.reason = "；".join(filter(None, (result.reason, detail)))
 
 
 class TriangulationSession:
-    """管理 90 多视角采图、下一位置选择与三角定位求解状态。"""
+    """按首个 PLC 90 的实际坐标规划视角，并用有效视角求解。"""
 
-    def __init__(self, calibration: Calibration, travel: tuple[tuple[float, float], ...],
+    def __init__(self, calibration: Calibration, first_pose: tuple[float, float, float],
                  image_size: tuple[int, int], config: TriangulationConfig | dict | None = None) -> None:
-        if isinstance(config, TriangulationConfig):
-            self.cfg = config
-        elif isinstance(config, dict):
-            self.cfg = TriangulationConfig(**{k: v for k, v in config.items() if k in TriangulationConfig.__dataclass_fields__})
-        else:
-            self.cfg = TriangulationConfig()
+        if isinstance(config, dict):
+            config = TriangulationConfig(**{k: v for k, v in config.items() if k in TriangulationConfig.__dataclass_fields__})
+        self.cfg = config or TriangulationConfig()
         self.calibration = calibration
-        self.travel = travel
         self.image_size = image_size
+        x, y, z = first_pose
+        self.candidates = iter((x + dx, y + dy, z) for dx, dy in VIEW_OFFSETS_MM[1:])
+        self.skipped_poses: list[tuple[float, float, float]] = []
         self.views: list[TriangulationView] = []
+        self.shots = 0
         self.target_pose: tuple[float, float, float] | None = None
         self.result: TriangulationResult | None = None
         self.failure: str | None = None
+        self.tip_est: np.ndarray | None = None
+
+    def exclusion_reason(self, uv: tuple[float, float], frame_std_uv: tuple[float, float]) -> str:
+        if max(frame_std_uv) > self.cfg.frame_std_max_px:
+            u, v = frame_std_uv
+            return f"抖动大：u/v 标准差 {u:.3f}/{v:.3f} px，阈值 {self.cfg.frame_std_max_px:g} px"
+        if not in_center(uv, self.image_size, self.cfg.center_margin_frac):
+            return "标定尖在画面中央范围外"
+        return ""
 
     def add_observation(
         self,
@@ -321,64 +291,51 @@ class TriangulationSession:
         raw_path: str | None = None,
         overlay_path: str | None = None,
     ) -> str:
-        """加入一个视角观测，返回 'move' / 'done' / 'failed'。"""
-        origin, ray = ray_from_pixel(uv[0], uv[1], pose, self.calibration)
-        self.views.append(
-            TriangulationView(
-                index=len(self.views) + 1,
-                pose=tuple(float(x) for x in pose),
-                uv=(float(uv[0]), float(uv[1])),
-                origin=tuple(float(x) for x in origin),
-                ray=tuple(float(x) for x in ray),
-                frame_std_uv=tuple(float(x) for x in frame_std_uv),
-                quality=float(quality),
-                raw_path=raw_path,
-                overlay_path=overlay_path,
-            )
+        """处理一个视角，返回 'move' / 'done' / 'failed'。"""
+        self.shots += 1
+        origin, ray = ray_from_pixel(*uv, pose, self.calibration)
+        view = TriangulationView(
+            self.shots, pose, uv, tuple(origin), tuple(ray), frame_std_uv, quality, raw_path, overlay_path,
         )
-        n = len(self.views)
-        if n >= self.cfg.min_views:
-            try:
-                res = triangulate_rays(
-                    self.views,
-                    self.calibration,
-                    max_residual_mm=self.cfg.max_ray_residual_mm,
-                    min_baseline_ratio=self.cfg.min_baseline_ratio,
-                )
-            except ValueError as exc:
-                res = None
-                err = str(exc)
-            else:
-                err = res.reason
-            if res is not None and res.ok:
-                self.result = res
-                self.target_pose = None
-                return "done"
-            if n >= self.cfg.max_views:
-                self.result = res
-                self.failure = f"三角定位已采集 {n} 个视角仍不满足质量门限：{err}"
-                return "failed"
-            tip_est = np.asarray(res.tip_xyz_mm, dtype=float) if res is not None else _estimate_initial_tip(self.views[0], self.calibration, self.cfg)
-        elif n == 2:
-            try:
-                res2 = triangulate_rays(self.views, self.calibration, max_residual_mm=1e6, min_baseline_ratio=0.0)
-                tip_est = np.asarray(res2.tip_xyz_mm, dtype=float)
-            except ValueError:
-                tip_est = _estimate_initial_tip(self.views[0], self.calibration, self.cfg)
-        else:
-            tip_est = _estimate_initial_tip(self.views[0], self.calibration, self.cfg)
+        err = ""
+        accepted = not self.exclusion_reason(uv, frame_std_uv)
+        if self.tip_est is None or (accepted and not self.views):
+            self.tip_est = _estimate_initial_tip(view, self.calibration, self.cfg)
+        if accepted:
+            self.views.append(view)
+            if len(self.views) >= 2:
+                try:
+                    result = triangulate_rays(
+                        self.views, self.calibration,
+                        max_residual_mm=self.cfg.max_ray_residual_mm,
+                        min_baseline_ratio=self.cfg.min_baseline_ratio,
+                    )
+                except ValueError as exc:
+                    self.result = None
+                    err = str(exc)
+                else:
+                    if (all(depth > 0 for depth in result.depths_mm)
+                            and result.max_residual_mm <= self.cfg.max_ray_residual_mm):
+                        self.tip_est = np.asarray(result.tip_xyz_mm)
+                    if len(self.views) >= self.cfg.min_views:
+                        check_xy_stability(result, self.views, self.calibration, self.cfg.xy_loo_tol_mm)
+                        self.result = result
+                        if result.ok:
+                            self.target_pose = None
+                            return "done"
 
-        nxt = plan_next_viewpoint(
-            self.views[0].pose,
-            [v.pose for v in self.views],
-            tip_est,
-            self.calibration,
-            self.travel,
-            self.image_size,
-            self.cfg,
+        self.target_pose = None
+        if self.shots < self.cfg.max_views:
+            for pose in self.candidates:
+                predicted = project_point(self.tip_est, pose, self.calibration)
+                if in_center(predicted, self.image_size, self.cfg.center_margin_frac):
+                    self.target_pose = pose
+                    return "move"
+                self.skipped_poses.append(pose)
+
+        detail = (
+            f"至少需要 {self.cfg.min_views} 个有效视角" if len(self.views) < self.cfg.min_views
+            else self.result.reason if self.result is not None else err
         )
-        if nxt is None:
-            self.failure = "无法规划满足行程、X≥首点且标定尖在画面中央80%的下一拍照坐标"
-            return "failed"
-        self.target_pose = nxt
-        return "move"
+        self.failure = f"三角定位已采集 {self.shots} 个视角（有效 {len(self.views)}），无可补拍视角：{detail}"
+        return "failed"

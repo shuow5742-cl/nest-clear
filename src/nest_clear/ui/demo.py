@@ -119,8 +119,8 @@ def pickacc_demo(state, stamp):
 
 def _draw_offset_demo_images(root: Path, offset_state: str, step: int = 0) -> None:
     """用纯 PIL 绘制新协议工具偏移标定的主相机三角定位缩略图与对刀相机叠加图（无 cv2/numpy 依赖）。"""
-    views_count = 2 if offset_state == 'triangulate' else 3
-    for idx in range(1, 6):
+    views_count = 2 if offset_state == 'triangulate' else 4
+    for idx in range(1, 7):
         path = live_image_file(root, f'tooloffset_tri_{idx}')
         path.parent.mkdir(parents=True, exist_ok=True)
         if idx > views_count:
@@ -758,19 +758,25 @@ def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=
         data['mode'] = '空闲' if offset_state in ('done', 'failed') else '工具偏移标定中'
         data['plc_tool_id'] = 1
         d = data['tooloffset']
-        views_3 = [
+        views = [
             {'index': 1, 'pose': [162.0, 70.0, 122.0], 'uv': [515.2, 360.4], 'quality': 0.91, 'ok': True},
-            {'index': 2, 'pose': [174.5, 91.6, 122.0], 'uv': [570.4, 395.1], 'quality': 0.93, 'ok': True},
-            {'index': 3, 'pose': [174.5, 48.4, 122.0], 'uv': [625.1, 325.8], 'quality': 0.90, 'ok': True},
+            {'index': 2, 'pose': [172.0, 70.0, 122.0], 'uv': [570.4, 395.1], 'quality': 0.93, 'ok': True},
+            {'index': 3, 'pose': [162.0, 80.0, 122.0], 'uv': [625.1, 325.8], 'quality': 0.90, 'ok': True},
+            {'index': 4, 'pose': [162.0, 60.0, 122.0], 'uv': [418.9, 330.8], 'quality': 0.92, 'ok': True},
         ]
         tri_done = {
-            'views': views_3,
+            'views': views,
+            'view_index': 4,
+            'view_total': 6,
+            'xy_loo_tol_mm': 0.02,
+            'xy_loo_max_mm': 0.0124,
+            'xy_stable': True,
             'xyz': [92.008, 30.012, 11.994],
             'target_xy': [92.008, 30.012],
             'max_residual_mm': 0.0082,
             'rms_residual_mm': 0.0049,
-            'max_baseline_ratio': 0.224,
-            'max_angle_deg': 12.8,
+            'max_baseline_ratio': 0.178,
+            'max_angle_deg': 10.3,
         }
         jac_info = {
             'front': {'rms_px': 0.12, 'condition_number': 18.4},
@@ -788,8 +794,8 @@ def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=
             d.update(
                 phase='triangulate',
                 tool=None,
-                message='三角定位 第 2/≥3 张完成，下发下一相机坐标 (174.50, 48.40, 122.00) 并回 90',
-                triangulation={'views': views_3[:2], 'xyz': None, 'target_xy': None, 'max_residual_mm': None},
+                message='视角 2 采图完成，等待移至下一视角 (162.00, 80.00, 122.00)',
+                triangulation={'views': views[:2], 'view_index': 2, 'view_total': 6},
                 alignment=None,
             )
         elif offset_state == 'align':

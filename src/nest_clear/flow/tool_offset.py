@@ -27,36 +27,43 @@ def reader(ctx):
     return ctx.events.command_reader
 
 
+def _write_session_record(ctx, session, outcome, reason=None):
+    record = {
+        'tool': session.get('tool'),
+        'plc_tool_id': session.get('plc_tool_id', 1),
+        'start_time': session['start_time'],
+        'end_time': ctx.events.clock().isoformat() if outcome != 'in_progress' else None,
+        'outcome': outcome,
+        'reason': reason,
+        'camera_calibration_sha256': session.get('hash'),
+        'requests': session.get('requests', []),
+        'replies': session.get('replies', []),
+        'commands': session.get('commands', []),
+        'triangulation': session.get('triangulation_record'),
+        'alignment': session.get('alignment_record'),
+        'p0_xyz_mm': session.get('p0'),
+        'p_final_xyz_mm': session.get('p_final'),
+        'plc_final_xyz_mm': session.get('plc_final'),
+        'offset_xy_mm': session.get('offset_xy'),
+        'shots': session.get('shots', 0),
+    }
+    if ctx.events.run_directory is not None:
+        path = ctx.events.run_directory / 'tooloffset' / session['directory'] / 'session_record.json'
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+            tmp.replace(path)
+        except (OSError, TypeError, ValueError) as exc:
+            ctx.events.emit('error', operation='tooloffset_record', reason=str(exc))
+    return record
+
+
 def finish(ctx, bb, outcome, reason=None):
     """结束工具偏移会话、写 session_record.json 并恢复空闲模式。"""
     session = bb.read('tooloffset_session', None)
     if session:
-        record = {
-            'tool': session.get('tool'),
-            'plc_tool_id': session.get('plc_tool_id', 1),
-            'start_time': session['start_time'],
-            'end_time': ctx.events.clock().isoformat(),
-            'outcome': outcome,
-            'reason': reason,
-            'camera_calibration_sha256': session.get('hash'),
-            'requests': session.get('requests', []),
-            'replies': session.get('replies', []),
-            'commands': session.get('commands', []),
-            'triangulation': session.get('triangulation_record'),
-            'alignment': session.get('alignment_record'),
-            'p0_xyz_mm': session.get('p0'),
-            'p_final_xyz_mm': session.get('p_final'),
-            'plc_final_xyz_mm': session.get('plc_final'),
-            'offset_xy_mm': session.get('offset_xy'),
-            'shots': session.get('shots', 0),
-        }
-        if ctx.events.run_directory is not None:
-            path = ctx.events.run_directory / 'tooloffset' / session['directory'] / 'session_record.json'
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-            except (OSError, TypeError, ValueError) as exc:
-                ctx.events.emit('error', operation='tooloffset_record', reason=str(exc))
+        record = _write_session_record(ctx, session, outcome, reason)
         ctx.events.emit('tooloffset_' + outcome, **record)
     if bb.read('mode') == Mode.TOOL_OFFSET:
         change_mode(bb, ctx, Mode.IDLE, '结束工具偏移标定')
@@ -189,7 +196,11 @@ class ToolOffset(DeviceSampling):
                     'requests': [],
                     'replies': [],
                     'tri_session': None,
-                    'triangulation_state': {'views': [], 'xyz': None, 'target_xy': None, 'max_residual_mm': None, 'max_baseline_ratio': None},
+                    'triangulation_state': {
+                        'views': [], 'view_index': 1,
+                        'view_total': ctx.config.tool_offset['triangulation']['max_views'],
+                        'xy_loo_tol_mm': ctx.config.tool_offset['triangulation']['xy_loo_tol_mm'],
+                    },
                     'align_session': None,
                     'alignment_state': None,
                     'triangulation_record': None,
@@ -222,11 +233,16 @@ class ToolOffset(DeviceSampling):
                     s['hash'] = hashlib.sha256(path.read_bytes()).hexdigest()
                     change_mode(bb, ctx, Mode.TOOL_OFFSET, self.name)
                     ctx.events.abort_tooloffset = lambda reason: finish(ctx, bb, 'aborted', reason)
+                self.tri_attempts = []
                 self.stage = 'settle_triangulate'
                 self.samples, self.round, self.next_read = [], 0, 0.0
-                shot_no = len(s['triangulation_state']['views']) + 1
+                state = s['triangulation_state']
+                state['view_index'] = len(state['views']) + 1
                 action = '读取实时坐标' if starting else '检查相机到位'
-                self.publish('triangulate', f'三角定位 第 {shot_no}/≥3 张：{action}')
+                if starting:
+                    self.start_call('plc', {'operation': 'actual'}, 'stable_actual')
+                    self.stage = 'read_triangulation_origin'
+                self.publish('triangulate', f"三角定位 第 {state['view_index']}/{state['view_total']} 视角：{action}")
                 return Status.RUNNING
 
             if func in (100, 110):
@@ -274,6 +290,21 @@ class ToolOffset(DeviceSampling):
                 s['abort_requested'] = True
                 return self.fail('用户放弃标定', code='TOOLOFFSET-ABORTED', where='工具偏移标定', hint='重新从 90 发起标定。')
 
+            if self.stage == 'read_triangulation_origin':
+                status = self.tick_call()
+                if status == Status.RUNNING:
+                    return status
+                if status == Status.FAILURE:
+                    raise ValueError('读取实时坐标失败：' + str(bb.read('error')))
+                first = bb.read('stable_actual')
+                if len(first) != 3 or not all(math.isfinite(x) for x in first):
+                    raise ValueError('实时坐标无效')
+                s['triangulation_state']['first_pose'] = tuple(float(x) for x in first)
+                self.samples = [first]
+                self.next_read = time.monotonic() + self.settle_config['settle_window_s'] / (self.settle_config['settle_samples'] - 1)
+                self.stage = 'settle_triangulate'
+                return Status.RUNNING
+
             if self.stage == 'settle_triangulate':
                 actual = self.settle()
                 if actual is None:
@@ -281,11 +312,11 @@ class ToolOffset(DeviceSampling):
                 if actual is False:
                     return self.fail('三角定位拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='90 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
                 self.actual = actual
-                if s['tri_session'] is not None and s['tri_session'].target_pose is not None:
-                    expected = s['tri_session'].target_pose
-                    tol = ctx.config.tool_offset['triangulation']['position_tolerance_mm']
-                    if any(abs(a - b) > tol for a, b in zip(actual, expected)):
-                        return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='90 相机到位核对', hint='检查 PLC 运动控制与到位公差。')
+                tri = s['tri_session']
+                expected = tri.target_pose if tri is not None else s['triangulation_state']['first_pose']
+                tol = ctx.config.tool_offset['triangulation']['position_tolerance_mm']
+                if any(abs(a - b) > tol for a, b in zip(actual, expected)):
+                    return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='90 相机到位核对', hint='检查 PLC 运动控制与到位公差。')
                 self.tri_frames = []
                 self.tri_target_frames = ctx.config.tool_offset['triangulation']['frames_per_shot']
                 self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
@@ -302,11 +333,12 @@ class ToolOffset(DeviceSampling):
                 if len(self.tri_frames) < self.tri_target_frames:
                     self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
                     return Status.RUNNING
-                shot_idx = len(s['triangulation_state']['views']) + 1
+                shot_idx = s['triangulation_state']['view_index']
                 self.start_call('tooloffset', {
                     'operation': 'triangulate_shot',
                     'frames': self.tri_frames,
                     'shot_index': shot_idx,
+                    'attempt': len(self.tri_attempts) + 1,
                     'context': ctx,
                     'session': s,
                     'task_id': bb.read('task_id'),
@@ -409,74 +441,89 @@ class ToolOffset(DeviceSampling):
         det = bb.read('tooloffset_tri_detect')
         bb.write('raw_path', det.get('raw_path'), self.name)
         s['shots'] += 1
-        shot_idx = len(s['triangulation_state']['views']) + 1
-        view_entry = {
+        state = s['triangulation_state']
+        shot_idx = state['view_index']
+        attempt = {'attempt': len(self.tri_attempts) + 1, 'pose': self.actual, **det}
+        self.tri_attempts.append(attempt)
+        reason = det['reason']
+        tri = s['tri_session']
+        if det['ok']:
+            if tri is None:
+                tri = s['tri_session'] = TriangulationSession(
+                    ctx.calibration, state['first_pose'], det['size'], ctx.config.tool_offset['triangulation'],
+                )
+            reason = tri.exclusion_reason(det['uv'], det['std_uv'])
+        view = {
+            **attempt,
             'index': shot_idx,
-            'pose': list(self.actual),
-            'uv': list(det['uv']) if det.get('uv') else None,
-            'std_uv': list(det['std_uv']) if det.get('std_uv') else None,
-            'quality': det.get('quality', 0.0),
-            'raw_path': det.get('raw_path'),
-            'overlay_path': det.get('overlay_path'),
-            'frames': det.get('frames', []),
-            'ok': bool(det.get('ok')),
-            'reason': det.get('reason', ''),
+            'attempts': self.tri_attempts,
+            'ok': not reason,
+            'reason': reason,
         }
-        s['triangulation_state']['views'].append(view_entry)
-        if not det.get('ok'):
+        if shot_idx == len(state['views']):
+            state['views'][-1] = view
+        else:
+            state['views'].append(view)
+        s['triangulation_record'] = {'views': state['views'], 'result': state}
+        if not det['ok']:
+            if len(self.tri_attempts) == 1:
+                self.samples, self.round, self.next_read = [], 0, 0.0
+                self.stage = 'settle_triangulate'
+                self.publish('triangulate', f'视角 {shot_idx} 识别仅成功 {det["success_count"]}/{det["frame_count"]} 帧，原位重拍')
+                return Status.RUNNING
             return self.fail(
-                det.get('reason') or '主相机标定尖检测失败',
+                f'原位重拍后仍识别不足：{reason}',
                 code='TOOLOFFSET-REF-TOP',
-                where=f'三角定位第 {shot_idx} 张',
+                where=f'三角定位第 {shot_idx} 视角',
                 hint='检查标定尖是否在视野内、照明是否均匀以及背景无干扰物。',
             )
-        if s['tri_session'] is None:
-            s['tri_session'] = TriangulationSession(
-                ctx.calibration,
-                ctx.config.travel,
-                det['size'],
-                ctx.config.tool_offset['triangulation'],
-            )
-        tri = s['tri_session']
+
         step = tri.add_observation(
             self.actual,
             det['uv'],
             frame_std_uv=det['std_uv'],
             quality=det['quality'],
-            raw_path=det.get('raw_path'),
-            overlay_path=det.get('overlay_path'),
+            raw_path=det['raw_path'],
+            overlay_path=det['overlay_path'],
         )
-        if tri.result is not None:
-            s['triangulation_state'].update({
-                'xyz': list(tri.result.tip_xyz_mm),
-                'target_xy': list(tri.result.target_xy_mm),
-                'max_residual_mm': tri.result.max_residual_mm,
-                'rms_residual_mm': tri.result.rms_residual_mm,
-                'max_baseline_ratio': tri.result.max_baseline_ratio,
-                'max_angle_deg': math.degrees(tri.result.max_angle_rad),
-                'ray_residuals_mm': tri.result.ray_residuals_mm,
-                'reproj_errors_px': tri.result.reproj_errors_px,
+        state['effective_views'] = len(tri.views)
+        state['skipped_poses'] = tri.skipped_poses
+        state['used_view_indices'] = [v.index for v in tri.views]
+        result = tri.result
+        if result is not None:
+            state.update({
+                'xyz': result.tip_xyz_mm,
+                'target_xy': result.target_xy_mm,
+                'max_residual_mm': result.max_residual_mm,
+                'rms_residual_mm': result.rms_residual_mm,
+                'max_baseline_ratio': result.max_baseline_ratio,
+                'max_angle_deg': math.degrees(result.max_angle_rad),
+                'ray_residuals_mm': result.ray_residuals_mm,
+                'reproj_errors_px': [v if math.isfinite(v) else None for v in result.reproj_errors_px],
+                'xy_loo_max_mm': result.xy_loo_max_mm,
+                'xy_loo_deltas_mm': result.xy_loo_deltas_mm,
+                'xy_stable': result.xy_stable,
+                'accepted': result.ok,
+                'reason': result.reason,
             })
-        s['triangulation_record'] = {
-            'views': s['triangulation_state']['views'],
-            'result': s['triangulation_state'],
-        }
         if step == 'failed':
             return self.fail(
                 tri.failure or '三角定位失败',
                 code='TOOLOFFSET-TRIANGULATION',
                 where='主相机三角定位',
-                hint='检查 camera.yaml 标定精度、模组行程及视角基线范围。',
+                hint='检查 camera.yaml 标定精度、标定尖视野和模组实际拍照坐标。',
             )
         if step == 'move':
-            target = tuple(float(v) for v in tri.target_pose)
-            self.publish('triangulate', f'三角定位 第 {shot_idx}/≥3 张完成，等待移至下一视角', next_camera_xyz=list(target))
+            target = tri.target_pose
+            detail = reason or (result.reason if result else '') or '采图完成'
+            self.publish('triangulate', f'视角 {shot_idx}：{detail}，等待移至下一视角', next_camera_xyz=target)
             return self.set_reply(90, {'scan_xyz': target})
-        # 三角定位完成，回 91 等待 PLC 100/110
         s['phase'] = 'wait_tool_start'
-        ctx.events.emit('tooloffset_triangulation_done', task_id=bb.read('task_id'), **s['triangulation_state'])
-        self.publish('wait_tool_start', f"三角定位完成（{len(tri.views)} 视角，最大残差 {tri.result.max_residual_mm:.4f} mm），等待 PLC 100/110")
-        return self.set_reply(91)
+        ctx.events.emit('tooloffset_triangulation_done', task_id=bb.read('task_id'), **state)
+        self.publish('wait_tool_start', f"三角定位完成（{len(tri.views)} 个有效视角，留一法 XY 变化 {result.xy_loo_max_mm:.4f} mm），等待 PLC 100/110")
+        status = self.set_reply(91)
+        _write_session_record(ctx, s, 'in_progress')
+        return status
 
     def _handle_tool_align(self):
         bb, ctx = self._blackboard, self.ctx

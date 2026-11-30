@@ -333,6 +333,7 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
         record_directory=str(tmp_path / "runs"),
         tool_offset={
             **cfg.tool_offset,
+            "ref_tip_top": {**cfg.tool_offset["ref_tip_top"], "backend": "legacy"},
             "settle_window_s": 0.005,
             "triangulation": {
                 **cfg.tool_offset["triangulation"],
@@ -418,7 +419,7 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
                         break
                     assert rep["func_code"] == 90, app.events.status.data.get("tooloffset")
                     plc.set_actual_xyz(rep["scan_xyz"])
-                assert tri_steps >= 3
+                assert 4 <= tri_steps <= 6
 
                 plc.set_actual_xyz((p0_xy[0], p0_xy[1], p0_z))
                 req_code = 100 if tool == 1 else 110
@@ -483,7 +484,8 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
                 expected_xy = np.array(tip_true[:2]) + tool_offsets[rec["tool"]]
                 assert aligned_xy == pytest.approx(expected_xy, abs=0.01)
                 assert any(sd.glob("tri_s01_ovl.png"))
-                assert any(sd.glob("align_s04_front_ovl.png"))
+                first_align = rec["alignment"]["rounds"][0]["step"]
+                assert (sd / f"align_s{first_align:02d}_front_ovl.png").is_file()
 
             # 5) 130 坐标不一致 -> 回 99，且不覆写已保存结果
             state["active_tool"] = 1

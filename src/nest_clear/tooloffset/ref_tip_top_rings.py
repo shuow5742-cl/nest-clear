@@ -701,6 +701,7 @@ def render_ref_tip_top_rings_overlay(
     legacy_point_uv: tuple[float, float] | None = None,
     title: str | None = None,
     crop_size: int = 600,
+    show_legacy: bool = True,
 ) -> np.ndarray:
     """绘制锥区域放大图（含各圈拟合椭圆、外推锥尖与旧识别器对比点）。"""
     arr = np.asarray(image)
@@ -756,9 +757,9 @@ def render_ref_tip_top_rings_overlay(
         ]
     else:
         lines = [f"{header}识别失败：{result.diagnostic}"]
-    if legacy_point_uv is None:
+    if show_legacy and legacy_point_uv is None:
         lines.append("旧RefTipTopDetector: 失败 (候选不唯一/未检出)")
-    else:
+    elif show_legacy:
         lines.append(f"旧RefTipTopDetector: ({legacy_point_uv[0]:.2f}, {legacy_point_uv[1]:.2f})")
     for i, text in enumerate(lines):
         draw.text((10, 10 + i * 22), text, font=font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))

@@ -1,6 +1,9 @@
 """主相机标定尖检测与多视角三角定位测试（T86-2）。"""
+from contextlib import contextmanager
 from dataclasses import replace
+import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 import time
 
@@ -30,8 +33,10 @@ from nest_clear.tooloffset.triangulation import (
     verify_target_xy_consistency,
 )
 from nest_clear.tooltip.store import initialize_tools
-from nest_clear.vision.geometry import Calibration
+from nest_clear.vision.geometry import Calibration, load_calibration
 from nest_clear.workers.tooloffset import ToolOffsetWorker
+
+from test_tooloffset_alignment import _render_cone_for_pose
 
 
 def _oblique_calibration() -> tuple[Calibration, tuple[int, int]]:
@@ -185,20 +190,14 @@ def test_triangulation_noiseless_and_noisy_accuracy_with_06deg_tilt():
     # 标定尖实际在 (92.0, 30.0, 12.0)，相机在 (162.0, 70.0, 122.0) 时光心在 (109.5, 30.0, 122.0)，处于 X+ 一侧斜看
     tip_true = (92.0, 30.0, 12.0)
     first_pose = (162.0, 70.0, 122.0)
-    travel = ((162.0, 260.0), (0.0, 160.0), (80.0, 150.0))
     tcfg = TriangulationConfig(
-        frames_per_shot=3,
-        baseline_min_mm=20.0,
-        baseline_max_mm=30.0,
-        min_views=3,
-        max_views=5,
         max_ray_residual_mm=0.02,
         min_baseline_ratio=0.15,
         approx_tip_z_mm=12.0,
     )
 
     # 1) 无噪声精确投影三角定位：XY 误差 <= 0.002 mm
-    sess = TriangulationSession(cal, travel, image_size, tcfg)
+    sess = TriangulationSession(cal, first_pose, image_size, tcfg)
     pose = first_pose
     while True:
         uv = project_point(tip_true, pose, cal)
@@ -208,11 +207,9 @@ def test_triangulation_noiseless_and_noisy_accuracy_with_06deg_tilt():
             break
         pose = sess.target_pose
         assert pose is not None
-        assert pose[0] >= first_pose[0] - 1e-9
-        bl = math.hypot(pose[0] - first_pose[0], pose[1] - first_pose[1])
-        assert 20.0 - 1e-6 <= bl <= 30.0 + 1e-6
-        assert travel[0][0] <= pose[0] <= travel[0][1]
-        assert travel[1][0] <= pose[1] <= travel[1][1]
+        assert first_pose[0] <= pose[0] <= first_pose[0] + 10.0
+        assert first_pose[1] - 10.0 <= pose[1] <= first_pose[1] + 10.0
+        assert pose[2] == first_pose[2]
         pred = project_point(tip_true, pose, cal)
         assert pred is not None
         assert 0.1 * image_size[0] <= pred[0] <= 0.9 * image_size[0]
@@ -232,7 +229,7 @@ def test_triangulation_noiseless_and_noisy_accuracy_with_06deg_tilt():
     # （用真实像素重投影 + 0.12 px 噪声 3 帧中位，同时用真实 RefTipTopDetector 验证合成图像）
     det = RefTipTopDetector()
     rng = np.random.default_rng(123)
-    sess_noisy = TriangulationSession(cal, travel, image_size, tcfg)
+    sess_noisy = TriangulationSession(cal, first_pose, image_size, tcfg)
     pose = first_pose
     while True:
         # 用 4024x3036 的 1/4 缩略验证 RefTipTopDetector，并用真 K 投影+检测抖动做 3 帧中位
@@ -274,11 +271,10 @@ def test_triangulation_adaptive_4th_5th_view_and_failure():
     cal, image_size = _oblique_calibration()
     tip_true = (92.0, 30.0, 12.0)
     first_pose = (162.0, 70.0, 122.0)
-    travel = ((162.0, 260.0), (0.0, 160.0), (80.0, 150.0))
 
-    # 让第 3 个视角有较大射线偏差但第 4 个视角不增加、反而用残差阈值触发加拍，或者用过大误差导致 5 个视角后失败
-    tcfg = TriangulationConfig(min_views=3, max_views=5, max_ray_residual_mm=0.02, min_baseline_ratio=0.15, approx_tip_z_mm=12.0)
-    sess = TriangulationSession(cal, travel, image_size, tcfg)
+    # 注入一个视角偏差，验证补拍后未达门限时失败。
+    tcfg = TriangulationConfig(max_views=5, max_ray_residual_mm=0.02, min_baseline_ratio=0.15, approx_tip_z_mm=12.0)
+    sess = TriangulationSession(cal, first_pose, image_size, tcfg)
 
     uv1 = project_point(tip_true, first_pose, cal)
     assert sess.add_observation(first_pose, uv1) == "move"
@@ -306,6 +302,7 @@ class _SimPLC(AsyncRequestWorker):
         super().__init__()
         self.request = (0, 0, None)
         self.actual = (162.0, 70.0, 122.0)
+        self.first_actual = None
         self.replies = {}
 
     def execute(self, payload):
@@ -313,7 +310,9 @@ class _SimPLC(AsyncRequestWorker):
         if op == "request":
             return self.request
         if op == "actual":
-            return self.actual
+            actual = self.first_actual or self.actual
+            self.first_actual = None
+            return actual
         if op == "calibration_final":
             return self.actual
         if op == "reply":
@@ -330,15 +329,77 @@ class _SimMainCamera(AsyncRequestWorker):
         self.tip_xyz = tip_xyz
         self.size = size
         self.blank = False
-        self.rng = np.random.default_rng(42)
 
     def execute(self, payload):
         if self.blank:
             return np.full((self.size[1], self.size[0]), 230, dtype=np.uint8), {}
-        return _render_projected_cone(self.plc.actual, self.tip_xyz, self.cal, self.size, noise_sigma=0.8, rng=self.rng), {}
+        return _render_cone_for_pose(self.plc.actual, self.tip_xyz, self.cal, self.size), {}
 
 
-def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path):
+@pytest.fixture
+def run_90(tmp_path):
+    @contextmanager
+    def run(plc, cam, cal, *, backend=None, calibration_path=None, **tri_overrides):
+        cfg = load_config("config/nest_clear.yaml")
+        top = cfg.tool_offset["ref_tip_top"]
+        if backend is not None:
+            top = {**top, "backend": backend}
+        cal_dir = tmp_path / "calibration"
+        cal_dir.mkdir()
+        initialize_tools(cal_dir / "tools.yaml")
+        cam_path = cal_dir / "camera.yaml"
+        if calibration_path is None:
+            cam_path.write_text("test", encoding="utf-8")
+        else:
+            cam_path = calibration_path
+        cfg = replace(
+            cfg,
+            tools=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+            tool_calibration=replace(cfg.tool_calibration, directory=str(cal_dir)),
+            tool_offset={
+                **cfg.tool_offset,
+                "ref_tip_top": top,
+                "settle_window_s": 0.001,
+                "triangulation": {
+                    **cfg.tool_offset["triangulation"],
+                    **tri_overrides,
+                },
+            },
+        )
+
+        events = EventRecorder(tmp_path, run=True)
+        board = WorldBoard()
+        clock = BTClock(board)
+        for w in (plc, cam, ToolOffsetWorker()):
+            clock.attach_worker(w)
+
+        batch = build_batch(board, cfg, [], RequestTracker(0), events, calibration=cal, calibration_path=cam_path)
+        handle = clock.submit(batch)
+
+        def until(pred, timeout=45.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                clock.tick_once()
+                assert handle.result is None
+                if pred():
+                    return
+                time.sleep(0.001)
+            raise AssertionError("等待超时")
+
+        def request(task_id: int, code: int):
+            plc.request = (task_id, code, 1)
+            until(lambda: task_id in plc.replies)
+            return plc.replies[task_id]
+
+        try:
+            yield request, batch.blackboard
+        finally:
+            clock.shutdown()
+
+    return run
+
+
+def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path, run_90):
     cal, _ = _oblique_calibration()
     # 使用快速尺寸相机（内参按 1/4 缩放保持视场一致）跑完整 BT 状态机与图像保存
     cal_bt = Calibration(
@@ -351,56 +412,10 @@ def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path):
     img_size = (1006, 759)
     tip_true = (92.0, 30.0, 12.0)
 
-    cfg = load_config("config/nest_clear.yaml")
-    cal_dir = tmp_path / "calibration"
-    cal_dir.mkdir()
-    initialize_tools(cal_dir / "tools.yaml")
-    cam_path = cal_dir / "camera.yaml"
-    cam_path.write_text("test", encoding="utf-8")
-    cfg = replace(
-        cfg,
-        tools=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
-        tool_calibration=replace(cfg.tool_calibration, directory=str(cal_dir)),
-        travel=((160.0, 260.0), (0.0, 160.0), (80.0, 150.0)),
-        tool_offset={
-            **cfg.tool_offset,
-            "settle_window_s": 0.001,
-            "triangulation": {
-                **cfg.tool_offset["triangulation"],
-                "approx_tip_z_mm": 12.0,
-                "max_ray_residual_mm": 0.15,
-            },
-        },
-    )
-
-    events = EventRecorder(tmp_path, run=True)
-    board = WorldBoard()
     plc = _SimPLC()
     plc.actual = (162.0, 70.0, 122.0)
     cam = _SimMainCamera(plc, cal_bt, tip_true, img_size)
-    clock = BTClock(board)
-    for w in (plc, cam, ToolOffsetWorker()):
-        clock.attach_worker(w)
-
-    batch = build_batch(board, cfg, [], RequestTracker(0), events, calibration=cal_bt, calibration_path=cam_path)
-    handle = clock.submit(batch)
-
-    def until(pred, timeout=20.0):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            clock.tick_once()
-            assert handle.result is None
-            if pred():
-                return
-            time.sleep(0.001)
-        raise AssertionError("等待超时")
-
-    def request(task_id: int, code: int):
-        plc.request = (task_id, code, 1)
-        until(lambda: task_id in plc.replies)
-        return plc.replies[task_id]
-
-    try:
+    with run_90(plc, cam, cal_bt, backend="legacy", approx_tip_z_mm=12.0) as (request, board):
         task = 1
         poses_seen = []
         while True:
@@ -415,8 +430,8 @@ def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path):
             plc.actual = tuple(float(v) for v in nxt)
             task += 1
 
-        assert len(poses_seen) >= 3
-        session = batch.blackboard.read("tooloffset_session")
+        assert len(poses_seen) >= 4
+        session = board.read("tooloffset_session")
         state = session["triangulation_state"]
         assert len(state["views"]) == len(poses_seen)
         assert state["xyz"] is not None
@@ -435,6 +450,162 @@ def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path):
         task += 1
         func_err, coords_err = request(task, 90)
         assert (func_err, coords_err) == (99, {"pc_tool_id": 1})
-        assert batch.blackboard.read("mode") == Mode.IDLE
-    finally:
-        clock.shutdown()
+        assert board.read("mode") == Mode.IDLE
+
+
+FIELD_DATA = Path("/home/shuow/nest-clear-field/20261130_maincam_reftip")
+
+
+class _ReplayMainCamera(AsyncRequestWorker):
+    name = "camera"
+
+    def __init__(self, plc, views_dir, segments):
+        super().__init__()
+        self.plc = plc
+        self.segments = segments
+        self.paths = {int(p.name.split("_")[1]): p for p in views_dir.glob("frame_*.png")}
+        self.next_frame = 0
+        self.previous_pose = None
+
+    def execute(self, payload):
+        if self.previous_pose != self.plc.actual:
+            self.previous_pose = self.plc.actual
+            self.next_frame = 0
+        segment = min(self.segments, key=lambda s: math.dist(s["pose_mm"], self.plc.actual))
+        lo, hi = segment["trimmed_range"]
+        # 长段均匀抽取 8 帧，短段重复样本以模拟同一位置连续曝光。
+        frames = np.rint(np.linspace(lo, hi, 8)).astype(int) if hi - lo + 1 >= 8 else range(lo, hi + 1)
+        number = frames[self.next_frame % len(frames)]
+        self.next_frame += 1
+        image = cv2.imread(str(self.paths[number]), cv2.IMREAD_UNCHANGED)
+        assert image is not None
+        return image, {"replay_frame": int(number)}
+
+
+def test_bt_90_rings_field_replay(tmp_path, run_90):
+    views_dir = FIELD_DATA / "views5"
+    if not views_dir.is_dir():
+        pytest.skip("views5 实拍回放目录不存在")
+    report = json.loads((FIELD_DATA / "analysis/summary.json").read_text())
+    ranges = [(202, 312), (318, 319), (325, 329), (339, 342), (353, 355), (364, 367)]
+    segments = [s for s in report["segments"] if tuple(s["trimmed_range"]) in ranges]
+    assert len(segments) == len(ranges)
+    path = FIELD_DATA / "camera.yaml"
+    plc = _SimPLC()
+    plc.actual = first_pose = tuple(segments[0]["pose_mm"])
+    camera = _ReplayMainCamera(plc, views_dir, segments)
+
+    with run_90(plc, camera, load_calibration(path), calibration_path=path) as (request, board):
+        for task in range(1, 7):
+            func, coords = request(task, 90)
+            assert coords["pc_tool_id"] == 1
+            if func != 90:
+                break
+            plc.actual = tuple(coords["scan_xyz"])
+            assert plc.actual[0] - first_pose[0] in (0.0, 10.0)
+            assert plc.actual[1] - first_pose[1] in (-10.0, 0.0, 10.0)
+            assert plc.actual[2] == first_pose[2]
+        record = json.loads(next(tmp_path.glob("**/session_record.json")).read_text())
+        assert func == 91, record["reason"]
+        state = board.read("tooloffset_session")["triangulation_state"]
+        reference_xy = report["triangulation_rings"]["tip_xyz_mm"][:2]
+        assert math.dist(state["target_xy"], reference_xy) <= 0.02
+        assert state["xy_loo_max_mm"] <= 0.02
+        assert state["max_residual_mm"] <= 0.08
+        assert 4 <= state["effective_views"] <= 6
+        assert record["replies"][-1]["reply_func"] == 91
+        for view in record["triangulation"]["views"]:
+            assert view["backend"] == "rings"
+            assert len(view["frames"]) == len(view["raw_paths"]) == view["frame_count"] == 8
+            assert all((tmp_path / path).is_file() for path in view["raw_paths"])
+            assert (tmp_path / view["overlay_path"]).is_file()
+            assert all("uv" in frame and "diagnostic" in frame for frame in view["frames"])
+        print(
+            f'回放 {state["effective_views"]}/{task} 个有效视角，XYZ={state["xyz"]} mm，'
+            f'XY 与 T102-A 相差 {math.dist(state["target_xy"], reference_xy):.6f} mm，'
+            f'留一法 {state["xy_loo_max_mm"]:.6f} mm，最大残差 {state["max_residual_mm"]:.6f} mm，'
+            f'RMS {state["rms_residual_mm"]:.6f} mm，基线比 {state["max_baseline_ratio"]:.6f}'
+        )
+
+
+def test_view_plan_skips_outside_center_and_stays_in_first_pose_range():
+    cal, size = _oblique_calibration()
+    first_pose = (162.0, 70.0, 122.0)
+    # 起点到右侧边界很近，Y+10 的预测点会越过中央 80%。
+    tip = (92.0, 5.0, 12.0)
+    session = TriangulationSession(cal, first_pose, size, TriangulationConfig(approx_tip_z_mm=12.0))
+    plan = [first_pose]
+    while session.add_observation(plan[-1], project_point(tip, plan[-1], cal)) == "move":
+        plan.append(session.target_pose)
+    assert plan == [first_pose, (172.0, 70.0, 122.0), (162.0, 60.0, 122.0), (172.0, 60.0, 122.0)]
+    assert session.skipped_poses == [(162.0, 80.0, 122.0), (172.0, 80.0, 122.0)]
+    assert all(162 <= x <= 172 and 60 <= y <= 80 and z == 122 for x, y, z in plan)
+
+
+@pytest.mark.parametrize("scenario", ["retry_ok", "retry_fail", "jitter", "xy_unstable"])
+def test_bt_90_frame_quality_and_loo(tmp_path, run_90, monkeypatch, scenario):
+    from nest_clear.tooloffset.ref_tip_top_rings import RefTipTopRingsDetector, RefTipTopRingsResult
+
+    cal, _ = _oblique_calibration()
+    plc = _SimPLC()
+    first_pose = plc.actual
+    if scenario == "retry_ok":
+        plc.first_actual = (162.01, 70.01, 122.01)
+    # 用 1/4 内参与图像尺寸减少 PNG I/O，注入等效的亚像素识别结果。
+    cal = replace(cal, K=np.diag([0.25, 0.25, 1.0]) @ cal.K)
+    tip = (92.0, 30.0, 12.0)
+    camera = _SimMainCamera(plc, cal, tip, (1006, 759))
+    camera.blank = True
+    calls = {}
+
+    def detect(_detector, _image):
+        pose = plc.actual
+        index = calls[pose] = calls.get(pose, 0) + 1
+        if pose == first_pose and (
+            scenario == "retry_fail" or scenario == "retry_ok" and (index <= 4 or 9 <= index <= 11)
+        ):
+            return RefTipTopRingsResult(diagnostic="模拟遮挡")
+        u, v = project_point(tip, pose, cal)
+        if scenario == "jitter" and pose == (172.0, 70.0, 122.0):
+            u += 3 if index % 2 else -3
+        if scenario == "xy_unstable" and pose == first_pose:
+            u += 0.75
+        return RefTipTopRingsResult(point_uv=(u, v), focused=True, quality=1.0, extrap_rms_px=0.1)
+
+    monkeypatch.setattr(RefTipTopRingsDetector, "detect", detect)
+    with run_90(plc, camera, cal, approx_tip_z_mm=12.0) as (request, _):
+        for task in range(1, 7):
+            func, coords = request(task, 90)
+            if func != 90:
+                break
+            if scenario == "retry_ok" and task == 1:
+                assert coords["scan_xyz"] == pytest.approx((172.01, 70.01, 122.01))
+            plc.actual = tuple(coords["scan_xyz"])
+        record = json.loads(next(tmp_path.glob("**/session_record.json")).read_text())
+        tri = record["triangulation"]["result"]
+        assert len(record["requests"]) == len(record["replies"]) == task
+        if scenario in ("retry_ok", "retry_fail"):
+            attempts = tri["views"][0]["attempts"]
+            assert calls[first_pose] == 16
+            assert len(attempts) == 2
+            images = [raw for attempt in attempts for raw in attempt["raw_paths"]]
+            assert len(images) == len(set(images)) == 16
+            assert all((tmp_path / image).is_file() for image in images)
+            if scenario == "retry_ok":
+                assert func == 91
+                assert [a["success_count"] for a in attempts] == [4, 5]
+            else:
+                assert func == 99 and task == 1
+                assert "原位重拍后仍识别不足" in record["reason"]
+        elif scenario == "jitter":
+            assert func == 91 and task == 5
+            assert tri["used_view_indices"] == [1, 3, 4, 5]
+            assert tri["views"][1]["reason"].startswith("抖动大")
+            assert tri["views"][1]["std_uv"] == pytest.approx([3, 0])
+            assert tri["target_xy"] == pytest.approx(tip[:2])
+        else:
+            assert func == 99 and task == 6
+            assert tri["max_residual_mm"] < 0.08
+            assert tri["xy_loo_max_mm"] > 0.02
+            assert tri["xy_stable"] is False
+            assert "留一法 XY 最大变化" in record["reason"]

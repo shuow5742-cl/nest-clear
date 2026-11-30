@@ -743,13 +743,13 @@ class App:
         left.rowconfigure(1, weight=2, minsize=250)
 
         tri_card = self.card(left, '主相机三角定位视角叠加图 · 点击放大', 0, 0)
-        for col in range(5):
+        for col in range(6):
             tri_card.columnconfigure(col, weight=1, uniform='tri_thumbs')
         tri_card.rowconfigure(0, weight=1)
         tri_card.grid_propagate(False)
         self.offset_tri_pics = []
         self.offset_tri_labels = []
-        for idx in range(5):
+        for idx in range(6):
             slot = tk.Frame(tri_card, bg=WHITE)
             slot.grid(row=0, column=idx, sticky='nsew', padx=3)
             slot.columnconfigure(0, weight=1)
@@ -790,7 +790,7 @@ class App:
         tri_info = self.card(right, '三角定位三维结果', 0, 0)
         self.offset_tri_grid = KeyValueGrid(
             tri_info,
-            ('标定尖 XYZ', '目标机台 XY', '视角 / 夹角', '射线最大残差'),
+            ('标定尖 XYZ', '目标机台 XY', '视角 / 夹角', 'XY 稳定性', '射线最大残差'),
             self.theme,
         )
         self.offset_tri_grid.grid(row=0, column=0, sticky='nsew')
@@ -1766,13 +1766,15 @@ class App:
 
         tri = data.get('triangulation') or {}
         tri_views = tri.get('views') or []
+        view_index = tri.get('view_index', len(tri_views) or 1)
+        view_total = tri.get('view_total', 6)
         align = data.get('alignment') or {}
         probe_step = align.get('probe_step') or 0
         align_iter = align.get('align_iteration') or 0
 
         stage_map = {
             'idle': ('空闲（等待 PLC 90）', '#eef2f6', INK),
-            'triangulate': (f"三角定位 第 {len(tri_views)}/≥3 张", '#dbeafe', '#1d4ed8'),
+            'triangulate': (f"三角定位 第 {view_index}/{view_total} 视角", '#dbeafe', '#1d4ed8'),
             'wait_tool_start': ('三角定位完成 · 等待 100/110', '#e0f2fe', '#0369a1'),
             'probing': (f"姿态测量 第 {max(1, probe_step)}/4 步", '#fef3c7', '#92400e'),
             'aligning': (f"对准 第 {max(1, align_iter)} 轮", '#fef3c7', '#92400e'),
@@ -1809,11 +1811,16 @@ class App:
 
         for idx, lbl in enumerate(self.offset_tri_labels, 1):
             view = tri_views[idx - 1] if idx - 1 < len(tri_views) else None
-            if view and view.get('uv'):
+            if view:
+                self.offset_tri_pics[idx - 1].grid()
+            else:
+                self.offset_tri_pics[idx - 1].grid_remove()
+            if view and not view.get('ok', True):
+                status = '抖动大' if view.get('reason', '').startswith('抖动大') else '未采用'
+                lbl.config(text=f"视角{idx} {status} {view.get('success_count', 0)}/{view.get('frame_count', 0)}帧", fg=COLORS['red'])
+            elif view and view.get('uv'):
                 uv = view['uv']
                 lbl.config(text=f"视角{idx} ({uv[0]:.1f},{uv[1]:.1f}) 质={view.get('quality', 0):.2f}", fg=INK)
-            elif view and not view.get('ok', True):
-                lbl.config(text=f"视角{idx}：失败", fg=COLORS['red'])
             else:
                 lbl.config(text=f"视角{idx}：—", fg=MUTED)
 
@@ -1822,13 +1829,20 @@ class App:
         max_res = tri.get('max_residual_mm')
         ratio = tri.get('max_baseline_ratio')
         angle_deg = tri.get('max_angle_deg')
-        views_geom = f"{len(tri_views)} 张"
+        views_geom = f"{tri.get('effective_views', len(tri_views))}/{len(tri_views)} 有效"
+        loo = tri.get('xy_loo_max_mm')
+        if loo is not None:
+            xy_conclusion = '稳定' if tri.get('xy_stable') else '不稳定'
+            xy_status = f"{loo:.4f} / {tri.get('xy_loo_tol_mm', 0.02):.3f} mm · {xy_conclusion}"
+        else:
+            xy_status = '无法评估' if tri.get('xy_stable') is False else '—'
         if ratio is not None and angle_deg is not None:
             views_geom += f"  (基线比 {ratio:.3f} / {angle_deg:.1f}°)"
         self.offset_tri_grid.set({
             '标定尖 XYZ': f"({xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f}) mm" if xyz else '—',
             '目标机台 XY': f"({target_xy[0]:.4f}, {target_xy[1]:.4f}) mm" if target_xy else '—',
             '视角 / 夹角': views_geom if tri_views else '—',
+            'XY 稳定性': xy_status,
             '射线最大残差': f"{max_res:.4f} mm" if max_res is not None else '—',
         })
 

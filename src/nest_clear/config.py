@@ -504,6 +504,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _fail("tool_offset", "应为映射")
     new_offset_defaults = {
         "ref_tip_top": {
+            "backend": "rings",
             "bg_kernel_px": 101,
             "min_contrast": 25.0,
             "contrast_ratio": 0.18,
@@ -517,13 +518,14 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "base_trim_frac": 0.25,
         },
         "triangulation": {
-            "frames_per_shot": 3,
-            "frame_std_max_px": 0.3,
+            "frames_per_shot": 8,
+            "frame_std_max_px": 2.0,
             "baseline_min_mm": 20.0,
             "baseline_max_mm": 30.0,
-            "min_views": 3,
-            "max_views": 5,
-            "max_ray_residual_mm": 0.02,
+            "min_views": 4,
+            "max_views": 6,
+            "max_ray_residual_mm": 0.08,
+            "xy_loo_tol_mm": 0.02,
             "min_baseline_ratio": 0.15,
             "approx_tip_z_mm": None,
             "station_bounds_mm": None,
@@ -573,6 +575,8 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         if not isinstance(offset[key], list) or not offset[key] or any(not isinstance(v, str) or len(v) != 3 or v[0] != "T" or not v[1:].isdigit() or int(v[1:]) > 31 for v in offset[key]):
             _fail("tool_offset." + key, "须为 T00–T31 列表")
     top_cfg = _mapping({**new_offset_defaults["ref_tip_top"], **(offset["ref_tip_top"] if isinstance(offset["ref_tip_top"], dict) else _fail("tool_offset.ref_tip_top", "应为映射"))}, "tool_offset.ref_tip_top", list(new_offset_defaults["ref_tip_top"]))
+    if top_cfg["backend"] not in ("rings", "legacy"):
+        _fail("tool_offset.ref_tip_top.backend", "应为 rings 或 legacy")
     if type(top_cfg["bg_kernel_px"]) is not int or top_cfg["bg_kernel_px"] < 3 or top_cfg["bg_kernel_px"] % 2 != 1:
         _fail("tool_offset.ref_tip_top.bg_kernel_px", "须为不小于 3 的奇数")
     for key in ("min_area_px", "max_area_px", "tip_skip_px"):
@@ -585,16 +589,33 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if not 0 < top_cfg["contrast_ratio"] < 1 or not 0 < top_cfg["base_trim_frac"] < 0.8 or top_cfg["max_apex_angle_deg"] <= top_cfg["min_apex_angle_deg"]:
         _fail("tool_offset.ref_tip_top", "比例或顶角范围无效")
     offset["ref_tip_top"] = top_cfg
-    tri_cfg = _mapping({**new_offset_defaults["triangulation"], **(offset["triangulation"] if isinstance(offset["triangulation"], dict) else _fail("tool_offset.triangulation", "应为映射"))}, "tool_offset.triangulation", list(new_offset_defaults["triangulation"]))
+    tri_raw = offset["triangulation"]
+    if not isinstance(tri_raw, dict):
+        _fail("tool_offset.triangulation", "应为映射")
+    tri_raw = dict(tri_raw)
+    tri_defaults = new_offset_defaults["triangulation"]
+    # 已部署配置曾把旧默认值写在 YAML 中。识别旧版组合，在读取时迁移。
+    if tri_raw.get("min_views") == 3 or tri_raw.get("frames_per_shot") == 3:
+        old_defaults = {
+            "min_views": 3, "max_views": 5, "frames_per_shot": 3,
+            "frame_std_max_px": 0.3, "max_ray_residual_mm": 0.02,
+        }
+        for key, value in old_defaults.items():
+            if tri_raw.get(key) == value:
+                tri_raw[key] = tri_defaults[key]
+    tri_cfg = _mapping({**tri_defaults, **tri_raw}, "tool_offset.triangulation", list(tri_defaults))
     for key in ("frames_per_shot", "min_views", "max_views"):
-        if type(tri_cfg[key]) is not int or tri_cfg[key] < 1:
-            _fail("tool_offset.triangulation." + key, "须为正整数")
-    if tri_cfg["min_views"] < 3 or tri_cfg["max_views"] < tri_cfg["min_views"]:
-        _fail("tool_offset.triangulation", "视角数须满足 3 <= min_views <= max_views")
-    for key in ("frame_std_max_px", "baseline_min_mm", "baseline_max_mm", "max_ray_residual_mm", "min_baseline_ratio", "center_margin_frac", "position_tolerance_mm"):
+        if type(tri_cfg[key]) is not int:
+            _fail("tool_offset.triangulation." + key, "须为整数")
+    if tri_cfg["frames_per_shot"] < 5:
+        _fail("tool_offset.triangulation.frames_per_shot", "须至少拍摄 5 帧")
+    if not 4 <= tri_cfg["min_views"] <= tri_cfg["max_views"] <= 6:
+        _fail("tool_offset.triangulation", "视角数须满足 4 <= min_views <= max_views <= 6")
+    for key in ("frame_std_max_px", "baseline_min_mm", "baseline_max_mm", "max_ray_residual_mm",
+                "xy_loo_tol_mm", "min_baseline_ratio", "center_margin_frac", "position_tolerance_mm"):
         tri_cfg[key] = _number(tri_cfg[key], "tool_offset.triangulation." + key, True)
-    if tri_cfg["baseline_max_mm"] < tri_cfg["baseline_min_mm"] or not 0 < tri_cfg["center_margin_frac"] < 0.5:
-        _fail("tool_offset.triangulation", "基线范围或画面边距无效")
+    if not 0.10 <= tri_cfg["center_margin_frac"] < 0.5:
+        _fail("tool_offset.triangulation.center_margin_frac", "边距须在 0.10 到 0.5 之间")
     if tri_cfg["approx_tip_z_mm"] is not None:
         tri_cfg["approx_tip_z_mm"] = _number(tri_cfg["approx_tip_z_mm"], "tool_offset.triangulation.approx_tip_z_mm")
     if tri_cfg["station_bounds_mm"] is not None:

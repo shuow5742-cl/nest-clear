@@ -223,12 +223,14 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         assert next(iter(ui.exposure_table.rows.values()))['tags'] == ('recommended',)
         ui.update_preview({'pid': 1, 'preview': {'on': False}})
         assert not any(hasattr(ui, attr) for attr in ('offset_tool_buttons', 'offset_mode_buttons', 'offset_start', 'offset_place'))
-        assert len(ui.offset_tri_pics) == 5
+        assert len(ui.offset_tri_pics) == 6
         assert ui.offset_abort.options['state'] == 'disabled'
-        ui.update_offset({'plc_tool_id': 1, 'tooloffset': {'phase': 'triangulate', 'plc_tool_id': 1, 'triangulation': {'views': [{'index': 1, 'uv': [515.0, 360.0], 'quality': 0.91}]}} , 'command_seq': 0})
+        ui.update_offset({'plc_tool_id': 1, 'tooloffset': {'phase': 'triangulate', 'plc_tool_id': 1, 'triangulation': {'views': [{'index': 1, 'uv': [515.0, 360.0], 'quality': 0.91}], 'view_index': 2, 'view_total': 6, 'xy_loo_max_mm': 0.018, 'xy_stable': True}} , 'command_seq': 0})
         assert ui.offset_abort.options['state'] == 'normal'
         assert ui.offset_plc_id.options['text'] == '40905=1'
-        assert '三角定位' in ui.offset_stage.options['text']
+        assert '第 2/6 视角' in ui.offset_stage.options['text']
+        assert ui.offset_tri_grid.values_data['XY 稳定性'] == '0.0180 / 0.020 mm · 稳定'
+        assert ui.offset_tri_pics[0].visible and not ui.offset_tri_pics[1].visible
         assert '515.0' in ui.offset_tri_labels[0].options['text']
         ui.update_offset({'plc_tool_id': 1, 'tooloffset': {'phase': 'failed', 'tool': 1, 'plc_tool_id': 1, 'message': '会碰到标定尖', 'failure_code': 'TOOLOFFSET-COLLISION', 'failure_what': '预测间隙 0.7mm', 'failure_where': '防撞', 'failure_hint': '抬高 Z'}, 'command_seq': 0})
         assert ui.offset_abort.options['state'] == 'disabled'
@@ -615,7 +617,8 @@ def test_offset_heading_identifies_tool(tmp_path, monkeypatch, tool, color):
     ui.offset_failure_detail = Widget()
     ui.offset_warning = Widget()
     ui.offset_caution = Widget()
-    ui.offset_tri_labels = [Widget() for _ in range(5)]
+    ui.offset_tri_labels = [Widget() for _ in range(6)]
+    ui.offset_tri_pics = [Widget() for _ in range(6)]
     ui.offset_tri_grid = SimpleNamespace(set=lambda values: None)
     ui.offset_align_grid = SimpleNamespace(set=lambda values: None)
     ui.offset_compare_grid = SimpleNamespace(set=lambda values: None)
@@ -657,7 +660,7 @@ def test_restart_clears_old_images_keeps_status(tmp_path, monkeypatch):
 
     names = (
         'latest', 'camcal_latest', 'preview_latest',
-        'tooloffset_tri_1', 'tooloffset_tri_2', 'tooloffset_tri_3', 'tooloffset_tri_4', 'tooloffset_tri_5',
+        'tooloffset_tri_1', 'tooloffset_tri_2', 'tooloffset_tri_3', 'tooloffset_tri_4', 'tooloffset_tri_5', 'tooloffset_tri_6',
         'tooloffset_front_latest', 'tooloffset_side_latest',
         'pickacc_latest', 'pickacc_crop', 'depthcal_roi', 'depthcal_center', 'baseline_front', 'baseline_side',
         'calib_front_latest', 'calib_side_latest', 'auto_baseline_front', 'auto_baseline_side',

@@ -89,94 +89,112 @@ class ToolOffsetWorker(AsyncRequestWorker):
     name = 'tooloffset'
 
     def _execute_triangulate_shot(self, payload):
-        """在后台线程检测 3 帧主相机标定尖并保存原图与诊断叠加图。"""
-        from nest_clear.tooloffset.ref_tip_top import RefTipTopDetector, render_ref_tip_top_overlay
-
-        ctx, session = payload['context'], payload['session']
-        frames = payload['frames']
-        shot_idx = int(payload['shot_index'])
+        """保存每帧原图与检测诊断，取成功帧中位数并输出代表帧叠加图。"""
+        ctx = payload['context']
+        shot_idx = payload['shot_index']
+        attempt = payload['attempt']
+        cfg = ctx.config.tool_offset['ref_tip_top']
         cfg_tri = ctx.config.tool_offset['triangulation']
-        detector = RefTipTopDetector(ctx.config.tool_offset['ref_tip_top'])
+        backend = cfg['backend']
+        if backend == 'rings':
+            from nest_clear.tooloffset.ref_tip_top_rings import (
+                RefTipTopRingsDetector, render_ref_tip_top_rings_overlay,
+            )
 
-        raw_paths = []
-        results = []
-        rep_image = None
-        for f_idx, item in enumerate(frames, 1):
-            image, _ = item if isinstance(item, tuple) else (item, {})
-            if rep_image is None:
-                rep_image = image
-            raw_rel = None
-            if ctx.events.run_directory is not None:
-                raw_file = ctx.events.run_directory / 'tooloffset' / session['directory'] / f'tri_s{shot_idx:02d}_f{f_idx}_raw.png'
-                raw_file.parent.mkdir(parents=True, exist_ok=True)
-                if not cv2.imwrite(str(raw_file), image):
-                    raise OSError(f'保存三角定位原图失败：{raw_file}')
-                raw_rel = str(raw_file.relative_to(ctx.events.directory))
-            raw_paths.append(raw_rel)
-            results.append(detector.detect(image))
+            detector = RefTipTopRingsDetector()
+        else:
+            from nest_clear.tooloffset.ref_tip_top import RefTipTopDetector, render_ref_tip_top_overlay
 
-        principal = (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2])) if ctx.calibration is not None else None
-        rep_res = results[0]
-        overlay = render_ref_tip_top_overlay(
-            rep_image,
-            rep_res,
-            shot_index=shot_idx,
-            principal=principal,
-            margin_frac=cfg_tri['center_margin_frac'],
-        )
-        ovl_rel = None
-        if ctx.events.run_directory is not None:
-            ovl_file = ctx.events.run_directory / 'tooloffset' / session['directory'] / f'tri_s{shot_idx:02d}_ovl.png'
-            ovl_file.parent.mkdir(parents=True, exist_ok=True)
-            if not cv2.imwrite(str(ovl_file), overlay):
-                raise OSError(f'保存三角定位叠加图失败：{ovl_file}')
-            ovl_rel = str(ovl_file.relative_to(ctx.events.directory))
-        write_live(ctx.events.directory, 'tooloffset_latest', overlay)
-        if 1 <= shot_idx <= 5:
-            write_live(ctx.events.directory, f'tooloffset_tri_{shot_idx}', overlay)
+            detector = RefTipTopDetector(cfg)
 
+        directory = ctx.events.run_directory
+        if directory is not None:
+            directory = directory / 'tooloffset' / payload['session']['directory']
+            directory.mkdir(parents=True, exist_ok=True)
+        prefix = f'tri_s{shot_idx:02d}'
+        if attempt > 1:
+            prefix += f'_a{attempt}'
+
+        def save_image(suffix, image):
+            if directory is None:
+                return None
+            path = directory / f'{prefix}_{suffix}.png'
+            if not cv2.imwrite(str(path), image):
+                raise OSError(f'保存三角定位图像失败：{path}')
+            return str(path.relative_to(ctx.events.directory))
+
+        images = [item[0] if isinstance(item, tuple) else item for item in payload['frames']]
+        raw_paths = [save_image(f'f{i}_raw', image) for i, image in enumerate(images, 1)]
+        results = [detector.detect(image) for image in images]
         frame_records = []
-        reasons = []
-        pts = []
-        for f_idx, res in enumerate(results, 1):
+        success = []
+        for idx, res in enumerate(results):
+            ok = res.point_uv is not None and res.focused
+            if ok:
+                success.append(idx)
+            details = (
+                {'ring_count': res.ring_count, 'extrap_rms_px': res.extrap_rms_px}
+                if backend == 'rings' else
+                {'contrast': res.contrast, 'edge_rms_px': res.edge_rms_px, 'apex_angle_deg': res.apex_angle_deg}
+            )
             frame_records.append({
-                'frame': f_idx,
-                'uv': list(res.point_uv) if res.point_uv is not None else None,
+                'frame': idx + 1,
+                'raw_path': raw_paths[idx],
+                'uv': res.point_uv,
+                'ok': ok,
                 'quality': res.quality,
                 'focused': res.focused,
-                'contrast': res.contrast,
-                'edge_rms_px': res.edge_rms_px,
-                'apex_angle_deg': res.apex_angle_deg,
+                'elapsed_ms': res.elapsed_ms,
                 'diagnostic': res.diagnostic,
+                **details,
             })
-            if res.point_uv is None or not res.focused:
-                reasons.append(f'第 {f_idx} 帧{res.diagnostic}')
-            else:
-                pts.append(res.point_uv)
 
-        std_uv = None
-        median_uv = None
-        if not reasons:
-            arr = np.asarray(pts, dtype=float)
-            std = np.std(arr, axis=0)
-            std_uv = (float(std[0]), float(std[1]))
-            median_uv = tuple(float(v) for v in np.median(arr, axis=0))
-            max_std = float(cfg_tri['frame_std_max_px'])
-            for axis_name, val in zip(('u', 'v'), std_uv):
-                if val > max_std:
-                    reasons.append(f'三帧 {axis_name} 标准差 {val:.3f} > {max_std:g} px（疑似未停稳）')
+        std_uv = median_uv = None
+        quality = 0.0
+        rep_idx = 0
+        if success:
+            points = np.asarray([results[i].point_uv for i in success])
+            median_uv = tuple(float(v) for v in np.median(points, axis=0))
+            std_uv = tuple(float(v) for v in np.std(points, axis=0))
+            quality = float(np.median([results[i].quality for i in success]))
+            rep_idx = success[int(np.argmin(np.linalg.norm(points - median_uv, axis=1)))]
 
-        h, w = rep_image.shape[:2]
+        image, result = images[rep_idx], results[rep_idx]
+        if backend == 'rings':
+            overlay = render_ref_tip_top_rings_overlay(
+                image, result, title=f'视角 {shot_idx} · 第 {attempt} 次', show_legacy=False,
+            )
+        else:
+            principal = (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2]))
+            overlay = render_ref_tip_top_overlay(
+                image, result, shot_index=shot_idx, principal=principal,
+                margin_frac=cfg_tri['center_margin_frac'],
+            )
+        overlay_path = save_image('ovl', overlay)
+        write_live(ctx.events.directory, 'tooloffset_latest', overlay)
+        write_live(ctx.events.directory, f'tooloffset_tri_{shot_idx}', overlay)
+
+        reason = ''
+        if len(success) < 5:
+            failures = [f"第 {f['frame']} 帧：{f['diagnostic']}" for f in frame_records if not f['ok']]
+            reason = f'标定尖识别仅成功 {len(success)}/{len(images)} 帧，至少需要 5 帧'
+            if failures:
+                reason += '；' + '；'.join(failures)
+        h, w = image.shape[:2]
         return {
-            'ok': not reasons,
-            'reason': '；'.join(reasons),
+            'ok': len(success) >= 5,
+            'reason': reason,
+            'backend': backend,
             'uv': median_uv,
             'std_uv': std_uv,
-            'quality': float(np.median([r.quality for r in results])) if results else 0.0,
+            'quality': quality,
+            'frame_count': len(images),
+            'success_count': len(success),
             'frames': frame_records,
             'raw_paths': raw_paths,
-            'raw_path': raw_paths[0] if raw_paths else None,
-            'overlay_path': ovl_rel,
+            'raw_path': raw_paths[rep_idx],
+            'overlay_path': overlay_path,
+            'overlay_frame': rep_idx + 1,
             'size': (w, h),
         }
 

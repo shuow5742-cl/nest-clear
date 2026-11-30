@@ -28,7 +28,6 @@ from nest_clear.main import Application
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooloffset.alignment import AlignConfig, ToolAlignmentSession
 from nest_clear.tooloffset.commands import send
-from nest_clear.tooloffset.triangulation import TriangulationSession
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.store import initialize_tools, load_baseline, load_tools, save_baseline, save_tools
 from nest_clear.vision.geometry import Calibration
@@ -245,6 +244,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
         record_directory=str(tmp_path / "runs"),
         tool_offset={
             **cfg.tool_offset,
+            "ref_tip_top": {**cfg.tool_offset["ref_tip_top"], "backend": "legacy"},
             "settle_window_s": 0.005,
             "triangulation": {
                 **cfg.tool_offset["triangulation"],
@@ -304,7 +304,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
         thread = threading.Thread(target=loop)
         thread.start()
         try:
-            # 1) 90 主相机三角定位仍受全局 travel 约束；之后切到 (-27, 200, -41) 做 100/110 全自动对准成功
+            # 1) 主相机完成 90 三角定位后，切到全局行程外的对刀站做 100/110。
             def run_triangulation():
                 plc.set_actual_xyz((162.0, 70.0, 122.0))
                 while True:
@@ -312,8 +312,6 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
                     if rep["func_code"] == 91:
                         break
                     assert rep["func_code"] == 90
-                    for v, (lo, hi) in zip(rep["scan_xyz"], cfg.travel):
-                        assert lo <= v <= hi
                     plc.set_actual_xyz(rep["scan_xyz"])
 
             run_triangulation()
@@ -509,14 +507,10 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     assert bb_col.read("reply_func") == 999
 
 
-def test_production_and_triangulation_still_use_global_travel() -> None:
-    """生产挑取与 90 主相机三角定位仍受主流程全局 travel 约束。"""
+def test_production_still_uses_global_travel() -> None:
+    """T102 的拍照范围变更独立于生产挑取的全局行程。"""
     cfg = load_config(ROOT / "config/nest_clear.yaml", require_tools=False)
     with pytest.raises(GuardError, match="POSITION-TRAVEL"):
         guard_position(STATION_ORIGIN, cfg.travel, "生产扫描/挑取")
     with pytest.raises(GuardError, match="POSITION-TRAVEL"):
         calculate_pick_coords(STATION_ORIGIN, cfg.tools, cfg.pick_depth_z, cfg.travel, task_id=1)
-
-    cal = Calibration(np.eye(3), np.zeros(5), np.diag([1.0, -1.0, -1.0]), np.zeros(3), -100.0)
-    tri = TriangulationSession(cal, cfg.travel, (4024, 3036), cfg.tool_offset["triangulation"])
-    assert tri.travel == cfg.travel
