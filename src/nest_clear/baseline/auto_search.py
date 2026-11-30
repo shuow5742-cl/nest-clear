@@ -10,7 +10,11 @@ from nest_clear.baseline.focus_rules import CAMERA_AXES, is_near_edge
 from nest_clear.guard import GuardError, station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip import fit_view_jacobian
-from nest_clear.tooltip.ref_cone_gap import SCALE_MODE, observable_jacobian
+from nest_clear.tooltip.ref_cone_gap import (
+    ClearanceEvaluation,
+    OnlineJacobianEstimator,
+    observable_jacobian,
+)
 
 VIEWS = ('front', 'side')
 AXIS_INDEX = {'x': 0, 'y': 1}
@@ -103,8 +107,11 @@ class AutoSearch:
         self.mm_per_px = mm_per_px or {n: .0135 for n in VIEWS}
         self.vertical_slopes = {}
         self.guard_jacobians = {}
+        self.jacobian_estimator = OnlineJacobianEstimator(innovation_gate_px=config.gross_residual_px)
         self.guard_target_z = None
         self.guard_predicted_mm = None
+        self.guard_evaluation: ClearanceEvaluation | None = None
+        self.guard_error_kind = ''
         self.z_constraints = []
         self.origin = None
         self.z_travel_mm = 0.0
@@ -129,9 +136,12 @@ class AutoSearch:
         return AXIS_INDEX[self.focus_axis_name(name)]
 
     def step(self, sample):
-        self.current = sample
         self.guard_target_z = self.guard_predicted_mm = None
+        self.guard_evaluation = None
+        self.guard_error_kind = ''
         self.last_verify = None
+        sample = self.update_guard_jacobians(sample)
+        self.current = sample
         try:
             self.target = self.generator.send(sample)
         except StopIteration:
@@ -185,39 +195,53 @@ class AutoSearch:
         if self.current.clearance is None:
             raise AutoBaselineFailed('缺少本次标准尖采样，请确认两路相机画面')
         try:
-            return self.current.clearance.minimum(
-                self.cfg.dual_gap_tolerance_mm, self.cfg.scale_mode_relative_tol,
-                joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
+            ev = self.current.clearance.evaluate(
+                gross_residual_px=self.cfg.gross_residual_px,
+                gross_gap_diff_mm=self.cfg.gross_gap_diff_mm,
+                gross_gap_diff_ratio=self.cfg.gross_gap_diff_ratio,
+                scale_margin_mm=self.cfg.safety_margin_fallback_mm,
+                scale_margin_ratio=self.cfg.scale_mode_relative_tol,
+                raise_on_gross_error=False,
             )
         except ValueError as exc:
+            self.guard_error_kind = '识别缺失'
             raise AutoBaselineFailed(f'{exc}，请检查两路标准尖视野和识别状态') from exc
+        self.guard_evaluation = ev
+        self.current = replace(self.current, clearance=replace(self.current.clearance, evaluation=ev))
+        if ev.gross_error:
+            self.guard_error_kind = '疑似识别错误'
+            raise AutoBaselineFailed(f'{ev.gross_error_reason}，请检查两路标准尖与针尖视野和识别状态')
+        return ev.conservative_gap_mm
 
-    def set_guard_jacobians(self, matrices):
+    def update_guard_jacobians(self, sample):
+        """Online RLS update of both 2x3 guard Jacobians before clearance evaluation."""
+        if sample is None or not sample.detected:
+            return sample
+        tip_uvs = {name: sample.views[name]['uv'] for name in VIEWS}
+        self.jacobian_estimator.update(sample.xyz, tip_uvs)
+        if self.jacobian_estimator.initialized:
+            self.guard_jacobians = self.jacobian_estimator.jacobians
+            if sample.clearance is not None:
+                sample = replace(
+                    sample,
+                    clearance=sample.clearance.reproject(self.mm_per_px, self.guard_jacobians),
+                )
+        return sample
+
+    def set_guard_jacobians(self, matrices, *, samples=()):
         for name in VIEWS:
             observable_jacobian(matrices[name], name)
-        self.guard_jacobians = matrices
+        seed = [
+            (s.xyz, {name: s.views[name]['uv'] for name in VIEWS})
+            for s in samples
+            if s is not None and s.detected
+        ]
+        self.guard_jacobians = self.jacobian_estimator.set_prior(matrices, seed)
         if self.current is not None and self.current.clearance is not None:
-            self.current = replace(self.current, clearance=self.current.clearance.reproject(self.mm_per_px, matrices))
-
-    def refresh_scan_guard_jacobians(self, previous, axis):
-        """Use a long lateral scan move to refine the short probe's axis response."""
-        current = self.current
-        if not (self.guard_jacobians and current.clearance and previous.detected and current.detected):
-            return
-        delta = np.subtract(current.xyz, previous.xyz)
-        if abs(delta[axis]) < self.cfg.z_probe_mm or max(abs(delta[1 - axis]), abs(delta[2])) > self.cfg.arrival_tol_mm:
-            return
-        matrices = {}
-        for name, saved in self.guard_jacobians.items():
-            matrix = np.array(saved, dtype=float)
-            duv = np.subtract(current.views[name]['uv'], previous.views[name]['uv'])
-            # Use only tool-tip motion, so cone misidentification remains visible in the residual.
-            matrix[:, axis] += (duv - matrix @ delta) / delta[axis]
-            matrices[name] = matrix
-        try:
-            self.set_guard_jacobians(matrices)
-        except ValueError as exc:
-            raise AutoBaselineFailed(str(exc)) from exc
+            self.current = replace(
+                self.current,
+                clearance=self.current.clearance.reproject(self.mm_per_px, self.guard_jacobians),
+            )
 
     def constrain_z(self, target, *, center=False, clip_upper=False):
         current = self.current
@@ -226,9 +250,8 @@ class AutoSearch:
         self.guard_target_z = want
         clearance = self.cone_gap()
         if clearance is not None:
+            current = self.current
             threshold = self.cfg.min_clearance_mm
-            if current.clearance.mode == SCALE_MODE:
-                threshold += self.cfg.safety_margin_fallback_mm
             floor = z + threshold - clearance
             self.guard_predicted_mm = clearance + min(want, float(np.float32(want))) - z
             if min(want, float(np.float32(want))) < floor - 1e-9:
@@ -237,8 +260,13 @@ class AutoSearch:
                     self.record_z_limit(want, allowed, '标准尖间隙下限')
                     want = allowed
                 else:
-                    raise AutoBaselineFailed(f'预测标准尖间隙 {clearance + want - z:.3f}mm 低于 '
-                                             f'{threshold:g}mm（{current.clearance.mode}），请抬高工具或检查标准尖')
+                    self.guard_error_kind = '间隙不足'
+                    margin = self.guard_evaluation.uncertainty_margin_mm if self.guard_evaluation else 0.0
+                    raise AutoBaselineFailed(
+                        f'标准尖间隙不足：预测保守间隙 {clearance + want - z:.3f}mm'
+                        f'（余量 {margin:.3f}mm）低于下限 {threshold:g}mm'
+                        f'（{current.clearance.mode}），请抬高工具或检查标准尖'
+                    )
         if want > z:
             ceilings = []
             for name in VIEWS:
@@ -326,13 +354,15 @@ class AutoSearch:
                 uv_delta = np.subtract(z_probe.views[name]['uv'], first.views[name]['uv'])
                 matrix[:, 2] = (uv_delta - matrix[:, :2] @ delta[:2]) / delta[2]
                 matrices[name] = matrix
+            seed_samples = [first, z_probe]
         else:
             samples = [z_probe]
             for axis in (0, 1):
                 lo, hi = self.travel[axis]
                 start = z_probe.xyz[axis]
-                step = min(self.cfg.z_probe_mm, self.cfg.xy_hard_limit_mm / 2)
                 direction = 1 if hi - start >= start - lo else -1
+                avail = (hi - start) if direction > 0 else (start - lo)
+                step = min(self.cfg.xy_probe_mm, self.cfg.xy_hard_limit_mm / 2, avail)
                 target = axis_point(z_probe.xyz, axis, start + direction * step)
                 sample = yield from self.move(target)
                 self.require_detection(sample, '标准尖雅可比横向探测')
@@ -345,8 +375,9 @@ class AutoSearch:
                     for sample in samples]).jacobian for name in VIEWS}
             except GuardError as exc:
                 raise AutoBaselineFailed('标准尖雅可比探测位移不足，请重新建立') from exc
+            seed_samples = [first, *samples]
         try:
-            self.set_guard_jacobians(matrices)
+            self.set_guard_jacobians(matrices, samples=seed_samples)
         except ValueError as exc:
             raise AutoBaselineFailed(str(exc)) from exc
         if self.current.xyz[:2] != first.xyz[:2]:
@@ -415,10 +446,7 @@ class AutoSearch:
         for value in np.linspace(lo, hi, count + 1):
             if skip is not None and abs(value - skip) < 1e-9:
                 continue
-            previous = self.current
-            yield from self.move(axis_point(anchor, axis, value))
-            self.refresh_scan_guard_jacobians(previous, axis)
-            sample = self.current
+            sample = yield from self.move(axis_point(anchor, axis, value))
             rows.append(sample)
             for name in VIEWS:
                 focus = sample.views[name]['focus']

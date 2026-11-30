@@ -10,7 +10,20 @@ from nest_clear.guard import station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip.core import fit_view_jacobian
 from nest_clear.tooltip.ref_cone_gap import (
-    DEFAULT_JOINT_RESIDUAL_PX, check_joint_residual, solve_joint_delta,
+    ClearanceEvaluation,
+    DEFAULT_BASE_MARGIN_MM,
+    DEFAULT_GROSS_GAP_DIFF_MM,
+    DEFAULT_GROSS_GAP_DIFF_RATIO,
+    DEFAULT_GROSS_RESIDUAL_PX,
+    DEFAULT_JOINT_RESIDUAL_PX,
+    DEFAULT_SCALE_MARGIN_MM,
+    DEFAULT_SCALE_MARGIN_RATIO,
+    JACOBIAN_MODE,
+    OnlineJacobianEstimator,
+    SCALE_MODE,
+    avg_vertical_scale_from_jacobians,
+    evaluate_dual_clearance,
+    solve_joint_delta,
 )
 
 
@@ -18,7 +31,7 @@ from nest_clear.tooltip.ref_cone_gap import (
 class AlignConfig:
     """对刀相机探测与对准配置参数。"""
 
-    probe_step_xy_mm: float = 0.2
+    probe_step_xy_mm: float = 0.5
     probe_step_z_mm: float = 2.0
     align_tol_mm: float = 0.05
     max_align_iterations: int = 10
@@ -31,6 +44,11 @@ class AlignConfig:
     max_jacobian_condition: float = 300.0
     frame_std_max_px: float = 0.3
     joint_residual_tolerance_px: float = DEFAULT_JOINT_RESIDUAL_PX
+    gross_residual_px: float = DEFAULT_GROSS_RESIDUAL_PX
+    gross_gap_diff_mm: float = DEFAULT_GROSS_GAP_DIFF_MM
+    gross_gap_diff_ratio: float = DEFAULT_GROSS_GAP_DIFF_RATIO
+    scale_mode_relative_tol: float = DEFAULT_SCALE_MARGIN_RATIO
+    safety_margin_fallback_mm: float = DEFAULT_SCALE_MARGIN_MM
 
 
 def solve_view_delta(
@@ -82,7 +100,7 @@ def view_gap_mm(
     return float((r[1] - p[1]) * mm_per_px + move[2])
 
 
-def predict_collision_gap_mm(
+def evaluate_collision_gap(
     tool_points: dict[str, Sequence[float]],
     ref_points: dict[str, Sequence[float]],
     jacobians: dict[str, np.ndarray | Sequence | None],
@@ -90,8 +108,15 @@ def predict_collision_gap_mm(
     *,
     scales_um_per_px: dict[str, float] | None = None,
     joint_residual_tolerance_px: float = DEFAULT_JOINT_RESIDUAL_PX,
-) -> tuple[float, dict[str, float]]:
-    """预测移动后安全间隙，并返回两路各自的间隙读数。"""
+    gross_residual_px: float = DEFAULT_GROSS_RESIDUAL_PX,
+    gross_gap_diff_mm: float = DEFAULT_GROSS_GAP_DIFF_MM,
+    gross_gap_diff_ratio: float = DEFAULT_GROSS_GAP_DIFF_RATIO,
+    base_margin_mm: float = DEFAULT_BASE_MARGIN_MM,
+    scale_margin_mm: float = DEFAULT_SCALE_MARGIN_MM,
+    scale_margin_ratio: float = DEFAULT_SCALE_MARGIN_RATIO,
+) -> tuple[ClearanceEvaluation, dict[str, float]]:
+    """计算保守安全间隙与不确定度余量，并仅在明显识别错误时抛出异常。"""
+    del joint_residual_tolerance_px
     per_view = {
         view: view_gap_mm(
             view,
@@ -105,11 +130,72 @@ def predict_collision_gap_mm(
     }
     if all(jacobians.get(view) is not None for view in per_view):
         delta, rms = solve_joint_delta(tool_points, ref_points, jacobians)
-        check_joint_residual(rms, joint_residual_tolerance_px)
         # Preserve the image-down convention of solve_view_delta.
         z_up_sign = -math.copysign(1.0, np.asarray(jacobians["front"])[1, 2])
-        return float(z_up_sign * (delta[2] + move_xyz[2])), per_view
-    return float(min(per_view.values())), per_view
+        joint_gap = float(z_up_sign * (delta[2] + move_xyz[2]))
+        avg_scale = avg_vertical_scale_from_jacobians(jacobians)
+        ev = evaluate_dual_clearance(
+            per_view["front"],
+            per_view["side"],
+            JACOBIAN_MODE,
+            joint_gap_mm=joint_gap,
+            joint_residual_rms_px=rms,
+            avg_mm_per_px=avg_scale,
+            gross_residual_px=gross_residual_px,
+            gross_gap_diff_mm=gross_gap_diff_mm,
+            gross_gap_diff_ratio=gross_gap_diff_ratio,
+            base_margin_mm=base_margin_mm,
+            scale_margin_mm=scale_margin_mm,
+            scale_margin_ratio=scale_margin_ratio,
+            raise_on_gross_error=True,
+        )
+        return ev, per_view
+    ev = evaluate_dual_clearance(
+        per_view["front"],
+        per_view["side"],
+        SCALE_MODE,
+        gross_residual_px=gross_residual_px,
+        gross_gap_diff_mm=gross_gap_diff_mm,
+        gross_gap_diff_ratio=gross_gap_diff_ratio,
+        base_margin_mm=base_margin_mm,
+        scale_margin_mm=scale_margin_mm,
+        scale_margin_ratio=scale_margin_ratio,
+        raise_on_gross_error=True,
+    )
+    return ev, per_view
+
+
+def predict_collision_gap_mm(
+    tool_points: dict[str, Sequence[float]],
+    ref_points: dict[str, Sequence[float]],
+    jacobians: dict[str, np.ndarray | Sequence | None],
+    move_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+    *,
+    scales_um_per_px: dict[str, float] | None = None,
+    joint_residual_tolerance_px: float = DEFAULT_JOINT_RESIDUAL_PX,
+    gross_residual_px: float = DEFAULT_GROSS_RESIDUAL_PX,
+    gross_gap_diff_mm: float = DEFAULT_GROSS_GAP_DIFF_MM,
+    gross_gap_diff_ratio: float = DEFAULT_GROSS_GAP_DIFF_RATIO,
+    base_margin_mm: float = DEFAULT_BASE_MARGIN_MM,
+    scale_margin_mm: float = DEFAULT_SCALE_MARGIN_MM,
+    scale_margin_ratio: float = DEFAULT_SCALE_MARGIN_RATIO,
+) -> tuple[float, dict[str, float]]:
+    """预测移动后保守安全间隙，并返回两路各自的间隙读数。"""
+    ev, per_view = evaluate_collision_gap(
+        tool_points,
+        ref_points,
+        jacobians,
+        move_xyz,
+        scales_um_per_px=scales_um_per_px,
+        joint_residual_tolerance_px=joint_residual_tolerance_px,
+        gross_residual_px=gross_residual_px,
+        gross_gap_diff_mm=gross_gap_diff_mm,
+        gross_gap_diff_ratio=gross_gap_diff_ratio,
+        base_margin_mm=base_margin_mm,
+        scale_margin_mm=scale_margin_mm,
+        scale_margin_ratio=scale_margin_ratio,
+    )
+    return float(ev.conservative_gap_mm), per_view
 
 
 def _clamp_relative_to_p0(
@@ -157,15 +243,27 @@ class ToolAlignmentSession:
         self.probe_tool_uv: list[dict[str, tuple[float, float]]] = []
         self.probe_ref_uv: list[dict[str, tuple[float, float]]] = []
         self.jacobians: dict[str, np.ndarray] = {}
+        self.jacobian_estimator = OnlineJacobianEstimator(innovation_gate_px=self.cfg.gross_residual_px)
         self.jacobian_fit_info: dict[str, dict] = {}
         self.align_iteration: int = 0
         self.last_target: tuple[float, float, float] | None = None
         self.last_delta_xy: tuple[float, float] | None = None
         self.last_gap_mm: float | None = None
         self.last_predicted_gap_mm: float | None = None
+        self.last_clearance_eval: ClearanceEvaluation | None = None
         self.p_final: tuple[float, float, float] | None = None
         self.offset_xy: tuple[float, float] | None = None
         self.history: list[dict] = []
+
+    def _clearance_kwargs(self) -> dict:
+        return {
+            "scales_um_per_px": self.scales_um_per_px,
+            "gross_residual_px": self.cfg.gross_residual_px,
+            "gross_gap_diff_mm": self.cfg.gross_gap_diff_mm,
+            "gross_gap_diff_ratio": self.cfg.gross_gap_diff_ratio,
+            "scale_margin_mm": self.cfg.safety_margin_fallback_mm,
+            "scale_margin_ratio": self.cfg.scale_mode_relative_tol,
+        }
 
     def _probe_targets(self, p0: tuple[float, float, float]) -> list[tuple[float, float, float]]:
         sxy = float(self.cfg.probe_step_xy_mm)
@@ -219,6 +317,10 @@ class ToolAlignmentSession:
                 "rms_px": float(fit.rms_px),
                 "condition_number": float(fit.condition_number),
             }
+        self.jacobians = self.jacobian_estimator.set_prior(
+            self.jacobians,
+            list(zip(self.probe_poses, self.probe_tool_uv)),
+        )
 
     def step(
         self,
@@ -228,25 +330,33 @@ class ToolAlignmentSession:
     ) -> dict:
         """处理一次 100/110 到位观测，返回 next_phase / target / converged / collision / failed 决策。"""
         actual = tuple(float(v) for v in actual_xyz)
+        if self.jacobians and self.jacobian_estimator.initialized:
+            self.jacobian_estimator.update(actual, tool_points)
+            self.jacobians = self.jacobian_estimator.jacobians
         jacs = self._preliminary_jacobians() if not self.jacobians else self.jacobians
         try:
-            cur_gap, cur_gaps = predict_collision_gap_mm(
-                tool_points, ref_points, jacs,
-                scales_um_per_px=self.scales_um_per_px,
-                joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
+            cur_eval, cur_gaps = evaluate_collision_gap(
+                tool_points, ref_points, jacs, **self._clearance_kwargs()
             )
         except (ValueError, np.linalg.LinAlgError) as exc:
             return {"status": "failed", "reason": str(exc)}
+        cur_gap = float(cur_eval.conservative_gap_mm)
         self.last_gap_mm = cur_gap
+        self.last_clearance_eval = cur_eval
 
         if cur_gap < self.cfg.min_gap_mm:
             self.last_predicted_gap_mm = cur_gap
             return {
                 "status": "collision",
-                "reason": f"会碰到标定尖：当前竖直间隙 {cur_gap:.3f} mm 小于安全下限 {self.cfg.min_gap_mm:g} mm",
+                "reason": (
+                    f"标准尖间隙不足：当前保守竖直间隙 {cur_gap:.3f} mm"
+                    f"（余量 {cur_eval.uncertainty_margin_mm:.3f} mm）小于安全下限 {self.cfg.min_gap_mm:g} mm"
+                ),
                 "current_gap_mm": cur_gap,
                 "predicted_gap_mm": cur_gap,
+                "uncertainty_margin_mm": cur_eval.uncertainty_margin_mm,
                 "per_view_gap_mm": cur_gaps,
+                "clearance_eval": cur_eval.to_dict(),
             }
 
         if self.p0 is None:
@@ -280,20 +390,24 @@ class ToolAlignmentSession:
                 move = tuple(nxt[i] - actual[i] for i in range(3))
                 jacs_pred = self._preliminary_jacobians()
                 try:
-                    pred_gap, _ = predict_collision_gap_mm(
-                        tool_points, ref_points, jacs_pred, move,
-                        scales_um_per_px=self.scales_um_per_px,
-                        joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
+                    pred_eval, _ = evaluate_collision_gap(
+                        tool_points, ref_points, jacs_pred, move, **self._clearance_kwargs()
                     )
                 except (ValueError, np.linalg.LinAlgError) as exc:
                     return {"status": "failed", "reason": str(exc)}
+                pred_gap = float(pred_eval.conservative_gap_mm)
                 self.last_predicted_gap_mm = pred_gap
                 if pred_gap < self.cfg.min_gap_mm:
                     return {
                         "status": "collision",
-                        "reason": f"会碰到标定尖：执行探测步后预测竖直间隙 {pred_gap:.3f} mm < {self.cfg.min_gap_mm:g} mm",
+                        "reason": (
+                            f"标准尖间隙不足：执行探测步后预测保守竖直间隙 {pred_gap:.3f} mm"
+                            f"（余量 {pred_eval.uncertainty_margin_mm:.3f} mm）< {self.cfg.min_gap_mm:g} mm"
+                        ),
                         "current_gap_mm": cur_gap,
                         "predicted_gap_mm": pred_gap,
+                        "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
+                        "clearance_eval": pred_eval.to_dict(),
                     }
                 self.last_target = nxt
                 entry = {
@@ -303,6 +417,7 @@ class ToolAlignmentSession:
                     "target_xyz": list(nxt),
                     "current_gap_mm": cur_gap,
                     "predicted_gap_mm": pred_gap,
+                    "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
                 }
                 self.history.append(entry)
                 return {
@@ -312,18 +427,19 @@ class ToolAlignmentSession:
                     "target": nxt,
                     "current_gap_mm": cur_gap,
                     "predicted_gap_mm": pred_gap,
+                    "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
                 }
 
-            # 已集齐全部 5 点（P0 + X+0.2 + Y+0.2 + Z+2 + Z-2），拟合相机雅可比
+            # 已集齐全部 5 点（P0 + X+step + Y+step + Z+2 + Z-2），拟合相机雅可比
             try:
                 self._fit_all_jacobians()
-                cur_gap, cur_gaps = predict_collision_gap_mm(
-                    tool_points, ref_points, self.jacobians,
-                    scales_um_per_px=self.scales_um_per_px,
-                    joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
+                cur_eval, cur_gaps = evaluate_collision_gap(
+                    tool_points, ref_points, self.jacobians, **self._clearance_kwargs()
                 )
             except (ValueError, np.linalg.LinAlgError) as exc:
                 return {"status": "failed", "reason": str(exc)}
+            cur_gap = float(cur_eval.conservative_gap_mm)
+            self.last_clearance_eval = cur_eval
 
         # 阶段 2：用已拟合雅可比解算 Δx / Δy 并判收敛或下发对准移动
         dx, _, _ = solve_view_delta(tool_points["front"], ref_points["front"], self.jacobians["front"][:, 0], self.jacobians["front"][:, 2])
@@ -335,11 +451,16 @@ class ToolAlignmentSession:
             self.last_predicted_gap_mm = cur_gap
             return {
                 "status": "collision",
-                "reason": f"会碰到标定尖：当前竖直间隙 {cur_gap:.3f} mm 小于安全下限 {self.cfg.min_gap_mm:g} mm",
+                "reason": (
+                    f"标准尖间隙不足：当前保守竖直间隙 {cur_gap:.3f} mm"
+                    f"（余量 {cur_eval.uncertainty_margin_mm:.3f} mm）小于安全下限 {self.cfg.min_gap_mm:g} mm"
+                ),
                 "delta_xy_mm": (dx, dy),
                 "current_gap_mm": cur_gap,
                 "predicted_gap_mm": cur_gap,
+                "uncertainty_margin_mm": cur_eval.uncertainty_margin_mm,
                 "per_view_gap_mm": cur_gaps,
+                "clearance_eval": cur_eval.to_dict(),
             }
 
         if abs(dx) <= self.cfg.align_tol_mm and abs(dy) <= self.cfg.align_tol_mm:
@@ -397,23 +518,36 @@ class ToolAlignmentSession:
                 "current_gap_mm": cur_gap,
             }
 
-        pred_gap, pred_gaps = predict_collision_gap_mm(
-            tool_points,
-            ref_points,
-            self.jacobians,
-            (step_x, step_y, 0.0),
-            scales_um_per_px=self.scales_um_per_px,
-            joint_residual_tolerance_px=self.cfg.joint_residual_tolerance_px,
-        )
+        try:
+            pred_eval, pred_gaps = evaluate_collision_gap(
+                tool_points,
+                ref_points,
+                self.jacobians,
+                (step_x, step_y, 0.0),
+                **self._clearance_kwargs(),
+            )
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            return {
+                "status": "failed",
+                "reason": str(exc),
+                "delta_xy_mm": (dx, dy),
+                "current_gap_mm": cur_gap,
+            }
+        pred_gap = float(pred_eval.conservative_gap_mm)
         self.last_predicted_gap_mm = pred_gap
         if pred_gap < self.cfg.min_gap_mm:
             return {
                 "status": "collision",
-                "reason": f"会碰到标定尖：移动后预测竖直间隙 {pred_gap:.3f} mm 小于安全下限 {self.cfg.min_gap_mm:g} mm",
+                "reason": (
+                    f"标准尖间隙不足：移动后预测保守竖直间隙 {pred_gap:.3f} mm"
+                    f"（余量 {pred_eval.uncertainty_margin_mm:.3f} mm）小于安全下限 {self.cfg.min_gap_mm:g} mm"
+                ),
                 "delta_xy_mm": (dx, dy),
                 "current_gap_mm": cur_gap,
                 "predicted_gap_mm": pred_gap,
+                "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
                 "per_view_gap_mm": pred_gaps,
+                "clearance_eval": pred_eval.to_dict(),
             }
 
         self.last_target = nxt
@@ -426,6 +560,7 @@ class ToolAlignmentSession:
             "step_xy_mm": [step_x, step_y],
             "current_gap_mm": cur_gap,
             "predicted_gap_mm": pred_gap,
+            "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
         })
         return {
             "status": "move",
@@ -435,4 +570,5 @@ class ToolAlignmentSession:
             "delta_xy_mm": (dx, dy),
             "current_gap_mm": cur_gap,
             "predicted_gap_mm": pred_gap,
+            "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
         }

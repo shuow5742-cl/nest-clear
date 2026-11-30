@@ -7,8 +7,21 @@ import numpy as np
 
 from nest_clear.tooltip.ref_cone import RefConeDetector, RefConeResult
 from nest_clear.tooltip.ref_cone_gap import (
-    DEFAULT_JOINT_RESIDUAL_PX, JACOBIAN_MODE, SCALE_MODE, check_joint_residual,
-    measure_gap_uv, solve_joint_delta, vertical_scale_from_dv_dz,
+    ClearanceEvaluation,
+    DEFAULT_BASE_MARGIN_MM,
+    DEFAULT_GROSS_GAP_DIFF_MM,
+    DEFAULT_GROSS_GAP_DIFF_RATIO,
+    DEFAULT_GROSS_RESIDUAL_PX,
+    DEFAULT_JOINT_RESIDUAL_PX,
+    DEFAULT_SCALE_MARGIN_MM,
+    DEFAULT_SCALE_MARGIN_RATIO,
+    JACOBIAN_MODE,
+    SCALE_MODE,
+    avg_vertical_scale_from_jacobians,
+    evaluate_dual_clearance,
+    measure_gap_uv,
+    solve_joint_delta,
+    vertical_scale_from_dv_dz,
 )
 
 
@@ -29,9 +42,14 @@ class ConeClearance:
     joint_gap_mm: float | None = None
     joint_residual_rms_px: float | None = None
     joint_error: str = ''
+    avg_mm_per_px: float | None = None
+    evaluation: ClearanceEvaluation | None = None
 
     @classmethod
-    def from_views(cls, gaps, jacobians):
+    def from_views(cls, gaps, jacobians, *, mm_per_px=None):
+        avg_scale = None
+        if mm_per_px and all(name in mm_per_px for name in ('front', 'side')):
+            avg_scale = 0.5 * (float(mm_per_px['front']) + float(mm_per_px['side']))
         if all(jacobians.get(name) is not None for name in gaps) and all(
             gap.cone is not None and gap.cone.ok and gap.cone.gap_resolvable
             and gap.tip_uv is not None for gap in gaps.values()
@@ -42,10 +60,11 @@ class ConeClearance:
                     {name: gap.cone.point_uv for name, gap in gaps.items()},
                     jacobians,
                 )
+                avg_scale = avg_vertical_scale_from_jacobians(jacobians)
             except (ValueError, np.linalg.LinAlgError) as exc:
-                return cls(**gaps, joint_error=str(exc))
-            return cls(**gaps, joint_gap_mm=float(delta[2]), joint_residual_rms_px=rms)
-        return cls(**gaps)
+                return cls(**gaps, joint_error=str(exc), avg_mm_per_px=avg_scale)
+            return cls(**gaps, joint_gap_mm=float(delta[2]), joint_residual_rms_px=rms, avg_mm_per_px=avg_scale)
+        return cls(**gaps, avg_mm_per_px=avg_scale)
 
     @property
     def difference_mm(self):
@@ -58,35 +77,84 @@ class ConeClearance:
         return SCALE_MODE if any(gap.mode == SCALE_MODE for gap in (self.front, self.side)) else JACOBIAN_MODE
 
     def status(self):
-        return {**asdict(self), 'mode': self.mode, 'difference_mm': self.difference_mm}
+        data = {**asdict(self), 'mode': self.mode, 'difference_mm': self.difference_mm}
+        if self.evaluation is not None:
+            data['evaluation'] = self.evaluation.to_dict()
+            data['conservative_gap_mm'] = self.evaluation.conservative_gap_mm
+            data['uncertainty_margin_mm'] = self.evaluation.uncertainty_margin_mm
+            data['raw_min_gap_mm'] = self.evaluation.raw_min_gap_mm
+            data['gross_error'] = self.evaluation.gross_error
+            data['gross_error_reason'] = self.evaluation.gross_error_reason
+        return data
 
     def reproject(self, mm_per_px, jacobians):
         return self.from_views({
             name: _project(gap.cone, gap.tip_uv, mm_per_px[name], name, jacobians.get(name))
             if gap.cone is not None else gap
             for name, gap in (('front', self.front), ('side', self.side))
-        }, jacobians)
+        }, jacobians, mm_per_px=mm_per_px)
 
-    def minimum(self, tolerance_mm, scale_mode_relative_tol=0., *,
-                joint_residual_tolerance_px=DEFAULT_JOINT_RESIDUAL_PX):
+    def evaluate(
+        self,
+        *,
+        gross_residual_px=DEFAULT_GROSS_RESIDUAL_PX,
+        gross_gap_diff_mm=DEFAULT_GROSS_GAP_DIFF_MM,
+        gross_gap_diff_ratio=DEFAULT_GROSS_GAP_DIFF_RATIO,
+        base_margin_mm=DEFAULT_BASE_MARGIN_MM,
+        scale_margin_mm=DEFAULT_SCALE_MARGIN_MM,
+        scale_margin_ratio=DEFAULT_SCALE_MARGIN_RATIO,
+        avg_mm_per_px=None,
+        raise_on_gross_error=True,
+    ) -> ClearanceEvaluation:
         if self.joint_error:
             raise ValueError(self.joint_error)
-        if self.joint_gap_mm is not None:
-            check_joint_residual(self.joint_residual_rms_px, joint_residual_tolerance_px)
-            return self.joint_gap_mm
-        delta = self.difference_mm
-        if delta is None:
+        if self.difference_mm is None:
             missing = [f'{label}：{gap.reason or "无标准尖间隙"}' for label, gap in
                        (('正面', self.front), ('侧面', self.side))
                        if gap.mm is None or not math.isfinite(gap.mm)]
             raise ValueError('；'.join(missing))
-        gap_mm = min(self.front.mm, self.side.mm)
-        if self.mode == JACOBIAN_MODE:
-            raise ValueError('缺少两路标准尖联合间隙')
-        tolerance_mm += scale_mode_relative_tol * max(0., gap_mm)
-        if delta > tolerance_mm + 1e-9:
-            raise ValueError(f'两路间隙不一致（标准尖间隙相差 {delta:.3f}mm，允许 {tolerance_mm:g}mm）')
-        return gap_mm
+        scale = self.avg_mm_per_px if avg_mm_per_px is None else avg_mm_per_px
+        if self.mode == JACOBIAN_MODE and scale is None:
+            scale = 0.0135
+        return evaluate_dual_clearance(
+            self.front.mm,
+            self.side.mm,
+            self.mode,
+            joint_gap_mm=self.joint_gap_mm,
+            joint_residual_rms_px=self.joint_residual_rms_px,
+            avg_mm_per_px=scale,
+            gross_residual_px=gross_residual_px,
+            gross_gap_diff_mm=gross_gap_diff_mm,
+            gross_gap_diff_ratio=gross_gap_diff_ratio,
+            base_margin_mm=base_margin_mm,
+            scale_margin_mm=scale_margin_mm,
+            scale_margin_ratio=scale_margin_ratio,
+            raise_on_gross_error=raise_on_gross_error,
+        )
+
+    def minimum(
+        self,
+        tolerance_mm=None,
+        scale_mode_relative_tol=DEFAULT_SCALE_MARGIN_RATIO,
+        *,
+        joint_residual_tolerance_px=DEFAULT_JOINT_RESIDUAL_PX,
+        gross_residual_px=DEFAULT_GROSS_RESIDUAL_PX,
+        gross_gap_diff_mm=DEFAULT_GROSS_GAP_DIFF_MM,
+        gross_gap_diff_ratio=DEFAULT_GROSS_GAP_DIFF_RATIO,
+        base_margin_mm=DEFAULT_BASE_MARGIN_MM,
+        scale_margin_mm=DEFAULT_SCALE_MARGIN_MM,
+    ):
+        del tolerance_mm, joint_residual_tolerance_px
+        ev = self.evaluate(
+            gross_residual_px=gross_residual_px,
+            gross_gap_diff_mm=gross_gap_diff_mm,
+            gross_gap_diff_ratio=gross_gap_diff_ratio,
+            base_margin_mm=base_margin_mm,
+            scale_margin_mm=scale_margin_mm,
+            scale_margin_ratio=scale_mode_relative_tol,
+            raise_on_gross_error=True,
+        )
+        return ev.conservative_gap_mm
 
 
 def _project(cone, uv, scale, view, jacobian):
@@ -162,4 +230,4 @@ def measure_ref_cone(frames, tip_detections, mm_per_px, jacobians=None, *, cone_
                 reason=f'未识别到可靠针尖（识别成功 {identified}/{total_frames} 帧，要求至少 {minimum}/{total_frames} 帧）',
             )
         gaps[name] = gap
-    return ConeClearance.from_views(gaps, jacobians or {})
+    return ConeClearance.from_views(gaps, jacobians or {}, mm_per_px=mm_per_px)

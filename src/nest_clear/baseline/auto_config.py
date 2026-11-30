@@ -5,6 +5,11 @@ from dataclasses import dataclass, field, fields
 import math
 
 from .focus_rules import FOCUS_DEFAULTS
+from nest_clear.tooltip.ref_cone_gap import (
+    DEFAULT_GROSS_GAP_DIFF_MM,
+    DEFAULT_GROSS_GAP_DIFF_RATIO,
+    DEFAULT_GROSS_RESIDUAL_PX,
+)
 
 DEFAULT_FOCUS_AXIS = {'front': 'y', 'side': 'x'}
 
@@ -34,6 +39,7 @@ class AutoBaselineConfig:
     focus_roi_px: int = 160
     min_focus_contrast: float = 40.0
     z_probe_mm: float = 0.2
+    xy_probe_mm: float = 0.5
     z_center_tol_px: float = 15.0
     z_center_iterations: int = 4
     z_limit_mm: float = 8.0
@@ -52,6 +58,9 @@ class AutoBaselineConfig:
     dual_gap_tolerance_mm: float = 0.15
     scale_mode_relative_tol: float = 0.03
     joint_residual_tolerance_px: float = 3.0
+    gross_residual_px: float = DEFAULT_GROSS_RESIDUAL_PX
+    gross_gap_diff_mm: float = DEFAULT_GROSS_GAP_DIFF_MM
+    gross_gap_diff_ratio: float = DEFAULT_GROSS_GAP_DIFF_RATIO
     safety_margin_fallback_mm: float = 0.15
     approach_mm: float = 0.3
     convergence_mm: float = 0.02
@@ -101,6 +110,8 @@ class AutoBaselineConfig:
             raise ValueError('须满足 0 < fallback_ratio ≤ pass_ratio ≤ 1')
         if cfg.scale_mode_relative_tol >= 1:
             raise ValueError('scale_mode_relative_tol 须小于 1')
+        if cfg.gross_gap_diff_ratio >= 1:
+            raise ValueError('gross_gap_diff_ratio 须小于 1')
         if not (cfg.max_scan_loss < 1 and cfg.retry_range_factor < 1):
             raise ValueError('max_scan_loss 和 retry_range_factor 须小于 1')
         if cfg.fit_points < 3 or cfg.arrival_samples < 2 or cfg.arrival_window_s > cfg.arrival_timeout_s:

@@ -361,7 +361,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
                     break
                 plc.set_actual_xyz(rep["calibration1_xyz"])
             assert got_col
-            assert "会碰到标定尖" in app.events.status.data["tooloffset"]["message"]
+            assert "标准尖间隙不足" in app.events.status.data["tooloffset"]["message"]
         finally:
             stop.set()
             thread.join(3)
@@ -499,7 +499,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     )
     prep_col = PrepareCalibrationReply(ctx)
     prep_col._blackboard = bb_col
-    with pytest.raises(GuardError, match="会碰到标定尖"):
+    with pytest.raises(GuardError, match="标准尖间隙不足"):
         prep_col.perform()
     bb_col.write("error", "会碰到标定尖", "test")
     fail_col = CalibrationFailed(ctx)

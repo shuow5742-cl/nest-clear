@@ -320,7 +320,7 @@ class CaptureTipFrames(CallWorker):
 
 
 def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
-    """换针对刀前复核标定尖，检查当前与移动后的竖直间隙。"""
+    """换针对刀前复核标定尖，检查当前与移动后的保守竖直间隙并仅拦明显识别错误。"""
     ref_error = bb.read("tooltip_ref_error", None)
     if ref_error:
         fail(f"对刀标定尖不可识别：{ref_error}", "检查标定尖是否进入对刀相机视野及背光均匀性。")
@@ -332,24 +332,64 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
     align_cfg = ctx.config.tool_offset.get("align", {})
     min_gap = float(align_cfg.get("min_gap_mm", 1.0))
     from nest_clear.baseline.session import station_scales_um_per_px
-    from nest_clear.tooloffset.alignment import AlignConfig, predict_collision_gap_mm
+    from nest_clear.tooloffset.alignment import AlignConfig, evaluate_collision_gap
+    from nest_clear.tooltip.ref_cone_gap import ClearanceRecognitionError, OnlineJacobianEstimator
+
+    gross_residual_px = float(align_cfg.get("gross_residual_px", AlignConfig.gross_residual_px))
+    gross_gap_diff_mm = float(align_cfg.get("gross_gap_diff_mm", AlignConfig.gross_gap_diff_mm))
+    gross_gap_diff_ratio = float(align_cfg.get("gross_gap_diff_ratio", AlignConfig.gross_gap_diff_ratio))
+    scale_margin_mm = float(align_cfg.get("safety_margin_fallback_mm", AlignConfig.safety_margin_fallback_mm))
+    scale_margin_ratio = float(align_cfg.get("scale_mode_relative_tol", AlignConfig.scale_mode_relative_tol))
+
+    live_session = bb.read("tooltip_session", None)
+    actual = bb.read("actual", None)
+    if (
+        isinstance(live_session, dict)
+        and all(jacobians.get(v) is not None for v in ("front", "side"))
+        and actual is not None
+    ):
+        session_id = live_session.get("id") or id(live_session)
+        cache = bb.read("tooltip_guard_jacobian_cache", None)
+        if not isinstance(cache, dict) or cache.get("session_id") != session_id:
+            estimator = OnlineJacobianEstimator(innovation_gate_px=gross_residual_px)
+            try:
+                estimator.set_prior(jacobians)
+            except (ValueError, np.linalg.LinAlgError):
+                estimator = None
+            cache = {"session_id": session_id, "estimator": estimator}
+            bb.write("tooltip_guard_jacobian_cache", cache, "换针对刀防撞")
+        estimator = cache.get("estimator")
+        if estimator is not None and estimator.initialized:
+            estimator.update(actual, points)
+            jacobians = estimator.jacobians
 
     params = {
         "scales_um_per_px": station_scales_um_per_px(view_settings()),
-        "joint_residual_tolerance_px": float(align_cfg.get(
-            "joint_residual_tolerance_px", AlignConfig.joint_residual_tolerance_px)),
+        "gross_residual_px": gross_residual_px,
+        "gross_gap_diff_mm": gross_gap_diff_mm,
+        "gross_gap_diff_ratio": gross_gap_diff_ratio,
+        "scale_margin_mm": scale_margin_mm,
+        "scale_margin_ratio": scale_margin_ratio,
     }
     try:
-        cur_gap, _ = predict_collision_gap_mm(points, ref_points, jacobians, **params)
-        pred_gap, _ = predict_collision_gap_mm(points, ref_points, jacobians, move_xyz, **params)
+        cur_eval, _ = evaluate_collision_gap(points, ref_points, jacobians, **params)
+        pred_eval, _ = evaluate_collision_gap(points, ref_points, jacobians, move_xyz, **params)
+    except ClearanceRecognitionError as exc:
+        fail(str(exc), "检查两路标定尖与针尖视野及识别状态。")
     except (ValueError, np.linalg.LinAlgError) as exc:
         fail(str(exc), "检查两路标定尖视野及识别状态。")
-    gap = min(cur_gap, pred_gap)
+
+    worst_eval = cur_eval if cur_eval.conservative_gap_mm <= pred_eval.conservative_gap_mm else pred_eval
+    if isinstance(live_session, dict):
+        live_session["last_clearance"] = worst_eval.to_dict()
+    gap = float(worst_eval.conservative_gap_mm)
     if gap < min_gap:
-        live_session = bb.read("tooltip_session", None)
         if isinstance(live_session, dict):
             live_session["measurement_exception"] = True
-        fail(f"会碰到标定尖（预测竖直间隙 {gap:.3f} mm < {min_gap:g} mm）", "请抬高工具 Z 坐标或调整工具高度后重试。")
+        fail(
+            f"标准尖间隙不足（保守竖直间隙 {gap:.3f} mm < {min_gap:g} mm，余量 {worst_eval.uncertainty_margin_mm:.3f} mm）",
+            "请抬高工具 Z 坐标或调整工具高度后重试。",
+        )
 
 
 def publish_tip_display(ctx, points, focus, measurement=None):

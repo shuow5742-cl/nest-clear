@@ -41,15 +41,21 @@ def test_joint_collision_gap_with_tilted_cameras():
     ref = {view: np.array([320., 395.]) for view in jacobians}
     tip = {view: ref[view] + j @ [0., 0., 2.] for view, j in jacobians.items()}
     gap, per_view = predict_collision_gap_mm(tip, ref, jacobians, (0., 1.5, 0.))
-    assert gap == pytest.approx(2.)
-    assert abs(per_view['front'] - gap) > .2
+    # T111: 保守间隙 = min(front, side, joint) - (0.05 + rms * avg_scale)
+    assert gap == pytest.approx(min(per_view['front'], per_view['side'], 2.0) - 0.05, abs=1e-6)
+    assert abs(per_view['front'] - 2.0) > .2
     moved = {view: tip[view] + j @ [1.5, 1.5, 0.] for view, j in jacobians.items()}
-    assert predict_collision_gap_mm(moved, ref, jacobians)[0] == pytest.approx(2.)
-    assert predict_collision_gap_mm(moved, ref, jacobians, (0., 0., -1.5))[0] == pytest.approx(.5)
+    gap_moved, per_moved = predict_collision_gap_mm(moved, ref, jacobians)
+    assert gap_moved == pytest.approx(min(per_moved['front'], per_moved['side'], 2.0) - 0.05, abs=1e-6)
+    gap_down, per_down = predict_collision_gap_mm(moved, ref, jacobians, (0., 0., -1.5))
+    assert gap_down == pytest.approx(min(per_down['front'], per_down['side'], 0.5) - 0.05, abs=1e-6)
 
-    bad_ref = {**ref, 'front': ref['front'] + [0., 10.]}
-    with pytest.raises(ValueError, match='联合像素残差'):
-        predict_collision_gap_mm(moved, bad_ref, jacobians)
+    # T111: 小残差（如 10px -> RMS ~3.5px）不拦截，大跳变（如 50px -> RMS > 15px）触发疑似识别错误
+    small_bad_ref = {**ref, 'front': ref['front'] + [0., 10.]}
+    assert predict_collision_gap_mm(moved, small_bad_ref, jacobians)[0] > 1.0
+    gross_bad_ref = {**ref, 'front': ref['front'] + [0., 50.]}
+    with pytest.raises(ValueError, match='疑似识别错误'):
+        predict_collision_gap_mm(moved, gross_bad_ref, jacobians)
 
 
 def test_scale_collision_gap_uses_each_camera_scale_and_predicts_z_motion():
@@ -58,7 +64,8 @@ def test_scale_collision_gap_uses_each_camera_scale_and_predicts_z_motion():
 
     gap, per_view = predict_collision_gap_mm(tip, ref, {}, (0., 0., -.5))
 
-    assert gap == pytest.approx(.77)
+    # T111: 比例尺模式保守间隙 = 0.77 - (0.15 + 0.03 * 0.77)
+    assert gap == pytest.approx(.77 - (0.15 + 0.03 * 0.77))
     assert per_view == pytest.approx({'front': .77, 'side': .85})
 
 
@@ -248,7 +255,7 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
             assert max(abs(nxt[i] - p0[i]) for i in range(3)) <= 3.0 + 1e-9
         pose = nxt
 
-    assert probes_seen == [(0.2, 0.0, 0.0), (0.0, 0.2, 0.0), (0.0, 0.0, 2.0), (0.0, 0.0, -2.0)]
+    assert probes_seen == [(0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 2.0), (0.0, 0.0, -2.0)]
     assert 1 <= align_iters <= 5
     if not noise_px:
         assert np.allclose(sess.jacobians["front"], j_f, atol=1e-6)
@@ -276,7 +283,7 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
     tp, rp = obs(pose)
     d_col = sess_col.step(pose, tp, rp)
     assert d_col["status"] == "collision"
-    assert "会碰到标定尖" in d_col["reason"]
+    assert "间隙不足" in d_col["reason"]
     assert d_col["predicted_gap_mm"] < 1.0
 
 
@@ -552,16 +559,16 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
                     break
                 plc.set_actual_xyz(rep["calibration1_xyz"])
             assert got_99
-            assert "会碰到标定尖" in app.events.status.data["tooloffset"]["message"]
+            assert "间隙不足" in app.events.status.data["tooloffset"]["message"]
 
-            # 7) 40905=2（换针对刀）防撞 -> 回 999 且界面显示“会碰到标定尖”；缺标定尖 -> 回 131
+            # 7) 40905=2（换针对刀）防撞 -> 回 999 且界面显示“间隙不足”；缺标定尖 -> 回 131
             plc.set_actual_xyz((100.0, 30.0, -6.8))
             # baseline target_uv=(320, 280), ref_uv=(320, 430), 间隙 = (430-280)/50 = 3.0mm;
             # 让针尖向下错位 tip_offset_z = -2.5mm -> 间隙 0.5mm < 1mm，应直接回 999！
             state["tooltip_tip_offset"] = [0.0, 0.0, -2.5]
             rep_col2 = plc.wait_reply(plc.request(100, tool_id=2), 8)
             assert (rep_col2["func_code"], rep_col2["pc_tool_id"]) == (999, 2)
-            assert "会碰到标定尖" in app.events.status.data["tooltip"]["message"]
+            assert "间隙不足" in app.events.status.data["tooltip"]["message"]
 
             state["tooltip_tip_offset"] = [0.0, 0.0, 0.0]
             state["hide_cone"] = True

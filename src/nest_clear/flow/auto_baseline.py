@@ -43,6 +43,7 @@ TRACE_COLUMNS = ['task_id', 'stage', 'round', 'step', 'target_x', 'target_y', 't
                  'front_gap_mode', 'side_gap_mode', 'gap_difference_mm', 'guard_decision',
                  'guard_target_z_mm', 'guard_predicted_mm', 'guard_reason', 'prepare_timings',
                  'joint_gap_mm', 'joint_residual_rms_px',
+                 'guard_raw_min_mm', 'guard_margin_mm', 'guard_conservative_mm', 'guard_error_kind',
                  *(f'{name}_{key}' for name in VIEWS for key in ('peak', 'ratio', 'peak_scan')),
                  'verify_passed', 'verify_reason']
 
@@ -153,6 +154,13 @@ class AutoSession:
         row.extend([decision, s.guard_target_z, s.guard_predicted_mm, reason,
                     json.dumps(self.timing_snapshot()) if stage == 'prepare' else None])
         row.extend([gap.joint_gap_mm, gap.joint_residual_rms_px] if gap else [None, None])
+        ev = (gap.evaluation if gap is not None and gap.evaluation is not None else s.guard_evaluation)
+        row.extend([
+            ev.raw_min_gap_mm if ev is not None else None,
+            ev.uncertainty_margin_mm if ev is not None else None,
+            ev.conservative_gap_mm if ev is not None else None,
+            s.guard_error_kind or ('疑似识别错误' if (ev is not None and ev.gross_error) else ''),
+        ])
         if verify_info is not None:
             for name in VIEWS:
                 vinfo = verify_info['views'][name]
@@ -506,6 +514,7 @@ class AutoBaseline(DeviceSampling):
                 session.update_tip_display(sample, images)
             if guarded:
                 with timed(timings, 'guard_s'):
+                    search.update_guard_jacobians(sample)
                     clearance = ref_cone_guard.measure_ref_cone(
                         images.frames, sample.views, session.mm_per_px, search.guard_jacobians,
                         cone_config=session.cone_config)
@@ -513,8 +522,11 @@ class AutoBaseline(DeviceSampling):
                     if not self.arrival['stable']:
                         raise AutoBaselineFailed('模组实际位置仍不稳定，无法确认标准尖间隙')
             if self.confirming or search.best is not None:
+                search.guard_evaluation = None
+                search.guard_error_kind = ''
                 search.current = sample
                 search.constrain_z(sample.xyz)
+                sample = session.latest = search.current
                 publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds)
                 if self.confirming:
                     return self.confirm(sample, images)
@@ -557,8 +569,11 @@ class AutoBaseline(DeviceSampling):
                                   'frames': sample.views[name].get('frames', []),
                               } for name in VIEWS})
                 if sample.clearance is not None:
+                    ev = sample.clearance.evaluation or search.guard_evaluation
                     session.event('ref_cone_clearance', task_id=task, actual=sample.xyz,
                                   gap=sample.clearance.status(), difference_mm=sample.clearance.difference_mm,
+                                  evaluation=ev.to_dict() if ev is not None else None,
+                                  error_kind=search.guard_error_kind,
                                   decision=decision, reason=reason)
         publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None, holds=session.holds)
         session.state()

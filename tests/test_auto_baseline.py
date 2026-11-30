@@ -469,7 +469,8 @@ def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
     assert session.search.best.xyz[2] == pytest.approx(p0[2], abs=1e-7)
     assert camera.targets[-2][2] > p0[2] and all(point[2] >= p0[2] for point in camera.targets[-2:])
     if limited:
-        assert p0[2] == pytest.approx(.986, abs=.01)
+        # T111: 保守间隙扣除了不确定度余量（0.05 + rms*scale），限幅停位较原始值更保守
+        assert p0[2] == pytest.approx(1.044, abs=.02)
         assert session.search.z_constraints[-1]['reason'] == '标准尖间隙下限'
         assert '间隙下限' in events.status.data['auto_baseline']['message']
     else:
@@ -479,7 +480,7 @@ def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
-@pytest.mark.parametrize('shift,expected', [(14, 110), (35, 131)])
+@pytest.mark.parametrize('shift,expected', [(14, 110), (-100, 131)])
 def test_dual_gap_tolerance_at_next_wire_target(plc_loop, shift, expected):
     request, registers, camera, _, events, _ = plc_loop
     camera.model = GuardFocusPlanes(15)
@@ -490,7 +491,7 @@ def test_dual_gap_tolerance_at_next_wire_target(plc_loop, shift, expected):
     assert request(110, target) == expected
     if expected == 131:
         assert registers.writes == [40935, 40934, 40933]
-        assert '两路间隙不一致' in events.status.data['auto_baseline']['message']
+        assert '疑似识别错误' in events.status.data['auto_baseline']['message']
     else:
         assert registers.writes[:6] == list(range(40954, 40960))
         assert .15 < events.status.data['auto_baseline']['cone_clearance']['difference_mm'] < .35
@@ -509,11 +510,13 @@ def test_field_scale_clearance_tolerance():
         search.current = Sample(point, {}, clearance)
         return search.cone_gap()
 
-    assert check(front, side, SCALE_MODE) == side
-    # The nominal 0.15 mm is augmented by 3% of the smaller gap.
-    assert check(side + .25, side, SCALE_MODE) == side
-    for gaps in ((front + .4, side), (front, side + .4)):
-        with pytest.raises(AutoBaselineFailed, match='两路间隙不一致'):
+    # T111: 比例尺模式保守间隙 = min(front, side) - (0.15 + 3% * gap)
+    expected_cons = side - (0.15 + 0.03 * side)
+    assert check(front, side, SCALE_MODE) == pytest.approx(expected_cons)
+    assert check(side + .25, side, SCALE_MODE) == pytest.approx(expected_cons)
+    # 仅在明显识别错误（单路相差 > max(0.5, 15% * gap)）时拦截
+    for gaps in ((side + .65, side), (side, side + .65)):
+        with pytest.raises(AutoBaselineFailed, match='疑似识别错误'):
             check(*gaps, SCALE_MODE)
 
 
@@ -543,18 +546,20 @@ def test_joint_gap_at_field_y_scan_landing():
 
     search = AutoSearch(AutoBaselineConfig(), TRAVEL)
     search.set_guard_jacobians(matrices)
-    previous = search.current = sample(0)
+    s0 = search.update_guard_jacobians(sample(0))
+    search.current = s0
     before = search.cone_gap()
-    search.current = sample(1)
-    with pytest.raises(AutoBaselineFailed, match='联合像素残差'):
-        search.cone_gap()
-    search.refresh_scan_guard_jacobians(previous, axis=1)
-    assert search.cone_gap() == pytest.approx(before, abs=.02)
-    assert search.current.clearance.difference_mm > .15
-    assert search.current.clearance.joint_residual_rms_px < 3
+    # T111: 扫 Y 落点模型误差不拦截，先在线更新雅可比再算保守间隙
+    s1 = search.update_guard_jacobians(sample(1))
+    search.current = s1
+    after = search.cone_gap()
+    assert after > 3.0
+    assert abs(after - before) < 0.2
+    assert search.current.clearance.joint_residual_rms_px < 15.0
 
-    search.current = sample(1, front_cone_error=10)
-    with pytest.raises(AutoBaselineFailed, match='联合像素残差'):
+    # 明显识别错误（40px 跳变）-> 疑似识别错误拦截
+    search.current = sample(1, front_cone_error=40)
+    with pytest.raises(AutoBaselineFailed, match='疑似识别错误'):
         search.cone_gap()
 
 
@@ -608,7 +613,8 @@ def test_scale_mode_extra_margin_blocks_lateral_probe(plc_loop):
     assert request(100, start) == 131  # predicted ~0.62 mm clears 0.50, but not 0.65
     assert registers.writes == [40935, 40934, 40933]
     state = events.status.data['auto_baseline']
-    assert '0.65mm（比例尺模式）' in state['message']
+    assert '间隙不足' in state['message']
+    assert '0.5mm（比例尺模式）' in state['message']
     assert .5 < state['cone_clearance']['front']['mm'] + .2 < .65
 
 

@@ -111,7 +111,10 @@ class AutoBaselinePanel:
         if clearance:
             gaps = [(clearance.get(name) or {}).get('mm') for name in LABELS]
             front, side = (f'{gap:.2f}' if gap is not None else '—' for gap in gaps)
-            self.clearance.config(text=f'与标准尖间隙  正面 {front} / 侧面 {side} mm（{clearance["mode"]}）')
+            cons = clearance.get('conservative_gap_mm')
+            margin = clearance.get('uncertainty_margin_mm')
+            extra = f' · 保守 {cons:.2f} mm（余量 {margin:.2f}）' if cons is not None and margin is not None else ''
+            self.clearance.config(text=f'与标准尖间隙  正面 {front} / 侧面 {side} mm{extra}（{clearance["mode"]}）')
             self.clearance.grid()
         else:
             self.clearance.grid_remove()

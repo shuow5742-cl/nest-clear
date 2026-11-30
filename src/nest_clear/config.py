@@ -552,7 +552,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         },
         "ref_cone": {},
         "align": {
-            "probe_step_xy_mm": 0.2,
+            "probe_step_xy_mm": 0.5,
             "probe_step_z_mm": 2.0,
             "align_tol_mm": 0.05,
             "max_align_iterations": 10,
@@ -566,6 +566,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "max_jacobian_condition": 300.0,
             "frame_std_max_px": 0.3,
             "joint_residual_tolerance_px": 3.0,
+            "gross_residual_px": 15.0,
+            "gross_gap_diff_mm": 0.5,
+            "gross_gap_diff_ratio": 0.15,
+            "scale_mode_relative_tol": 0.03,
+            "safety_margin_fallback_mm": 0.15,
         },
     }
     offset = _mapping({**offset_defaults, **new_offset_defaults, **root["tool_offset"]}, "tool_offset", list(offset_defaults) + list(new_offset_defaults))
@@ -666,7 +671,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     align_cfg = _mapping({**new_offset_defaults["align"], **(offset["align"] if isinstance(offset["align"], dict) else _fail("tool_offset.align", "应为映射"))}, "tool_offset.align", list(new_offset_defaults["align"]))
     if type(align_cfg["max_align_iterations"]) is not int or align_cfg["max_align_iterations"] < 1:
         _fail("tool_offset.align.max_align_iterations", "须为正整数")
-    for key in ("probe_step_xy_mm", "probe_step_z_mm", "align_tol_mm", "max_step_mm", "max_total_mm", "min_gap_mm", "consistency_tolerance_mm", "position_tolerance_mm", "fallback_um_per_px", "max_jacobian_rms_px", "max_jacobian_condition", "frame_std_max_px", "joint_residual_tolerance_px"):
+    for key in ("probe_step_xy_mm", "probe_step_z_mm", "align_tol_mm", "max_step_mm", "max_total_mm", "min_gap_mm", "consistency_tolerance_mm", "position_tolerance_mm", "fallback_um_per_px", "max_jacobian_rms_px", "max_jacobian_condition", "frame_std_max_px", "joint_residual_tolerance_px", "gross_residual_px", "gross_gap_diff_mm", "gross_gap_diff_ratio", "scale_mode_relative_tol", "safety_margin_fallback_mm"):
         align_cfg[key] = _number(align_cfg[key], "tool_offset.align." + key, True)
     if align_cfg["probe_step_z_mm"] > 2.0:
         _fail("tool_offset.align.probe_step_z_mm", "Z 向探测步长不得超过 2.0 mm")
