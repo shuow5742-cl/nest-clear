@@ -145,7 +145,7 @@ tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把�
   detection:  # method 可选 trident（默认）或 silhouette（旧剪影法）
     front:
       method: trident
-      max_axis_rms_px: 0.7  # 精定位门限
+      max_axis_rms_px: 1.2  # 精定位门限；11-30 用户同意 0.7→1.2（实拍正面 0.74–1.18 卡门限致闪烁）
       max_distortion_axis_rms_px: 2.0  # 超过则认为工具在动或画面畸变
       direction: [0, 1]
       threshold: 127
@@ -154,7 +154,7 @@ tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把�
       max_edge_width_px: 10.0  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 6.0
     side:
       method: trident
-      max_axis_rms_px: 0.7  # 精定位门限
+      max_axis_rms_px: 1.2  # 精定位门限；11-30 用户同意 0.7→1.2
       max_distortion_axis_rms_px: 2.0  # 超过则认为工具在动或画面畸变
       direction: [0, 1]
       threshold: 127
