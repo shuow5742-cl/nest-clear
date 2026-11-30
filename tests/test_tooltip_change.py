@@ -36,7 +36,7 @@ def rig(tmp_path):
     config = load_config(ROOT / 'config/nest_clear.yaml')
     # Mock cameras render the legacy silhouette, not a three-pronged needle.
     for settings in config.tool_calibration.detection.values(): settings['method'] = 'silhouette'
-    config = replace(config, travel=((-100., 100.),)*3, tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path)), tools=((1.,2.,3.),(4.,5.,6.)))
+    config = replace(config, travel=((-100., 100.),)*3, tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), station_z_max_mm=100.0), tools=((1.,2.,3.),(4.,5.,6.)))
     initialize_tools(tmp_path / 'tools.yaml')
     events = Events(tmp_path)
     ctx = SimpleNamespace(config=config, events=events)

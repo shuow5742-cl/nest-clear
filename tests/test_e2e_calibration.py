@@ -46,7 +46,7 @@ def rig(tmp_path: Path, monkeypatch):
     with FakePLC() as plc:
         config = load_config(ROOT / "config/nest_clear.yaml")
         for detection in config.tool_calibration.detection.values(): detection['method'] = 'silhouette'
-        tc = replace(config.tool_calibration, enabled=True, directory=str(tmp_path), cameras={"front": {"backend": "mock"}, "side": {"backend": "mock"}})
+        tc = replace(config.tool_calibration, enabled=True, directory=str(tmp_path), cameras={"front": {"backend": "mock"}, "side": {"backend": "mock"}}, station_z_max_mm=100.0)
         config = replace(config, travel=((-500., 500.),)*3, tools=((1.0, 2.0, 3.0), (0.0, 0.0, 0.0)), plc=replace(config.plc, ip=plc.host, port=plc.port),
                          vision=replace(config.vision, calibration=str(tmp_path / "camera.yaml"), camera_backend="mock", allow_placeholder_calibration=True,
                                         responsibility_zone=False),

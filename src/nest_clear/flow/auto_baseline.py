@@ -57,10 +57,17 @@ class AutoSession:
         self.key = f'{stamp:%H%M%S_%f}_tool{tool or 0}_task{task}'
         run = getattr(ctx.events, 'run_directory', None) or ctx.events.directory
         self.directory = Path(run) / 'baseline' / self.key
-        self.cfg = ctx.config.tool_calibration.auto_baseline
+        tc = ctx.config.tool_calibration
+        self.cfg = tc.auto_baseline
         visual = view_settings()
         self.mm_per_px = {n: visual['main_um_per_px' if n == 'front' else 'aux_um_per_px'] / 1000 for n in VIEWS}
-        self.search = AutoSearch(self.cfg, ctx.config.travel, self.mm_per_px)
+        self.search = AutoSearch(
+            self.cfg,
+            None,
+            self.mm_per_px,
+            station_xy_half_mm=tc.station_xy_half_mm,
+            station_z_max_mm=tc.station_z_max_mm,
+        )
         self.capture = None
         self.abort_requested = False
         self.confirmation = None
@@ -284,7 +291,7 @@ class AutoBaseline(DeviceSampling):
             if len(point) != 3 or not all(map(math.isfinite, point)):
                 raise ValueError('PLC 实时坐标无效')
             if self.session.search.initial is None:
-                self.session.search.initial = point
+                self.session.search.set_initial(point)
             self.samples.append((now, point))
             self.next_read = now + cfg.arrival_window_s / (cfg.arrival_samples - 1)
             values = [sample for _, sample in self.samples]

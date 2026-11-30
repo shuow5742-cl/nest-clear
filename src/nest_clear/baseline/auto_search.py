@@ -7,7 +7,7 @@ import numpy as np
 
 from nest_clear.baseline.ref_cone_guard import ConeClearance
 from nest_clear.baseline.focus_rules import CAMERA_AXES, is_near_edge
-from nest_clear.guard import GuardError
+from nest_clear.guard import GuardError, station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip import fit_view_jacobian
 from nest_clear.tooltip.ref_cone_gap import SCALE_MODE, observable_jacobian
@@ -72,9 +72,11 @@ def fit_peak(points, count):
 
 
 class AutoSearch:
-    def __init__(self, config, travel, mm_per_px=None):
+    def __init__(self, config, travel=None, mm_per_px=None, *, station_xy_half_mm=None, station_z_max_mm=0.0):
         self.cfg = config
         self.travel = travel
+        self.station_xy_half_mm = float(config.xy_hard_limit_mm if station_xy_half_mm is None else station_xy_half_mm)
+        self.station_z_max_mm = float(station_z_max_mm)
         self.stage = 'prepare'
         self.round = 0
         self.moves = 0
@@ -109,7 +111,19 @@ class AutoSearch:
             self.target = None
         return self.target
 
+    def set_initial(self, point):
+        if self.initial is None:
+            self.initial = tuple(float(v) for v in point)
+        if self.travel is None:
+            self.travel = station_travel(
+                self.initial,
+                xy_half=self.station_xy_half_mm,
+                z_max=self.station_z_max_mm,
+            )
+
     def check_position(self, point):
+        if self.travel is None:
+            self.set_initial(point)
         try:
             guard_position(point, self.travel, '对刀基准自动建立')
         except GuardError as exc:
@@ -127,9 +141,16 @@ class AutoSearch:
             raise AutoBaselineFailed('缺少起点实际坐标，请重新发起自动建立')
         limit = self.cfg.xy_hard_limit_mm
         # Check both the planned target and the exact REAL32 coordinates the PLC will receive.
-        if any(abs(v - start) > limit or abs(float(np.float32(v)) - start) > limit
-               for v, start in zip(target[:2], self.initial[:2])):
-            raise AutoBaselineFailed(f'目标超出起点 ±{limit:g}mm 安全范围，请将工具移近焦点后重试')
+        bad = [
+            f'{axis}={v:.3f} (起点 {start:.3f}±{limit:g})'
+            for axis, v, start in zip(('X', 'Y'), target[:2], self.initial[:2])
+            if abs(v - start) > limit or abs(float(np.float32(v)) - start) > limit
+        ]
+        if bad:
+            z_max = 0.0 if self.station_z_max_mm == 0.0 else self.station_z_max_mm
+            raise AutoBaselineFailed(
+                f'目标超出起点 ±{limit:g}mm 安全范围（超出对刀站允许范围（起点 X0±{limit:g}/Y0±{limit:g}，Z≤{z_max:g}）：{", ".join(bad)}），请将工具移近焦点后重试'
+            )
 
     def cone_gap(self):
         if self.cfg.ref_cone_guard == 'off':
@@ -508,7 +529,7 @@ class AutoSearch:
     def search(self):
         first = yield None
         if self.initial is None:
-            self.initial = first.xyz
+            self.set_initial(first.xyz)
         self.check_position(first.xyz)
         self.cone_gap()
         if not first.detected or any(is_near_edge(v['uv'], v['size'], self.cfg.edge_margin_px) for v in first.views.values()):

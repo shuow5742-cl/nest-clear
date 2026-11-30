@@ -14,7 +14,7 @@ from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 from autoweaver.motion_policy.nodes.node import TreeNode, Status
 
-from nest_clear.guard import GuardError, diagnostic, format_pose
+from nest_clear.guard import GuardError, diagnostic, format_pose, station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.summary import write_tooltip_summary
 from nest_clear.tooltip import check_quality, compute_compensation, is_aligned, solve_correction, fit_view_jacobian
@@ -48,6 +48,22 @@ def view_settings():
 def fail(reason: str, hint: str = "检查对刀基准、相机和设备位置。") -> None:
     """将对刀业务错误交给子树的 131 出口。"""
     raise GuardError("TOOLTIP-FAILED", reason, "对刀", hint)
+
+
+def _session_station_travel(ctx: FlowContext, bb: object, session: dict) -> tuple[tuple[float, float], ...]:
+    """构造换针对刀会话的对刀站允许范围：以首个请求实际坐标为中心 XY±3、Z≤0。"""
+    origin = session.get("station_origin")
+    if origin is None:
+        actual = bb.read("actual", None)
+        if actual is not None and len(actual) == 3:
+            origin = tuple(float(v) for v in actual)
+            session["station_origin"] = origin
+    if origin is None:
+        baseline = bb.read("tooltip_baseline", None)
+        if baseline is not None:
+            origin = tuple(float(v) for v in baseline.p0)
+    cfg = ctx.config.tool_calibration
+    return station_travel(origin, xy_half=cfg.station_xy_half_mm, z_max=cfg.station_z_max_mm)
 
 
 def change_mode(bb: object, ctx: FlowContext, target: Mode, name: str) -> None:
@@ -161,7 +177,8 @@ class StartCalibration(Instant):
         session = {"tool": tool, "iterations": 0, "offset": False, "last_position": None,
                    "ended": False, "start_time": self.ctx.events.clock().isoformat(),
                    "task_ids": [bb.read("task_id")], "images": [], "delta": None,
-                   "old_compensation": list(self.ctx.config.tools[tool - 1]), "new_compensation": None}
+                   "old_compensation": list(self.ctx.config.tools[tool - 1]), "new_compensation": None,
+                   "station_origin": None}
         bb.write("tooltip_session", session, self.name)
         if not self.ctx.config.tool_calibration.enabled:
             fail("对刀功能未启用（tool_calibration.enabled=false）")
@@ -250,6 +267,13 @@ class CheckPosition(Instant):
                              actual=actual, expected=expected, tolerance_mm=tol, ok=ok)
         if not ok:
             fail(f"对刀位置超差：实际 {format_pose(actual)}，期望 {format_pose(expected)}，公差 {tol} mm")
+        if self.start and session.get("station_origin") is None:
+            session["station_origin"] = tuple(float(v) for v in actual)
+        guard_position(
+            actual,
+            _session_station_travel(self.ctx, bb, session),
+            f"对刀实时位置 Task_ID={bb.read('task_id')} 工具 {session['tool']}",
+        )
         if self.start:
             target = Mode.CALIBRATING_1 if session["tool"] == 1 else Mode.CALIBRATING_2
             change_mode(bb, self.ctx, target, self.name)
@@ -614,7 +638,7 @@ class PrepareCalibrationReply(Instant):
             if session["iterations"] >= self.ctx.config.tool_calibration.max_iterations:
                 fail(f"对刀偏移超过最大次数 {session['iterations']}")
             xyz = tuple(float(a + d) for a, d in zip(bb.read("actual"), result.delta_xyz))
-            guard_position(xyz, self.ctx.config.travel, f"对刀 Task_ID={bb.read('task_id')} 工具 {tool}")
+            guard_position(xyz, _session_station_travel(self.ctx, bb, session), f"对刀 Task_ID={bb.read('task_id')} 工具 {tool}")
             _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"), result.delta_xyz)
             func = 100 if tool == 1 else 110
             coordinates = {f"calibration{tool}_xyz": xyz}
@@ -779,7 +803,7 @@ class ConfirmCalibration(TreeNode):
                 fail(f"对刀偏移超过最大次数 {session['iterations']}")
         too_large = bool(np.any(np.abs(delta) > cfg.max_step_mm + 1e-9) or np.any(np.abs(target - baseline.p0) > cfg.max_total_mm + 1e-9))
         if not aligned and not too_large:
-            guard_position(tuple(target), self.ctx.config.travel, f"对刀工具 {session['tool']}")
+            guard_position(tuple(target), _session_station_travel(self.ctx, bb, session), f"对刀工具 {session['tool']}")
         _check_tooltip_collision(self.ctx, bb, points, (0.0, 0.0, 0.0) if (aligned or too_large) else tuple(float(v) for v in delta))
         if too_large:
             message = '修正量过大，疑似识别错误，请手动点击或放弃'

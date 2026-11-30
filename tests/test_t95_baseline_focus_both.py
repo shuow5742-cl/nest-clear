@@ -725,7 +725,7 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     config = replace(
         config,
         travel=((-100.0, 100.0),) * 3,
-        tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), tip_tolerance_mm=0.03),
+        tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), tip_tolerance_mm=0.03, station_z_max_mm=100.0),
         tools=((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
     )
     initialize_tools(tmp_path / "tools.yaml")

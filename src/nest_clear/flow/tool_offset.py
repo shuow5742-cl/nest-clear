@@ -356,11 +356,14 @@ class ToolOffset(DeviceSampling):
                 from nest_clear.tooloffset.alignment import ToolAlignmentSession
 
                 if s['align_session'] is None:
+                    tc = ctx.config.tool_calibration
                     s['align_session'] = ToolAlignmentSession(
                         s['tool'],
                         s['triangulation_state']['target_xy'],
-                        ctx.config.travel,
+                        None,
                         ctx.config.tool_offset['align'],
+                        station_xy_half_mm=tc.station_xy_half_mm,
+                        station_z_max_mm=tc.station_z_max_mm,
                     )
                 self.start_call('tooloffset', {
                     'operation': 'align_step',

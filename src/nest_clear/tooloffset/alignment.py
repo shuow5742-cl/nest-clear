@@ -5,6 +5,7 @@ from typing import Sequence
 
 import numpy as np
 
+from nest_clear.guard import station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip.core import fit_view_jacobian
 
@@ -117,8 +118,11 @@ class ToolAlignmentSession:
         self,
         tool: int,
         target_xy_mm: tuple[float, float],
-        travel: tuple[tuple[float, float], ...],
+        travel: tuple[tuple[float, float], ...] | None = None,
         config: AlignConfig | dict | None = None,
+        *,
+        station_xy_half_mm: float = 3.0,
+        station_z_max_mm: float = 0.0,
     ) -> None:
         if tool not in (1, 2):
             raise ValueError(f"工具号无效：{tool}")
@@ -131,6 +135,8 @@ class ToolAlignmentSession:
         self.tool = tool
         self.target_xy_mm = (float(target_xy_mm[0]), float(target_xy_mm[1]))
         self.travel = travel
+        self.station_xy_half_mm = float(station_xy_half_mm)
+        self.station_z_max_mm = float(station_z_max_mm)
 
         self.p0: tuple[float, float, float] | None = None
         self.probe_index: int = 0  # 已发出的探测步数 0..4
@@ -229,10 +235,21 @@ class ToolAlignmentSession:
                 "per_view_gap_mm": cur_gaps,
             }
 
+        if self.p0 is None:
+            self.p0 = actual
+        if self.travel is None:
+            self.travel = station_travel(
+                self.p0,
+                xy_half=self.station_xy_half_mm,
+                z_max=self.station_z_max_mm,
+            )
+        try:
+            guard_position(actual, self.travel, "对刀相机对准当前坐标")
+        except Exception as exc:
+            return {"status": "failed", "reason": str(exc)}
+
         # 阶段 1：姿态探测（P0, X+0.2, Y+0.2, Z+2, Z-2）
         if not self.jacobians:
-            if self.p0 is None:
-                self.p0 = actual
             self.probe_poses.append(actual)
             self.probe_tool_uv.append({k: tuple(map(float, v)) for k, v in tool_points.items()})
             self.probe_ref_uv.append({k: tuple(map(float, v)) for k, v in ref_points.items()})
@@ -350,8 +367,8 @@ class ToolAlignmentSession:
 
         try:
             assert self.p0 is not None
-            _clamp_relative_to_p0(nxt, self.p0, self.cfg.max_total_mm)
             guard_position(nxt, self.travel, f"对准第 {self.align_iteration} 轮")
+            _clamp_relative_to_p0(nxt, self.p0, self.cfg.max_total_mm)
         except Exception as exc:
             return {
                 "status": "failed",

@@ -280,7 +280,7 @@ def plc_loop(tmp_path, monkeypatch, request):
     automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001,
                         arrival_timeout_s=.15 if guard_mode == 'required' else .025,
                         max_rounds=3, ref_cone_guard=guard_mode)
-    config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic))
+    config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic, station_z_max_mm=10.0))
     registers = MemoryRegisters()
     board = WorldBoard()
     clock = BTClock(board)
@@ -468,7 +468,7 @@ def test_xy_guard_uses_first_plc_read_even_when_window_moves(plc_loop):
     registers.actual_reads = [(START[0] - 3.1, *START[1:]), START, START, START]
     assert request(100, START) == 131
     assert registers.writes == [40935, 40934, 40933]
-    assert '±3mm 安全范围' in events.status.data['auto_baseline']['message']
+    assert '±3' in events.status.data['auto_baseline']['message']
 
 
 def test_xy_hard_guard_is_per_axis_and_runs_after_search_offset():
