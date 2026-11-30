@@ -538,7 +538,9 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
                     break
                 plc.set_actual_xyz(rep["calibration1_xyz"])
             p_f = plc.io.read_real32_block(plc.contract["actual_x"].address, 3)
-            plc.set_calibration_final(1, (p_f[0] + 0.5, p_f[1], p_f[2]))
+            # T116：130 只核对稳定后的实时坐标；40917 写什么都不影响，工具实际移动 0.5mm 才拒绝
+            plc.set_calibration_final(1, (0.0, 0.0, 0.0))
+            plc.set_actual_xyz((p_f[0] + 0.5, p_f[1], p_f[2]))
             rep_bad130 = plc.wait_reply(plc.request(130, tool_id=1), 8)
             assert (rep_bad130["func_code"], rep_bad130["pc_tool_id"]) == (99, 1)
 
