@@ -124,6 +124,7 @@ class ToolCalibrationConfig:
     change_z_min_mm: float = -42.0
     final_check_tol_mm: float = 0.10
     max_moves: int = 60
+    consistency_relative_ratio: float = 0.10
 
 
 @dataclass(frozen=True)
@@ -894,9 +895,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         # 兼容旧版换针对刀配置。
         tc_data.pop("max_total_mm", None)
         tc_data.pop("max_iterations", None)
+        tc_data.setdefault("consistency_relative_ratio", 0.10)
     tc = _mapping(tc_data, "tool_calibration", [
         "directory", "cameras", "detection", "position_tolerance_mm", "tip_tolerance_mm",
         "consistency_tolerance_mm", "final_check_tol_mm", "max_residual_mm", "max_condition",
+        "consistency_relative_ratio",
         "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_moves", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display", "ref_cone", "station_xy_half_mm", "station_z_max_mm", "change_z_min_mm",
     ])
     if type(tc["enabled"]) is not bool or type(tc["quality_hard_fail"]) is not bool:
@@ -989,6 +992,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     max_condition = _number(tc["max_condition"], "tool_calibration.max_condition", True)
     if max_condition < 1:
         _fail("tool_calibration.max_condition", "应大于等于 1")
+    consistency_ratio = _number(tc["consistency_relative_ratio"], "tool_calibration.consistency_relative_ratio")
+    if consistency_ratio < 0:
+        _fail("tool_calibration.consistency_relative_ratio", "应大于等于 0")
     if tc["unreliable_action"] not in ("fail", "click"):
         _fail("tool_calibration.unreliable_action", "应为 fail 或 click")
     click_timeout = _number(tc["click_timeout_s"], "tool_calibration.click_timeout_s", True)
@@ -1022,6 +1028,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         change_z_min_mm=change_z_min,
         final_check_tol_mm=_number(tc["final_check_tol_mm"], "tool_calibration.final_check_tol_mm", True),
         max_moves=tc["max_moves"],
+        consistency_relative_ratio=consistency_ratio,
     )
     ensure_calibration_files(directory)
     tools_path = Path(directory) / "tools.yaml"

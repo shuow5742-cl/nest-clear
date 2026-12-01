@@ -20,6 +20,7 @@ class Events:
 
 def context():
     cfg = SimpleNamespace(max_residual_mm=.1, max_condition=10., z_disagreement_mm=.1,
+                          max_step_mm=.5, consistency_relative_ratio=.10,
                           tip_tolerance_mm=.03, click_timeout_s=.01, quality_hard_fail=True)
     return SimpleNamespace(config=SimpleNamespace(tool_calibration=cfg), events=Events())
 
@@ -45,6 +46,25 @@ def test_reliability_reasons(kind, reason):
     if kind == 'condition': ctx.config.tool_calibration.max_condition = 1.01
     node = SolveTips(ctx); node._blackboard = bb
     with pytest.raises(GuardError, match=reason): node.perform()
+
+
+@pytest.mark.parametrize('delta,disagreement,limit', [
+    ((.5, .5, 0.), .15, .10),  # 各轴刚好在单步上限内
+    ((.02, .02, 0.), .15, .10),  # 修正量已在到位容差内
+    ((0., 0., 3.), .45, .40),  # 远处仍拒绝超过放宽门限的分歧
+])
+def test_consistency_limits_reject_unreliable_tips(delta, disagreement, limit):
+    ctx, bb = context(), board()
+    x, y, z = delta
+    bb.values['tooltip_points'] = {'front': (-10 * x, -10 * z),
+                                   'side': (-10 * y, -10 * (z + disagreement))}
+    node = SolveTips(ctx)
+    node._blackboard = bb
+    with pytest.raises(GuardError) as exc:
+        node.perform()
+    assert f'侧面相机投影残差 {disagreement:.3f} mm 超过阈值 {limit:.3f} mm' in str(exc.value)
+    assert f'两视图 Z 分歧 {disagreement:.3f} mm 超过阈值 {limit:.3f} mm' in str(exc.value)
+    assert bb.read('tooltip_result') is None
 
 
 def test_click_timeout_is_nonblocking():

@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import threading
 import time
@@ -135,6 +136,47 @@ def test_multiple_offsets(rig):
     assert second["func_code"] == 100
     plc.set_actual_xyz(second["calibration1_xyz"])
     assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 111
+
+
+def test_t121_scale_error_converges_automatically(rig, monkeypatch):
+    import nest_clear.flow.calibration as flow
+
+    plc, app, path = rig
+    cfg = app.config.tool_calibration
+    views = tuple(replace(view, target_uv=(320, 352), jacobian=(view.jacobian[0], (0, 0, -74))) for view in VIEWS)
+    save_baseline(ToolTipBaseline('tool1', P0, views, app.config.tools[0]),
+                  path / 'tool1_baseline.yaml', tool=1, source='test')
+    for view in views:
+        z_scale = 1.05 if view.name == 'side' else 1.0
+        app.calib_camera.cameras[view.name].config.update(
+            target_uv=[320, 350], jacobian=(view.jacobian[0], (0, 0, -74 * z_scale)),
+            ref_tip_uv=[320, 510], size=[600, 640],
+        )
+    offset(app, (0.6, -0.7, -3.0))
+    checks = []
+    check_quality = flow.check_quality
+
+    def record_quality(result, max_residual_mm, max_condition):
+        quality = check_quality(result, max_residual_mm, max_condition)
+        checks.append((result, max_residual_mm, quality))
+        return quality
+
+    monkeypatch.setattr(flow, 'check_quality', record_quality)
+    records = plc.start_tool_calibration(1, P0, timeout_s=5)
+    codes = [r['func_code'] for r in records]
+    assert len(codes) > 2 and codes == [100] * (len(codes) - 1) + [111]
+    rows = [json.loads(line) for line in (app.events.run_directory / 'events.jsonl').read_text().splitlines()]
+    assert not any(r['event'] == 'tooltip_state' and r.get('phase') == 'limit' for r in rows)
+    moves = [r for r in rows if r['event'] == 'tooltip_offset']
+    assert len(moves) == len(codes) - 1 and all(r['automatic'] for r in moves)
+    first, first_limit, quality = checks[0]
+    assert first.axis_disagreement['z'] == pytest.approx(.15, abs=.02)
+    assert cfg.max_residual_mm < quality.residuals_mm['side'] <= first_limit
+    assert first_limit == pytest.approx(cfg.max_residual_mm + cfg.consistency_relative_ratio * math.hypot(*first.delta_xyz))
+    final, final_limit, quality = checks[-1]
+    assert max(abs(final.delta_xyz)) <= cfg.tip_tolerance_mm
+    assert final_limit == cfg.max_residual_mm and quality.ok
+    assert final.axis_disagreement['z'] <= cfg.z_disagreement_mm
 
 
 @pytest.mark.parametrize("case", ["initial", "moves", "detect", "placeholder", "disabled"])

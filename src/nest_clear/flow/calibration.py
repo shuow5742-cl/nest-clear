@@ -587,16 +587,23 @@ class SolveTips(Instant):
             residuals[view.name] = j @ delta - (np.asarray(view.target_uv) - points[view.name])
             mm[view.name] = np.linalg.pinv(j) @ residuals[view.name]
         result = replace(result, delta_xyz=delta, residuals_uv=residuals, residuals_mm=mm)
-        cfg = self.ctx.config.tool_calibration
-        quality = check_quality(result, cfg.max_residual_mm, cfg.max_condition)
+        session = bb.read("tooltip_session")
+        aligned = is_aligned(result, cfg.tip_tolerance_mm)
+        extra_mm = 0.0
+        # 雅可比在基准附近测得。仅在远处自动分步接近时放宽一致性门限。
+        if not aligned and not is_aligned(result, cfg.max_step_mm) and not session.get("tip_clicks"):
+            extra_mm = cfg.consistency_relative_ratio * float(np.linalg.norm(delta))
+        residual_limit = max(cfg.max_residual_mm, cfg.max_residual_mm + extra_mm)
+        disagreement_limit = max(cfg.z_disagreement_mm, cfg.z_disagreement_mm + extra_mm)
+        quality = check_quality(result, residual_limit, cfg.max_condition)
         disagreement = result.axis_disagreement.get("z", 0.0)
-        self.ctx.events.emit("tooltip_detect", task_id=bb.read("task_id"), tool=bb.read("tooltip_session")["tool"],
-                             images=bb.read("tooltip_session")["images"][-1],
+        self.ctx.events.emit("tooltip_detect", task_id=bb.read("task_id"), tool=session["tool"],
+                             images=session["images"][-1],
                              pixels=points, focus=bb.read("tooltip_focus"), delta=delta.tolist(),
                              residuals_uv={k: v.tolist() for k, v in residuals.items()},
                              residuals_mm=quality.residuals_mm, condition_number=result.condition_number,
                              z_disagreement_mm=disagreement)
-        if not quality.ok or disagreement > cfg.z_disagreement_mm:
+        if not quality.ok or disagreement > disagreement_limit:
             logger.warning("对刀质量告警：残差=%s，条件数=%s，Z 分歧=%s",
                            quality.residuals_mm, quality.condition_number, disagreement)
             self.ctx.events.emit("tooltip_quality_warning", task_id=bb.read("task_id"),
@@ -604,14 +611,14 @@ class SolveTips(Instant):
                                  z_disagreement_mm=disagreement, quality_ok=quality.ok)
         if cfg.quality_hard_fail:
             for name, value in quality.residuals_mm.items():
-                if value > cfg.max_residual_mm:
+                if value > residual_limit:
                     camera = {"front": "正面", "side": "侧面"}.get(name, name)
-                    reasons.append(f"{camera}相机投影残差 {value:.3f} mm 超过阈值 {cfg.max_residual_mm:.3f} mm")
+                    reasons.append(f"{camera}相机投影残差 {value:.3f} mm 超过阈值 {residual_limit:.3f} mm")
             if result.condition_number > cfg.max_condition:
                 reasons.append(f"条件数 {result.condition_number:.3f} 超过阈值 {cfg.max_condition:.3f}")
-            if disagreement > cfg.z_disagreement_mm:
-                reasons.append(f"两视图 Z 分歧 {disagreement:.3f} mm 超过阈值 {cfg.z_disagreement_mm:.3f} mm")
-        if is_aligned(result, cfg.tip_tolerance_mm):
+            if disagreement > disagreement_limit:
+                reasons.append(f"两视图 Z 分歧 {disagreement:.3f} mm 超过阈值 {disagreement_limit:.3f} mm")
+        if aligned:
             reasons.extend(f"{'正面' if v == 'front' else '侧面'}相机不清晰" for v in focus if not focus[v]["focused"])
         self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=not reasons, reasons=reasons)
         if reasons: fail("对刀不可靠：" + "；".join(reasons))

@@ -173,6 +173,7 @@ tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把�
   max_residual_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.03
   max_condition: 300.0  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 100.0
   z_disagreement_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.03
+  consistency_relative_ratio: 0.10  # 用户 12-01：远离对刀点时按距离放宽，近处仍按 0.1
 
 # 主相机标定，未列出的字段使用 CameraCalibConfig 缺省值
 camera_calibration:

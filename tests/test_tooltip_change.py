@@ -89,6 +89,41 @@ def command(ctx, node, name):
     return node.on_running()
 
 
+def test_t121_task_243_replays_automatic_first_step(rig):
+    ctx, _ = rig
+    # 004720_20334 / task 243 / i01，使用 tooltip_detect 记录的针尖像素和修正量。
+    actual = (-9.9462533, 173.17578125, -33.45084763)
+    points = {'front': (955.18940068, 315.35134888), 'side': (845.49440860, 362.15420532)}
+    dx, dy, dz = (-.55884048, 1.18495365, -2.74465542)
+    # 用现场比例重建基准，并构造间隙充足的标定尖，走实际防撞守卫。
+    jacobians = {'front': ((80.5, 0, 0), (0, 0, -80.5)),
+                 'side': ((0, 75.1, 0), (0, 0, -75.1))}
+    bb, _ = setup(rig, tool=2, p0=actual, jacobians=jacobians, task_id=243)
+    baseline = bb.read('tooltip_baseline')
+    views = (
+        replace(baseline.views[0], target_uv=tuple(np.asarray(points['front']) + [80.5 * dx, -80.5 * dz])),
+        replace(baseline.views[1], target_uv=tuple(np.asarray(points['side']) + [75.1 * dy, -75.1 * (dz - .15220786)])),
+    )
+    bb.write('tooltip_baseline', replace(baseline, views=views), 'test')
+    bb.write('tooltip_points', points, 'test')
+    bb.write('tooltip_ref_points', {v.name: (points[v.name][0], points[v.name][1] - 5 * v.jacobian[1][2])
+                                   for v in views}, 'test')
+    bb.write('tooltip_focus', {v: dict(focused=True, coarse=False, width_px=None, edge_width_px=2.)
+                               for v in points}, 'test')
+    session = bb.read('tooltip_session')
+    session['images'].append({'raw': {}, 'overlay': {}, 'iteration': 1})
+
+    node = ConfirmCalibration(ctx)
+    node._blackboard = bb
+    assert node.on_start() == Status.SUCCESS, bb.read('error')
+    assert bb.read('tooltip_result').axis_disagreement['z'] == pytest.approx(.15220786)
+    assert bb.read('reply_func') == 110
+    assert bb.read('reply_coordinates')['calibration2_xyz'] == pytest.approx(np.asarray(actual) + [-.5, .5, 0])
+    assert session['rounds'][-1]['automatic']
+    assert session['last_clearance']['conservative_gap_mm'] >= ctx.config.tool_offset['align']['min_gap_mm']
+    assert not any(name == 'tooltip_state' and row['phase'] == 'limit' for name, row in ctx.events.rows)
+
+
 @pytest.mark.parametrize('tool', [1, 2])
 @pytest.mark.parametrize('pending,tip_offset', [
     (False, (.1, -.2, .3)),
