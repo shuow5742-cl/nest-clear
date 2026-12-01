@@ -2166,13 +2166,19 @@ class App:
                 focus = cone_depth.get('focus') or {}
                 z_cam = cone_depth.get('z_cone_cam_mm')
                 if z_cam is not None:
-                    erf_p = focus.get('erf_z_peak')
-                    ten_p = focus.get('tenengrad_z_peak')
-                    ten_s = f"{ten_p:.4f}" if isinstance(ten_p, (int, float)) else '—'
-                    erf_s = f"{erf_p:.4f}" if isinstance(erf_p, (int, float)) else f"{z_cam:.4f}"
-                    lines.append(f"Z_cone_cam={z_cam:.4f} mm (ERF={erf_s}, Ten={ten_s})")
+                    sigma = focus.get('z_uncertainty_mm')
+                    uncertainty = f" ± {sigma:.4f}" if sigma is not None else ''
+                    lines.append(f"Z_cone_cam={z_cam:.4f}{uncertainty} mm（Tenengrad）")
+                    erf_peak = focus.get('erf_z_peak')
+                    if erf_peak is not None:
+                        lines.append(f"ERF 峰 Z={erf_peak:.4f} mm（仅参考）")
                 elif focus:
-                    lines.append(f"清晰度扫描：{focus.get('subphase', '—')} 粗={focus.get('coarse_count', 0)} 细={focus.get('fine_count', 0)}")
+                    lines.append(f"清晰度扫描：搜峰 {focus.get('search_count', 0)} 点 · "
+                                 f"中扫 {focus.get('medium_count', 0)} 点 · 细扫 {focus.get('fine_count', 0)} 点")
+                exposure = focus.get('exposure_us')
+                saturation = focus.get('saturated_fraction')
+                if exposure is not None and saturation is not None:
+                    lines.append(f"主相机扫描曝光 {exposure:g} µs · 起始 ROI 饱和 {saturation:.2%}")
                 fit = cone_depth.get('approach_fit') or {}
                 if fit.get('z_touch_mm') is not None:
                     lines.append(

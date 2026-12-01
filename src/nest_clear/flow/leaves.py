@@ -114,7 +114,7 @@ class WaitRequest(CallWorker):
         return bool(getattr(self.events, "device_paused", False))
 
     def _poll_ui_commands(self) -> None:
-        from .tool_offset import reader
+        from .tool_offset import _restore_exposure_sync, reader
         from .depth_calibration import handle_depthcal_exposure_command
         # 没有挂起的标定请求时，也消费并记录不合时宜的界面命令。
         reader_ctx = type("CommandContext", (), {"events": self.events})()
@@ -187,7 +187,12 @@ class WaitRequest(CallWorker):
             elif offset_session:
                 offset_session["commands"].append({"seq": reader(reader_ctx).last_seq, "command": command[0], "params": command[1]})
                 offset_session["abort_requested"] = True
-                self.events.emit("tooloffset_state", abort_requested=True, message="用户已点击放弃，下一个 PLC 请求将回 99 结束")
+                message = "用户已点击放弃，下一个 PLC 请求将回 99 结束"
+                if offset_session.get("cone_depth_mode") and offset_session["phase"] == "cone_focus":
+                    error = _restore_exposure_sync(reader_ctx, offset_session)
+                    if error:
+                        message = f"{message}；主相机曝光恢复失败（{error}）"
+                self.events.emit("tooloffset_state", abort_requested=True, message=message)
 
     def on_start(self) -> Status:
         self._poll_ui_commands()

@@ -578,16 +578,29 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         "cone_depth": {
             "z_min_mm": -42.0,
             "z_max_mm": 0.0,
-            "coarse_half_range_mm": 3.0,
-            "coarse_step_mm": 0.2,
-            "fine_half_range_mm": 0.5,
+            "coarse_half_range_mm": 3.0,  # T129 起废弃
+            "coarse_step_mm": 0.2,  # T129 起废弃
+            "search_step_mm": 0.5,
+            "search_after_peak_steps": 3,
+            "search_drop_ratio": 0.10,
+            "medium_half_range_mm": 1.5,
+            "medium_step_mm": 0.1,
+            "fine_half_range_mm": 0.6,
+            "fine_expand_half_range_mm": 1.5,
             "fine_step_mm": 0.05,
-            "frames_per_step": 3,
+            "fine_min_drop_ratio": 0.03,
+            "fit_min_r2": 0.8,
+            "frames_per_step": 5,
+            "frame_cv_max": 0.02,
+            "max_scan_steps": 200,
+            "sat_max_fraction": 0.01,
+            "exposure_max_tries": 5,
+            "exposure_min_us": 500.0,
             "roi_radius_px": 60,
             "track_search_px": 80,
             "saturation_level": 250,
             "boundary_margin_mm": 0.3,
-            "min_peak_valley_ratio": 1.15,
+            "min_peak_valley_ratio": 1.15,  # T129 起废弃
             "approach_max_step_mm": 0.5,
             "approach_fine_gap_mm": 1.0,
             "approach_fine_step_mm": 0.1,
@@ -716,14 +729,24 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         cd_cfg["board_thickness_mm"] = _number(cd_cfg["board_thickness_mm"], "tool_offset.cone_depth.board_thickness_mm")
         if cd_cfg["board_thickness_mm"] < 0:
             _fail("tool_offset.cone_depth.board_thickness_mm", "须为非负数")
-    for key in ("coarse_half_range_mm", "coarse_step_mm", "fine_half_range_mm", "fine_step_mm",
-                "boundary_margin_mm", "min_peak_valley_ratio", "approach_max_step_mm",
+    for key in ("coarse_half_range_mm", "coarse_step_mm", "search_step_mm", "medium_half_range_mm",
+                "medium_step_mm", "fine_half_range_mm", "fine_expand_half_range_mm", "fine_step_mm",
+                "exposure_min_us", "boundary_margin_mm", "min_peak_valley_ratio", "approach_max_step_mm",
                 "approach_fine_gap_mm", "approach_fine_step_mm", "approach_stop_tol_mm",
                 "min_safe_predicted_gap_mm"):
         cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key, True)
-    for key in ("frames_per_step", "roi_radius_px", "track_search_px", "saturation_level", "max_approach_steps"):
+    for key in ("search_drop_ratio", "fine_min_drop_ratio", "fit_min_r2", "frame_cv_max", "sat_max_fraction"):
+        cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key, True)
+        if cd_cfg[key] >= 1:
+            _fail("tool_offset.cone_depth." + key, "须小于 1")
+    if not cd_cfg["fine_half_range_mm"] <= cd_cfg["fine_expand_half_range_mm"] <= 1.5:
+        _fail("tool_offset.cone_depth.fine_expand_half_range_mm", "须不小于 fine_half_range_mm 且不超过 1.5 mm")
+    for key in ("frames_per_step", "roi_radius_px", "track_search_px", "saturation_level", "max_approach_steps",
+                "search_after_peak_steps", "max_scan_steps", "exposure_max_tries"):
         if type(cd_cfg[key]) is not int or cd_cfg[key] < 1:
             _fail("tool_offset.cone_depth." + key, "须为正整数")
+    if cd_cfg["frames_per_step"] < 2:
+        _fail("tool_offset.cone_depth.frames_per_step", "须至少有 2 帧以计算帧间 CV")
     if not isinstance(cd_cfg["approach_target_gaps_mm"], list) or len(cd_cfg["approach_target_gaps_mm"]) < 2:
         _fail("tool_offset.cone_depth.approach_target_gaps_mm", "须为至少 2 个正数的列表")
     cd_cfg["approach_target_gaps_mm"] = [_number(v, "tool_offset.cone_depth.approach_target_gaps_mm", True) for v in cd_cfg["approach_target_gaps_mm"]]
