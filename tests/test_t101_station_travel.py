@@ -427,7 +427,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     check1.perform()
     node2 = tooltip_frame(ctx, bb, cameras)
     assert node2.aligned
-    assert tooltip_command(ctx, node2, "tooltip_confirm_result") == Status.SUCCESS
+    assert node2.start_status == Status.SUCCESS
     assert bb.read("reply_func") == 111
 
     # 2) Z>0 目标在 ConfirmCalibration 被拦截回 131，且不写坐标

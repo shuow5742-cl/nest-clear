@@ -793,10 +793,11 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
         assert det.on_start() == Status.SUCCESS, bb.read("error")
         confirm = ConfirmCalibration(ctx)
         confirm._blackboard = bb
-        assert confirm.on_start() == Status.RUNNING, bb.read("error")
-        return confirm
+        status = confirm.on_start()
+        return confirm, status
 
-    node = step_once()
+    node, status = step_once()
+    assert status == Status.RUNNING, bb.read("error")
     assert not node.aligned
     send(tmp_path, "tooltip_confirm_move")
     assert node.on_running() == Status.SUCCESS
@@ -804,10 +805,9 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     target = bb.read("reply_coordinates")["calibration2_xyz"]
     bb.write("actual", target, "test")
 
-    node2 = step_once()
+    node2, status = step_once()
+    assert status == Status.SUCCESS, bb.read("error")
     assert node2.aligned
-    send(tmp_path, "tooltip_confirm_result")
-    assert node2.on_running() == Status.SUCCESS
     assert bb.read("reply_func") == 121
     bb.write("tooltip_final", bb.read("actual"), "test")
     finish = SaveCompensation(ctx)

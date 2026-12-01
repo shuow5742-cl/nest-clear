@@ -114,7 +114,6 @@ def test_baseline_version_warning_agrees_in_both_hosts(tmp_path, version):
 
 @pytest.mark.parametrize(('reply', 'groups'), [(131, 3), (111, 3), (999, 1)])
 def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
-    from nest_clear.tooloffset.commands import send
     config = app_config(tmp_path)
     seed_baseline(config)  # A missing detector version must not block acquisition.
     board = WorldBoard()
@@ -172,12 +171,8 @@ def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
         registers.words[contract['plc_tool_id'].address] = 2
         registers.words[contract['task_id'].address] = task
         deadline = requested + 8
-        sent = False
         while registers.read_u16(40933) != task and time.monotonic() < deadline:
             clock.tick_once()
-            if reply == 111 and not sent and events.status.data['tooltip'].get('phase') == 'in_range':
-                send(tmp_path, 'tooltip_confirm_result')
-                sent = True
             time.sleep(.002)
         assert registers.writes == [(40935, 2), (40934, reply), (40933, task)]
         assert all(len(starts) == 5 * groups and starts[0] > requested for starts in reads.values())

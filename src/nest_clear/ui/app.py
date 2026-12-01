@@ -3539,7 +3539,8 @@ class App:
         self.tip_plc_id.config(text=f"40905={data.get('plc_tool_id', '—')}")
         self.tip_heading.config(text=f'当前：工具{tool}（PLC 功能码指定）' if tool else '当前：等待 PLC 指定', bg='#2563eb' if tool == 1 else '#d56713' if tool == 2 else COLORS['gray'])
         warning = data.get('camera_settings_warning')
-        self.tip_message.config(text=getattr(self, 'tip_command_message', '') or ('上一条命令处理中' if self.tip_pending else warning or data.get('message')) or '等待 PLC 100/110', fg=COLORS['red'] if getattr(self, 'tip_command_message', '') else COLORS['yellow'] if warning else COLORS['red'] if phase in ('limit','fail') else COLORS['green'] if phase == 'done' else INK)
+        completed = phase == 'done' or (phase == 'wait130' and data.get('auto_confirmed'))
+        self.tip_message.config(text=getattr(self, 'tip_command_message', '') or ('上一条命令处理中' if self.tip_pending else warning or data.get('message')) or '等待 PLC 100/110', fg=COLORS['red'] if getattr(self, 'tip_command_message', '') else COLORS['yellow'] if warning else COLORS['red'] if phase in ('limit','fail') else COLORS['green'] if completed else INK)
         for name, button in self.tip_buttons.items():
             enabled = (name == 'tooltip_confirm_move' and phase in ('probe','confirm_move')
                        or name == 'tooltip_confirm_result' and phase == 'in_range'

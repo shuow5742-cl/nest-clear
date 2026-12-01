@@ -1,5 +1,6 @@
 """无 TCP 的换针对刀握手：模拟相机、命令文件和 PLC 坐标。"""
 import csv
+import json
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -120,7 +121,7 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
         actual = np.asarray(bb.read('actual'))
         node = frame(ctx, bb, cameras)
         if node.aligned:
-            assert command(ctx, node, 'tooltip_confirm_result') == Status.SUCCESS
+            assert node.start_status == Status.SUCCESS
             break
         if node.stage == '对准':
             assert node.start_status == Status.SUCCESS and not node.too_large
@@ -151,8 +152,15 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
         pytest.fail('换针对刀未收敛')
 
     assert bb.read('reply_func') == (111 if tool == 1 else 121)
-    assert not any(name == 'tooltip_state' and row['phase'] in ('limit', 'confirm_move')
+    assert session['ended'] and session['aligned_position'] == bb.read('actual')
+    assert not any(name == 'tooltip_state' and row['phase'] in ('limit', 'confirm_move', 'in_range')
                    for name, row in ctx.events.rows)
+    confirmed = [row for name, row in ctx.events.rows if name == 'tooltip_confirmed'][-1]
+    aligned = [row for name, row in ctx.events.rows if name == 'tooltip_aligned']
+    assert confirmed['auto_confirmed'] is True and confirmed['target'] is None
+    assert len(aligned) == 1 and aligned[0]['auto_confirmed'] is True
+    state = ctx.events.rows[-1][1]
+    assert state['phase'] == 'wait130' and state['auto_confirmed'] is True
     assert len([row for name, row in ctx.events.rows
                 if name == 'tooltip_offset' and row['automatic']]) == alignment_moves
     if tip_offset[2] == 2:
@@ -167,6 +175,9 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
     expected = base - tip_offset
     assert ctx.config.tools[tool - 1] == pytest.approx(expected, abs=.01)
     assert load_tools(root/'tools.yaml')['tools'][f'tool{tool}']['offset_xyz'] == pytest.approx(expected, abs=.01)
+    record = json.loads((ctx.events.run_directory / 'tooltip/1/session_record.json').read_text())
+    assert record['result'] == '成功' and record['rounds'][-1]['auto_confirmed'] is True
+    assert bb.read('tooltip_session') is None
 
 
 def test_downward_collision_allows_xy_but_replies_131_before_unsafe_z(rig):
@@ -199,7 +210,7 @@ def test_130_rechecks_clearance_for_actual_drift(rig):
     bb, cameras = setup(rig, p0=p0, jacobians=STATION_J, ref_v=323)
     node = frame(ctx, bb, cameras)
     assert node.aligned
-    assert command(ctx, node, 'tooltip_confirm_result') == Status.SUCCESS
+    assert node.start_status == Status.SUCCESS
     bb.write('actual', (*p0[:2], p0[2] - .09), 'test')
     finish = SaveCompensation(ctx)
     finish._blackboard = bb
@@ -256,7 +267,7 @@ def test_pending_probe_confirm_align_and_save(rig, tool):
     assert saved.jacobian_measured_at and list((root/'history').glob('*.yaml'))
     node = frame(ctx, bb, cameras)
     assert node.aligned
-    assert command(ctx, node, 'tooltip_confirm_result') == Status.SUCCESS
+    assert node.start_status == Status.SUCCESS
     assert bb.read('reply_func') == (111 if tool == 1 else 121)
     bb.write('tooltip_final', bb.read('actual'), 'test')
     finish = SaveCompensation(ctx); finish._blackboard = bb; finish.perform()
@@ -337,16 +348,37 @@ class ClickPipe:
     def recv(self): return self.points
     def close(self): pass
 
-def test_click_recalculates_and_changes_decision(rig):
+@pytest.mark.parametrize('aligned_after_click', [True, False])
+def test_click_recalculates_and_requires_confirmation(rig, aligned_after_click):
     ctx,_ = rig; bb,cameras = setup(rig, offset=(-3.2,0,0))
     node = frame(ctx,bb,cameras)
     assert node.too_large
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(320,242), 'side':(320,242)})
+    front = (320, 242) if aligned_after_click else (350, 242)
+    node.process, node.connection = ClickProcess(), ClickPipe({'front': front, 'side': (320, 242)})
     assert node.on_running() == Status.RUNNING
+    if not aligned_after_click:
+        assert not node.aligned and not node.too_large
+        assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
+        actual = bb.read('reply_coordinates')['calibration1_xyz']
+        bb.write('actual', actual, 'test')
+        # 后续一轮恢复自动识别，检测到 PLC 移动后针尖已到位。
+        for camera in cameras.values():
+            camera.config['tip_offset'] = np.asarray(P0) - actual
+        node = frame(ctx, bb, cameras)
+        assert node.start_status == Status.RUNNING
+        assert not node.manual
     assert node.aligned and not node.too_large
+    session = bb.read('tooltip_session')
+    assert not session['ended']
+    assert ctx.events.rows[-1][1]['phase'] == 'in_range'
+    assert node.on_running() == Status.RUNNING
+    assert bb.read('reply_func') != 111
     assert command(ctx,node,'tooltip_confirm_result') == Status.SUCCESS
-    assert bb.read('tooltip_session')['rounds'][0]['click'] is True
-    assert len(bb.read('tooltip_session')['tip_clicks']) == 2
+    assert bb.read('reply_func') == 111
+    assert session['rounds'][0]['click'] is True
+    assert session['rounds'][-1]['click'] is aligned_after_click
+    assert session['rounds'][-1]['auto_confirmed'] is False
+    assert len(session['tip_clicks']) == 2
 
 def test_probe_bad_quality_and_detection_failure(rig):
     ctx,_ = rig; bb,cameras = setup(rig, pending=True)
@@ -387,7 +419,7 @@ def test_two_corrections_and_position_validation(rig):
     check.perform()
     third = frame(ctx,bb,cameras)
     assert third.aligned
-    assert command(ctx,third,'tooltip_confirm_result') == Status.SUCCESS
+    assert third.start_status == Status.SUCCESS
     assert bb.read('reply_func') == 111
     assert bb.read('tooltip_session')['iterations'] == 2
 
@@ -431,7 +463,7 @@ def test_final_coordinate_mismatch_rejected(rig):
     ctx, root = rig; bb,cameras = setup(rig, offset=(-.2,0,0))
     node = frame(ctx,bb,cameras); command(ctx,node,'tooltip_confirm_move')
     bb.write('actual',bb.read('reply_coordinates')['calibration1_xyz'],'test')
-    node = frame(ctx,bb,cameras); command(ctx,node,'tooltip_confirm_result')
+    assert frame(ctx, bb, cameras).start_status == Status.SUCCESS
     # T116：130 核对改读稳定后的实时坐标（40917 不再参与）。40917 写任意值不影响；实时坐标偏离 >0.10mm 才拒绝。
     bb.write('tooltip_final',(15.,20.,30.),'test')
     exp = bb.read('actual')

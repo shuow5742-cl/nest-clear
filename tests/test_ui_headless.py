@@ -435,6 +435,13 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         ui.update_tip({'phase':'limit', 'tool':1, 'message':'修正量过大'})
         assert ui.tip_buttons['tooltip_confirm_move'].options['state'] == 'disabled'
         assert ui.tip_buttons['tooltip_click'].options['state'] == 'normal'
+        ui.update_tip({'phase':'in_range', 'tool':1, 'message':'已在范围内，请确认'})
+        assert ui.tip_buttons['tooltip_confirm_result'].options['state'] == 'normal'
+        assert ui.tip_buttons['tooltip_abort'].options['state'] == 'normal'
+        ui.update_tip({'phase':'wait130', 'tool':1, 'message':'已到位，自动完成，等待 PLC 130', 'auto_confirmed':True})
+        assert ui.tip_message.options['text'] == '已到位，自动完成，等待 PLC 130'
+        assert ui.tip_message.options['fg'] == app.COLORS['green']
+        assert all(button.options['state'] == 'disabled' for button in ui.tip_buttons.values())
         ui.update_tip({'phase':'done', 'tool':1, 'rounds':[{'iteration':2,'stage':'对准', 'pixels':{'front':[320,241],'side':[321,242]}, 'deviation_mm':{'front':[.01,.02],'side':[-.03,.04]}, 'delta':[.01,.02,.03], 'target':None, 'confirmed_at':'2026-11-22T12:34:56.123456-08:00'}], 'jacobian_status':'已存', 'old_compensation':[1,2,3], 'new_compensation':[1.1,2,3], 'compensation_difference':[.1,0,0]})
         values = ui.tiptable.rows['0']['values']
         assert values[3] == '主 +0.010/+0.020 辅 -0.030/+0.040'

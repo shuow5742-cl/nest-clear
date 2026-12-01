@@ -37,8 +37,6 @@ def rig(tmp_path: Path, monkeypatch):
         publish(node, phase, message, **fields)
         if phase in ('probe', 'confirm_move'):
             send(node.ctx.events.directory, 'tooltip_confirm_move')
-        elif phase == 'in_range':
-            send(node.ctx.events.directory, 'tooltip_confirm_result')
         elif phase == 'limit':
             send(node.ctx.events.directory, 'tooltip_abort')
     monkeypatch.setattr(ConfirmCalibration, 'publish', auto_confirm)

@@ -155,7 +155,12 @@ class SaveCompensation(Instant):
         self.ctx.events.emit("tooltip_compensation", task_id=bb.read("task_id"), tool=tool,
                              old=old, new=new, delta=delta)
         session.update(delta=delta, old_compensation=list(old), new_compensation=list(new))
-        self.ctx.events.emit('tooltip_state', phase='done', message='完成', tool=tool, plc_tool_id=bb.read('plc_tool_id'),
+        auto_confirmed = session.get('auto_confirmed', False)
+        message = '已到位，自动完成' if auto_confirmed else '完成'
+        warning = session.get('baseline_warning')
+        self.ctx.events.emit('tooltip_state', phase='done', message=message,
+                             tool=tool, plc_tool_id=bb.read('plc_tool_id'), auto_confirmed=auto_confirmed,
+                             camera_settings_warning=f'{warning}　{message}' if warning else None,
                              old_compensation=list(old), new_compensation=list(new), compensation_difference=[n-o for n, o in zip(new, old)], rounds=session.get('rounds', []))
         save_session_record(self.ctx, session, '成功')
         write_tooltip_summary(self.ctx.events, session, "成功")
@@ -976,18 +981,19 @@ class ConfirmCalibration(TreeNode):
         session['pending'] = {'stage': stage, 'pixels': self.sample['points'], 'deviation_mm': deviations,
                               'delta': delta.tolist(), 'target': target.tolist(), 'cumulative': (target-baseline.p0).tolist(),
                               'click': self.manual, 'automatic': auto_move, 'images': session['images'][-1]}
-        if auto_move:
+        auto_confirmed = aligned and not session.get('tip_clicks')
+        if auto_move or auto_confirmed:
             from .tool_offset import reader
             if reader(self.ctx).poll({'tooltip_abort'}, defer_unallowed=True):
                 fail('用户放弃')
-            return self.complete_step()
+            return self.complete_step(auto_confirmed=auto_confirmed)
         save_session_record(self.ctx, session, '进行中')
         phase = 'limit' if too_large else 'in_range' if aligned else 'probe' if session['probing'] else 'confirm_move'
         self.publish(phase, message, pixels=self.sample['points'], deviation_mm=deviations,
                      delta=delta.tolist(), target=target.tolist(), cumulative=(target - baseline.p0).tolist(), click=self.manual)
         return Status.RUNNING
 
-    def complete_step(self):
+    def complete_step(self, *, auto_confirmed=False):
         bb = self._blackboard
         session = bb.read('tooltip_session')
         _check_tooltip_collision(self.ctx, bb, bb.read('tooltip_points'), self.delta)
@@ -995,8 +1001,8 @@ class ConfirmCalibration(TreeNode):
                    confirmed_at=self.ctx.events.clock().isoformat())
         coords = {}
         if self.aligned:
-            row['target'] = None
-            session.update(ended=True, aligned_position=tuple(bb.read('actual')))
+            row.update(target=None, auto_confirmed=auto_confirmed)
+            session.update(ended=True, aligned_position=tuple(bb.read('actual')), auto_confirmed=auto_confirmed)
             func = 111 if session['tool'] == 1 else 121
         else:
             if self.take_probe_sample:
@@ -1014,8 +1020,10 @@ class ConfirmCalibration(TreeNode):
         save_session_record(self.ctx, session, '进行中')
         self.ctx.events.emit('tooltip_confirmed', task_id=bb.read('task_id'), tool=session['tool'], **row)
         if self.aligned:
-            self.ctx.events.emit('tooltip_aligned', task_id=bb.read('task_id'), tool=session['tool'], iterations=session['iterations'])
-            self.publish('wait130', '等待 PLC 130')
+            self.ctx.events.emit('tooltip_aligned', task_id=bb.read('task_id'), tool=session['tool'],
+                                 iterations=session['iterations'], auto_confirmed=auto_confirmed)
+            self.publish('wait130', '已到位，自动完成，等待 PLC 130' if auto_confirmed else '等待 PLC 130',
+                         auto_confirmed=auto_confirmed)
         else:
             self.ctx.events.emit('tooltip_offset', task_id=bb.read('task_id'), tool=session['tool'],
                                  coordinates=target, iteration=session['iterations'], automatic=row['automatic'])
