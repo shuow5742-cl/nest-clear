@@ -308,7 +308,8 @@ def test_calibration_record_and_report(rig):
     assert updates[-1]["old"] == pytest.approx(good["old_compensation"])
     assert updates[-1]["new"] == pytest.approx(good["new_compensation"])
     assert {"start_time", "end_time", "tool", "iterations", "result", "reason", "delta", "old_compensation", "new_compensation", "task_ids", "images"} <= good.keys()
-    assert good["result"] == "成功" and good["iterations"] == 1
+    assert good["result"] == "成功"
+    assert good["moves"] == 1 and good["iterations"] == 0
     assert good["delta"] == pytest.approx([0.5, 0.3, 0.2], abs=0.03)
     assert good["old_compensation"] == pytest.approx([1, 2, 3])
     assert good["new_compensation"] == pytest.approx([1.5, 2.3, 3.2], abs=0.03)
@@ -330,7 +331,7 @@ def test_calibration_record_and_report(rig):
     assert any(row["event"] == "tooltip_detect" and row["images"]["overlay"]["front"] for row in events)
     assert any(row["event"] == "tooltip_failed" and row["images"][0]["raw"]["front"] for row in events)
     text = report(path / "runs", date.fromisoformat(directory.parent.name))
-    assert "工具标定：" in text and "迭代 1 次，成功" in text
+    assert "工具标定：" in text and "移动 1 次，精对齐 0 次，成功" in text
     assert "需要人看的：" in text and "对刀 131" in text and "无法识别针尖" in text
     assert "模式 空闲 → 对刀中(工具1)" in text
     attention = text.split("需要人看的：", 1)[1]

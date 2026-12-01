@@ -221,9 +221,14 @@ def report(root: str | Path, day: date) -> str:
             attention.append(f"{_time(tray.get('end_time', ''))} 中断的盘 {tray_id}")
     lines.append("工具标定：")
     for calibration in calibrations:
+        iterations = calibration.get("iterations", 0)
+        if "moves" in calibration:
+            motion = f"移动 {calibration['moves']} 次，精对齐 {iterations} 次"
+        else:
+            motion = f"迭代 {iterations} 次"
         lines.append(
             f"  {_time(calibration.get('start_time', ''))} 工具 {calibration.get('tool')}，"
-            f"迭代 {calibration.get('iterations', 0)} 次，{calibration.get('result')}"
+            f"{motion}，{calibration.get('result')}"
             f"，"
             f"Δ {_vector(calibration.get('delta'))}，补偿 {_vector(calibration.get('old_compensation'))} → "
             f"{_vector(calibration.get('new_compensation'))}"

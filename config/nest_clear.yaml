@@ -166,10 +166,10 @@ tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把�
   position_tolerance_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
   tip_tolerance_mm: 0.04  # 用户 12-01 定对刀精度 0.04mm
   consistency_tolerance_mm: 0.05  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.01
-  max_iterations: 20  # 对准移动总上限，包含自动拆步与精对齐，探测另计
+  max_iterations: 20  # 精对齐移动上限，任一轴超过单步上限的修正另计
+  max_moves: 60  # 换针对刀每会话移动硬上限，含探测、拆步和精对齐
   probe_step_mm: 0.2  # 首次测量雅可比的步长
   max_step_mm: 0.5  # 每步任一轴上限
-  max_total_mm: 3.0  # 用户 11-30 定，与站内 ±3mm 一致
   max_residual_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.03
   max_condition: 300.0  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 100.0
   z_disagreement_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.03

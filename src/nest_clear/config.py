@@ -113,7 +113,6 @@ class ToolCalibrationConfig:
     click_timeout_s: float = 120.0
     probe_step_mm: float = 0.2
     max_step_mm: float = 0.5
-    max_total_mm: float = 3.0
     camera_controls: dict[str, Any] = field(default_factory=dict)
     auto_exposure: dict[str, Any] = field(default_factory=dict)
     exposure_scan: dict[str, Any] = field(default_factory=dict)
@@ -124,6 +123,7 @@ class ToolCalibrationConfig:
     station_xy_half_mm: float = 3.0
     station_z_max_mm: float = 0.0
     final_check_tol_mm: float = 0.10
+    max_moves: int = 60
 
 
 @dataclass(frozen=True)
@@ -890,11 +890,12 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     tc_data = root["tool_calibration"]
     raw_tc_ref_cone = tc_data.get("ref_cone") if isinstance(tc_data, dict) else None
     if isinstance(tc_data, dict):
-        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 3.0, "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, "station_xy_half_mm": 3.0, "station_z_max_mm": 0.0, "final_check_tol_mm": 0.10, **tc_data}
+        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_moves": 60, "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, "station_xy_half_mm": 3.0, "station_z_max_mm": 0.0, "final_check_tol_mm": 0.10, **tc_data}
+        tc_data.pop("max_total_mm", None)  # 兼容 T120 之前的换针对刀配置。
     tc = _mapping(tc_data, "tool_calibration", [
         "directory", "cameras", "detection", "position_tolerance_mm", "tip_tolerance_mm",
         "consistency_tolerance_mm", "final_check_tol_mm", "max_iterations", "max_residual_mm", "max_condition",
-        "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_total_mm", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display", "ref_cone", "station_xy_half_mm", "station_z_max_mm",
+        "z_disagreement_mm", "enabled", "quality_hard_fail", "unreliable_action", "click_timeout_s", "probe_step_mm", "max_step_mm", "max_moves", "camera_controls", "auto_exposure", "exposure_scan", "frame_std_max_px", "usb_vendor_id", "usb_product_id", "auto_baseline", "tip_display", "ref_cone", "station_xy_half_mm", "station_z_max_mm",
     ])
     if type(tc["enabled"]) is not bool or type(tc["quality_hard_fail"]) is not bool:
         _fail("tool_calibration.enabled", "应为布尔值")
@@ -977,8 +978,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         threshold = _number(det["threshold"], f"tool_calibration.detection.{name}.threshold")
         if not 0 <= threshold <= 255 or type(det["min_area"]) is not int or det["min_area"] < 1:
             _fail(f"tool_calibration.detection.{name}", "阈值应在 0 到 255 之间，面积应为正整数")
-    if type(tc["max_iterations"]) is not int or tc["max_iterations"] < 1:
-        _fail("tool_calibration.max_iterations", "应为正整数")
+    for key in ("max_iterations", "max_moves"):
+        if type(tc[key]) is not int or tc[key] < 1:
+            _fail(f"tool_calibration.{key}", "应为正整数")
     max_condition = _number(tc["max_condition"], "tool_calibration.max_condition", True)
     if max_condition < 1:
         _fail("tool_calibration.max_condition", "应大于等于 1")
@@ -1007,7 +1009,6 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         tc["enabled"], tc["quality_hard_fail"], tc["unreliable_action"], click_timeout,
         _number(tc["probe_step_mm"], "tool_calibration.probe_step_mm", True),
         _number(tc["max_step_mm"], "tool_calibration.max_step_mm", True),
-        _number(tc["max_total_mm"], "tool_calibration.max_total_mm", True),
         common_controls, ae, exposure_scan,
         _number(tc["frame_std_max_px"], "tool_calibration.frame_std_max_px", True),
         auto_baseline, tip_display,
@@ -1015,6 +1016,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         station_xy_half_mm=_number(tc["station_xy_half_mm"], "tool_calibration.station_xy_half_mm", True),
         station_z_max_mm=_number(tc["station_z_max_mm"], "tool_calibration.station_z_max_mm", False),
         final_check_tol_mm=_number(tc["final_check_tol_mm"], "tool_calibration.final_check_tol_mm", True),
+        max_moves=tc["max_moves"],
     )
     ensure_calibration_files(directory)
     tools_path = Path(directory) / "tools.yaml"

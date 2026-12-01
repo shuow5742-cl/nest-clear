@@ -66,7 +66,7 @@ class PreciseDetector:
     max_edge_width_px = 6
     def __init__(self, **kwargs): pass
     def detect(self, image):
-        return SimpleNamespace(point_uv=(240., 0.), focused=True, edge_width_px=1., width_px=10.,
+        return SimpleNamespace(point_uv=(5., 0.), focused=True, edge_width_px=1., width_px=10.,
                                coarse=False, axis_rms_px=.1, diagnostic='')
 
 
@@ -88,7 +88,7 @@ def test_delayed_click_does_not_block_ticks_or_heartbeat(tmp_path, monkeypatch, 
         if phase == 'limit': send(node.ctx.events.directory, 'tooltip_click')
         elif phase == 'in_range': send(node.ctx.events.directory, 'tooltip_confirm_result')
     monkeypatch.setattr(flow.ConfirmCalibration, 'publish', auto_confirm)
-    views = [ViewCalib('front', (0, 0), ((74, 0, 0), (0, 0, 74))),
+    views = [ViewCalib('front', (0, 0), ((74, 0, 0), (0, 0, 74)), width_px=20.),
              ViewCalib('side', (0, 0), ((0, 74, 0), (0, 0, 74)))]
     save_baseline(ToolTipBaseline('tool1', (0, 0, 0), views), tmp_path / 'tool1_baseline.yaml', tool=1, source='test')
     cfg = load_config('config/nest_clear.yaml')

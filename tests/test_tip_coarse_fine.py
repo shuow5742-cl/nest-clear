@@ -57,7 +57,6 @@ def test_defocus_hold_and_clear_alignment(monkeypatch):
     import nest_clear.flow.calibration as calibration
 
     monkeypatch.setattr(calibration, 'is_aligned', lambda result, tolerance: True)
-    monkeypatch.setattr(calibration, 'guard_position', lambda *args: None)
     config = load_config('config/nest_clear.yaml', require_tools=False)
     events = Events()
     node = PrepareCalibrationReply(SimpleNamespace(config=config, events=events))

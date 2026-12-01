@@ -379,7 +379,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
 
 
 def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Path) -> None:
-    """40905=2 换针对刀在 (-27, 200, -41) 正常完成，超 X0±3 / Z>0 拦截回 131，撞标定尖回 999。"""
+    """40905=2 换针对刀在 (-27, 200, -41) 正常完成，Z>0 拦截回 131，撞标定尖回 999。"""
     from nest_clear.devices.calib_cameras import CalibCamera
 
     config = load_config(ROOT / "config/nest_clear.yaml")
@@ -457,7 +457,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     n_z3 = ConfirmCalibration(ctx)
     n_z3._blackboard = bb_z
     assert n_z3.on_start().name == "FAILURE"
-    assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in bb_z.read("error")
+    assert "超过上限 Z≤0" in bb_z.read("error")
     assert "Z=" in bb_z.read("error")
     fail_z = CalibrationFailed(ctx)
     fail_z._blackboard = bb_z
@@ -465,7 +465,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     assert bb_z.read("reply_func") == 131
     assert bb_z.read("reply_coordinates") == {}
 
-    # 3) PrepareCalibrationReply 越过 X0±3 或 Z>0 同样被拦截回 131
+    # 3) 超过起点 XY±3 的修正自动拆步
     bb_p = Board(
         task_id=3,
         request_func=100,
@@ -480,8 +480,10 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     )
     prep = PrepareCalibrationReply(ctx)
     prep._blackboard = bb_p
-    with pytest.raises(GuardError, match=r"超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）：X=-23\.800"):
-        prep.perform()
+    prep.perform()
+    assert bb_p.read("reply_func") == 100
+    assert bb_p.read("reply_coordinates")["calibration1_xyz"] == pytest.approx(
+        (STATION_ORIGIN[0] + config.tool_calibration.max_step_mm, *STATION_ORIGIN[1:]))
 
     # 4) 向下防撞仍按原规则回 999
     bb_col = Board(
