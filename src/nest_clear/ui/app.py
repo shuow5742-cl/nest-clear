@@ -3541,7 +3541,10 @@ class App:
         warning = data.get('camera_settings_warning')
         self.tip_message.config(text=getattr(self, 'tip_command_message', '') or ('上一条命令处理中' if self.tip_pending else warning or data.get('message')) or '等待 PLC 100/110', fg=COLORS['red'] if getattr(self, 'tip_command_message', '') else COLORS['yellow'] if warning else COLORS['red'] if phase in ('limit','fail') else COLORS['green'] if phase == 'done' else INK)
         for name, button in self.tip_buttons.items():
-            enabled = (name == 'tooltip_confirm_move' and phase in ('probe','confirm_move') or name == 'tooltip_confirm_result' and phase == 'in_range' or name in ('tooltip_click','tooltip_abort') and phase in ('probe','confirm_move','in_range','limit','click_failed'))
+            enabled = (name == 'tooltip_confirm_move' and phase in ('probe','confirm_move')
+                       or name == 'tooltip_confirm_result' and phase == 'in_range'
+                       or name == 'tooltip_click' and phase in ('limit','click_failed')
+                       or name == 'tooltip_abort' and phase in ('probe','confirm_move','in_range','limit','click_failed'))
             button.config(state='normal' if enabled and not self.tip_pending else 'disabled')
         rounds = data.get('rounds') or []
         waiting = phase in ('starting', 'probe', 'confirm_move', 'in_range', 'limit', 'clicking', 'click_failed')

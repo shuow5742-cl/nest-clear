@@ -113,7 +113,7 @@ class ToolCalibrationConfig:
     click_timeout_s: float = 120.0
     probe_step_mm: float = 0.2
     max_step_mm: float = 0.5
-    max_total_mm: float = 2.0
+    max_total_mm: float = 3.0
     camera_controls: dict[str, Any] = field(default_factory=dict)
     auto_exposure: dict[str, Any] = field(default_factory=dict)
     exposure_scan: dict[str, Any] = field(default_factory=dict)
@@ -890,7 +890,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     tc_data = root["tool_calibration"]
     raw_tc_ref_cone = tc_data.get("ref_cone") if isinstance(tc_data, dict) else None
     if isinstance(tc_data, dict):
-        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 2., "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, "station_xy_half_mm": 3.0, "station_z_max_mm": 0.0, "final_check_tol_mm": 0.10, **tc_data}
+        tc_data = {"enabled": True, "quality_hard_fail": True, "unreliable_action": "fail", "click_timeout_s": 120.0, "probe_step_mm": .2, "max_step_mm": .5, "max_total_mm": 3.0, "camera_controls": {}, "auto_exposure": {}, "exposure_scan": {}, "frame_std_max_px": .3, "usb_vendor_id": "05a3", "usb_product_id": "9230", "auto_baseline": {}, "tip_display": {}, "ref_cone": {}, "station_xy_half_mm": 3.0, "station_z_max_mm": 0.0, "final_check_tol_mm": 0.10, **tc_data}
     tc = _mapping(tc_data, "tool_calibration", [
         "directory", "cameras", "detection", "position_tolerance_mm", "tip_tolerance_mm",
         "consistency_tolerance_mm", "final_check_tol_mm", "max_iterations", "max_residual_mm", "max_condition",

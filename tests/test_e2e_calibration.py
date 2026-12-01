@@ -265,6 +265,8 @@ def test_t118_task_98_field_arrival_replay(rig):
     arrival = next(row for row in rows if row['event'] == 'tooltip_arrival' and row['task_id'] == 98)
     assert arrival['actual'] == pytest.approx(actual)
     assert arrival['target'] is None and arrival['stable'] and not arrival['timed_out']
+    assert any(row['event'] == 'tooltip_offset' and row['task_id'] == 98 and row['automatic'] for row in rows)
+    assert not any(row['event'] == 'tooltip_state' and row['phase'] in ('limit', 'confirm_move') for row in rows)
     assert not any(row['event'] == 'tooltip_failed' for row in rows)
 
 

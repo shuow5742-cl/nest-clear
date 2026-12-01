@@ -322,13 +322,15 @@ class CheckPosition(Instant):
         tol = None if self.start else self.ctx.config.tool_calibration.position_tolerance_mm
         ok = False
         try:
+            settle = bb.read("actual_settle", None)
             if self.start:
-                settle = bb.read("actual_settle", None)
                 if settle is not None and not settle["stable"]:
                     fail(f"对刀起点实时坐标未稳定（{format_settle_diagnostic(settle)}）")
                 session["station_origin"] = session["last_position"] = tuple(float(v) for v in actual)
             elif not check_final_position(actual, expected, tol)[0]:
                 fail(f"对刀位置超差：实际 {format_pose(actual)}，期望 {format_pose(expected)}，公差 {tol} mm")
+            elif settle is not None and not settle["stable"]:
+                fail(f"对刀到位后实时坐标未稳定（{format_settle_diagnostic(settle)}）")
             guard_position(
                 actual,
                 _session_station_travel(self.ctx, session),
@@ -807,7 +809,7 @@ class CalibrationFailed(Instant):
 
 
 class ConfirmCalibration(TreeNode):
-    """每个 PLC 请求持续运行到操作员确认；不会在等待期间写坐标。"""
+    """自动下发安全的拆步移动，等待需要操作员确认的请求。"""
     def __init__(self, ctx):
         super().__init__('等待对刀人工确认')
         self.ctx = ctx
@@ -907,6 +909,8 @@ class ConfirmCalibration(TreeNode):
         travel = _session_station_travel(self.ctx, session)
         where = f"对刀工具 {session['tool']}"
         self.take_probe_sample = session['probing']
+        auto_move = False
+        limit_reason = None
         if session['probing']:
             index = len(session['probe_samples'])
             target = np.array(session['station_origin'])
@@ -921,7 +925,8 @@ class ConfirmCalibration(TreeNode):
                     target[:2] = actual[:2]
                 delta = target - actual
             aligned = False
-            too_large = bool(np.any(np.abs(delta) > cfg.max_step_mm + 1e-9))
+            if np.any(np.abs(delta) > cfg.max_step_mm + 1e-9):
+                fail("雅可比探测移动超过单步上限", "检查探测步长及 PLC 到位误差。")
             message = f'探测中 第{index + 1}/4步：' + (
                 '先恢复探测目标 XY' if not self.take_probe_sample else
                 f'探测移动 +{cfg.probe_step_mm:g}mm {"XYZ"[index]}' if index < 3 else '返回会话起点')
@@ -937,37 +942,92 @@ class ConfirmCalibration(TreeNode):
             result = bb.read('tooltip_result')
             aligned = is_aligned(result, cfg.tip_tolerance_mm)
             goal = actual + result.delta_xyz
-            too_large = bool(not aligned and np.any(np.abs(goal - baseline.p0) > cfg.max_total_mm + 1e-9))
-            if not aligned and not too_large:
-                guard_position(tuple(goal), travel, where)
+            if not aligned:
+                if np.any(np.abs(goal - baseline.p0) > cfg.max_total_mm + 1e-9):
+                    limit_reason = f'对准目标相对 P0 超过 {cfg.max_total_mm:g} mm'
+                else:
+                    try:
+                        guard_position(tuple(goal), travel, where)
+                    except GuardError as exc:
+                        limit_reason = exc.what
             if aligned:
                 delta = np.zeros(3)
-            elif too_large:
+            elif limit_reason:
                 delta = result.delta_xyz
             else:
+                needs_split = np.any(np.abs(result.delta_xyz) > cfg.max_step_mm)
+                auto_move = bool(needs_split or (session.get('auto_stepping') and not self.manual))
                 delta = _correction_step(result.delta_xyz, cfg)
             target = actual + delta
             message = '已在范围内，请确认' if aligned else '等待确认移动'
             stage = '对准'
             if not aligned and session['iterations'] >= cfg.max_iterations:
                 fail(f"对刀偏移超过最大次数 {session['iterations']}")
+        too_large = limit_reason is not None
         if not aligned and not too_large:
             guard_position(tuple(target), travel, where)
         _check_tooltip_collision(self.ctx, bb, points, (0.0, 0.0, 0.0) if too_large else delta)
         if too_large:
-            message = '修正量过大，疑似识别错误，请手动点击或放弃'
+            message = limit_reason + '，请手动点击或放弃'
         self.aligned, self.too_large, self.target, self.delta, self.stage = aligned, too_large, target, delta, stage
         self.sample = {'actual': actual.tolist(), 'points': {k: list(v) for k, v in points.items()}}
         visual = view_settings()
         deviations = {v.name: ((np.asarray(points[v.name]) - v.target_uv) * visual['main_um_per_px' if v.name == 'front' else 'aux_um_per_px'] / 1000).tolist() for v in baseline.views}
         session['pending'] = {'stage': stage, 'pixels': self.sample['points'], 'deviation_mm': deviations,
                               'delta': delta.tolist(), 'target': target.tolist(), 'cumulative': (target-baseline.p0).tolist(),
-                              'click': self.manual, 'images': session['images'][-1]}
+                              'click': self.manual, 'automatic': auto_move, 'images': session['images'][-1]}
+        if auto_move:
+            from .tool_offset import reader
+            if reader(self.ctx).poll({'tooltip_abort'}, defer_unallowed=True):
+                fail('用户放弃')
+            return self.complete_step()
         save_session_record(self.ctx, session, '进行中')
         phase = 'limit' if too_large else 'in_range' if aligned else 'probe' if session['probing'] else 'confirm_move'
         self.publish(phase, message, pixels=self.sample['points'], deviation_mm=deviations,
                      delta=delta.tolist(), target=target.tolist(), cumulative=(target - baseline.p0).tolist(), click=self.manual)
         return Status.RUNNING
+
+    def complete_step(self):
+        bb = self._blackboard
+        session = bb.read('tooltip_session')
+        _check_tooltip_collision(self.ctx, bb, bb.read('tooltip_points'), self.delta)
+        row = dict(session.pop('pending'), iteration=len(session['rounds']) + 1,
+                   confirmed_at=self.ctx.events.clock().isoformat())
+        coords = {}
+        if self.aligned:
+            row['target'] = None
+            session.update(ended=True, aligned_position=tuple(bb.read('actual')))
+            func = 111 if session['tool'] == 1 else 121
+        else:
+            if self.take_probe_sample:
+                session['probe_samples'].append(self.sample)
+            elif not session['probing']:
+                # 限幅步、XY/Z 分步及精对齐每下发一次都占用同一个计数。
+                session['iterations'] += 1
+            if row['automatic']:
+                session['auto_stepping'] = True
+            func = 100 if session['tool'] == 1 else 110
+            target = tuple(float(v) for v in self.target)
+            session.update(offset=True, last_position=target)
+            coords = {f"calibration{session['tool']}_xyz": target}
+        session['rounds'].append(row)
+        save_session_record(self.ctx, session, '进行中')
+        self.ctx.events.emit('tooltip_confirmed', task_id=bb.read('task_id'), tool=session['tool'], **row)
+        if self.aligned:
+            self.ctx.events.emit('tooltip_aligned', task_id=bb.read('task_id'), tool=session['tool'], iterations=session['iterations'])
+            self.publish('wait130', '等待 PLC 130')
+        else:
+            self.ctx.events.emit('tooltip_offset', task_id=bb.read('task_id'), tool=session['tool'],
+                                 coordinates=target, iteration=session['iterations'], automatic=row['automatic'])
+            if row['automatic']:
+                self.publish('wait_plc', '自动拆步已下发，等待 PLC 到位',
+                             **{key: row[key] for key in ('pixels', 'deviation_mm', 'delta', 'target', 'cumulative', 'click')})
+            else:
+                self.publish('wait_plc', '等待 PLC 到位')
+        bb.write('reply_func', func, self.name)
+        bb.write('reply_coordinates', coords, self.name)
+        bb.write('reply_tool', session['tool'], self.name)
+        return Status.SUCCESS
 
     def on_running(self):
         bb = self._blackboard; session = bb.read('tooltip_session')
@@ -1004,8 +1064,11 @@ class ConfirmCalibration(TreeNode):
                 self.manual = True
                 return self.prepare()
             from .tool_offset import reader
-            allowed = {'tooltip_abort', 'tooltip_click'}
-            if not self.too_large: allowed.add('tooltip_confirm_result' if self.aligned else 'tooltip_confirm_move')
+            allowed = {'tooltip_abort'}
+            if self.too_large:
+                allowed.add('tooltip_click')
+            else:
+                allowed.add('tooltip_confirm_result' if self.aligned else 'tooltip_confirm_move')
             command = reader(self.ctx).poll(allowed)
             if not command: return Status.RUNNING
             name, _ = command
@@ -1019,33 +1082,7 @@ class ConfirmCalibration(TreeNode):
                 parent, child = mp.get_context('spawn').Pipe(False); self.connection = parent
                 self.process = mp.get_context('spawn').Process(target=_click_process, args=(child, bb.read('tooltip_images'), bb.read('tooltip_points'), session['tool']))
                 self.process.start(); child.close(); self.publish('clicking', '请依次点选两台相机的针尖'); return Status.RUNNING
-            # 确认只发布已通过当前及目标间隙检查的坐标。
-            _check_tooltip_collision(self.ctx, bb, bb.read('tooltip_points'), self.delta)
-            now = self.ctx.events.clock().isoformat()
-            row = dict(session.pop('pending'), iteration=len(session['rounds']) + 1, confirmed_at=now)
-            if self.aligned:
-                row['target'] = None
-            session['rounds'].append(row)
-            save_session_record(self.ctx, session, '进行中')
-            self.ctx.events.emit('tooltip_confirmed', task_id=bb.read('task_id'), tool=session['tool'], **row)
-            if self.aligned:
-                session.update(ended=True, aligned_position=tuple(bb.read('actual')))
-                func = 111 if session['tool'] == 1 else 121; coords = {}
-                self.ctx.events.emit('tooltip_aligned', task_id=bb.read('task_id'), tool=session['tool'], iterations=session['iterations'])
-                self.publish('wait130', '等待 PLC 130')
-            else:
-                if self.take_probe_sample:
-                    session['probe_samples'].append(self.sample)
-                elif not session['probing']:
-                    session['iterations'] += 1
-                func = 100 if session['tool'] == 1 else 110
-                target = tuple(float(v) for v in self.target)
-                session.update(offset=True, last_position=target)
-                coords = {f"calibration{session['tool']}_xyz": target}
-                self.ctx.events.emit('tooltip_offset', task_id=bb.read('task_id'), tool=session['tool'], coordinates=target, iteration=session['iterations'])
-                self.publish('wait_plc', '等待 PLC 到位')
-            bb.write('reply_func', func, self.name); bb.write('reply_coordinates', coords, self.name); bb.write('reply_tool', session['tool'], self.name)
-            return Status.SUCCESS
+            return self.complete_step()
         except Exception as exc:
             bb.write('error', str(exc), self.name)
             bb.write('error_type', type(exc).__name__, self.name)

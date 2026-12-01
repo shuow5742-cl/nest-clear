@@ -66,7 +66,7 @@ class PreciseDetector:
     max_edge_width_px = 6
     def __init__(self, **kwargs): pass
     def detect(self, image):
-        return SimpleNamespace(point_uv=(160., 0.), focused=True, edge_width_px=1., width_px=10.,
+        return SimpleNamespace(point_uv=(240., 0.), focused=True, edge_width_px=1., width_px=10.,
                                coarse=False, axis_rms_px=.1, diagnostic='')
 
 
