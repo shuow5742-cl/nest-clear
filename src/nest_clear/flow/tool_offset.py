@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
+import cv2
 import yaml
 from autoweaver.motion_policy.nodes.node import Status
 
@@ -15,6 +16,7 @@ from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_pos
 from nest_clear.cone_depth_mode import end_session as end_cone_depth_session, start_session as start_cone_depth_session
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.preview.control import REQUEST_CAMERAS, close_previews_for
+from nest_clear.record.live import write_live
 from nest_clear.tooloffset.commands import CommandReader
 from nest_clear.tooloffset.cone_depth import (
     ConeApproachSession,
@@ -23,6 +25,7 @@ from nest_clear.tooloffset.cone_depth import (
     write_cone_depth_curve_csv,
     write_cone_depth_json,
 )
+from nest_clear.tooloffset.cone_depth_plot import render_cone_depth_plot
 from nest_clear.tooloffset.store import save_confirmed
 from .calibration import change_mode, view_settings
 from .sampling import DeviceSampling
@@ -257,6 +260,8 @@ class ToolOffset(DeviceSampling):
         return Status.RUNNING
 
     def _finish_fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。', reply_code=99):
+        s = self._blackboard.read('tooloffset_session', None)
+        self._publish_cone_failure(s, reason)
         diag_fields = _failure_fields(reason, code=code, where=where, hint=hint)
         status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint)
         self.publish('failed', reason, **diag_fields)
@@ -293,6 +298,7 @@ class ToolOffset(DeviceSampling):
         s = bb.read('tooloffset_session', None)
         restore_err = _restore_exposure_sync(ctx, s) if s else None
         full_reason = f"{reason}；主相机曝光恢复失败，请重启程序（{restore_err}）" if restore_err else reason
+        self._publish_cone_failure(s, full_reason)
         finish(ctx, bb, 'aborted', full_reason)
 
     def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
@@ -379,6 +385,8 @@ class ToolOffset(DeviceSampling):
                     'old_offset_xy': None,
                 }
                 bb.write('tooloffset_session', s, self.name)
+                if cone_depth:
+                    self._publish_cone_curve(s)
 
             if s is None:
                 raise GuardError('TOOLOFFSET-NO-SESSION', f'无工具偏移会话时收到 {func}', '工具偏移标定', '请先从功能码 90 发起工具偏移标定。')
@@ -1021,6 +1029,50 @@ class ToolOffset(DeviceSampling):
             return None
         return self.ctx.events.run_directory / 'conedepth' / s['directory']
 
+    def _publish_cone_failure(self, s, reason):
+        if not s or not s.get('cone_depth_mode'):
+            return
+        if s['phase'] == 'cone_focus':
+            self._publish_cone_curve(s, filename='focus_curve.png', focus_failure=reason)
+        elif s['phase'] == 'approaching':
+            self._publish_cone_curve(s, filename='approach_fit.png', approach_failure=reason)
+
+    def _publish_cone_curve(self, s, *, filename=None, focus_failure=None, approach_failure=None):
+        try:
+            focus = s.get('cone_focus_session')
+            approach = s.get('cone_approach_session')
+            image = render_cone_depth_plot(
+                focus.coarse_rows if focus else (),
+                focus.fine_rows if focus else (),
+                config=focus.cfg if focus else self.ctx.config.tool_offset.get('cone_depth'),
+                focus_z=s.get('z_cone_cam'),
+                coarse_peak=(focus.coarse_fit or {}).get('z_cone_cam') if focus else None,
+                focus_failure=focus_failure,
+                approach_stops=approach.stops if approach else (),
+                approach_fit=s.get('cone_approach_fit'),
+                approach_failure=approach_failure,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception('生成标定尖下针曲线图失败')
+            return
+
+        try:
+            write_live(self.ctx.events.directory, 'tooloffset_cone_curve', image)
+        except Exception:
+            logging.getLogger(__name__).exception('写标定尖下针实时曲线失败')
+
+        if filename is None:
+            return
+        try:
+            directory = self._conedepth_dir(s)
+            if directory is not None:
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / filename
+                if not cv2.imwrite(str(path), image):
+                    raise OSError(f'保存曲线图失败：{path}')
+        except Exception:
+            logging.getLogger(__name__).exception('保存标定尖下针曲线图失败')
+
     def _save_cone_focus_artifacts(self, s, focus_sess):
         d = self._conedepth_dir(s)
         if d is None:
@@ -1109,6 +1161,7 @@ class ToolOffset(DeviceSampling):
                 hint='检查锥尖高度、镜头工作距离及 Z 范围 −42~0 mm。',
             )
         if step == 'move':
+            self._publish_cone_curve(s)
             if focus_sess.phase == 'fine' and len(focus_sess.fine_rows) == 0:
                 self._save_cone_focus_artifacts(s, focus_sess)
             target = focus_sess.target_pose
@@ -1121,6 +1174,7 @@ class ToolOffset(DeviceSampling):
 
         # done -> 写曲线与拟合，恢复曝光后回 91
         s['z_cone_cam'] = focus_sess.z_cone_cam
+        self._publish_cone_curve(s, filename='focus_curve.png')
         self._save_cone_focus_artifacts(s, focus_sess)
         restoring = self._begin_restore('done_91', None)
         if restoring is not None:
@@ -1142,6 +1196,9 @@ class ToolOffset(DeviceSampling):
             )
         if decision['status'] == 'move':
             target = tuple(float(v) for v in decision['target'])
+            previous_stops = (s.get('cone_approach_state') or {}).get('stops_collected', 0)
+            if len(approach.stops) > previous_stops:
+                self._publish_cone_curve(s)
             s['cone_approach_state'] = {
                 'step': len(approach.steps),
                 'stops_collected': decision['stops_collected'],
@@ -1163,6 +1220,7 @@ class ToolOffset(DeviceSampling):
         s['p_final'] = list(decision['p_final'])
         s['cone_approach_fit'] = fit
         s['cone_approach_stops'] = decision['stops']
+        self._publish_cone_curve(s, filename='approach_fit.png')
         s['cone_warnings'].extend(decision.get('warnings') or [])
         s['cone_approach_state'] = {
             'step': len(approach.steps),
