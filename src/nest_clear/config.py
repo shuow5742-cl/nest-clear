@@ -584,6 +584,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "fine_step_mm": 0.05,
             "frames_per_step": 3,
             "roi_radius_px": 60,
+            "track_search_px": 80,
             "saturation_level": 250,
             "boundary_margin_mm": 0.3,
             "min_peak_valley_ratio": 1.15,
@@ -720,7 +721,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
                 "approach_fine_gap_mm", "approach_fine_step_mm", "approach_stop_tol_mm",
                 "min_safe_predicted_gap_mm"):
         cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key, True)
-    for key in ("frames_per_step", "roi_radius_px", "saturation_level", "max_approach_steps"):
+    for key in ("frames_per_step", "roi_radius_px", "track_search_px", "saturation_level", "max_approach_steps"):
         if type(cd_cfg[key]) is not int or cd_cfg[key] < 1:
             _fail("tool_offset.cone_depth." + key, "须为正整数")
     if not isinstance(cd_cfg["approach_target_gaps_mm"], list) or len(cd_cfg["approach_target_gaps_mm"]) < 2:

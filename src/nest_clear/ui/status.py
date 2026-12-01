@@ -57,7 +57,7 @@ class MainStatus:
             if e == 'tooloffset_command': d['command_seq'] = row.get('seq', d['command_seq'])
             if e == 'tooloffset_state':
                 if (row.get('phase') == 'triangulate' and not (row.get('triangulation') or {}).get('views')) or (
-                    row.get('phase') == 'cone_focus' and ((row.get('cone_depth') or {}).get('focus') or {}).get('subphase') == 'center'
+                    row.get('phase') == 'cone_focus' and ((row.get('cone_depth') or {}).get('focus') or {}).get('subphase') == 'detect'
                 ):
                     for key in ('triangulation', 'alignment', 'cone_depth', 'p0', 'p_final', 'plc_final', 'offset_xy', 'old_offset_xy', 'failure_code', 'failure_what', 'failure_where', 'failure_hint', 'next_camera_xyz'):
                         d['tooloffset'].pop(key, None)

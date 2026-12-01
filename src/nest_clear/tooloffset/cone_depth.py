@@ -16,7 +16,6 @@ from scipy.special import erfinv
 from nest_clear.depthcal.focus import fit_peak as depthcal_fit_peak
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.alignment import evaluate_collision_gap, view_gap_mm
-from nest_clear.vision.geometry import pixel_to_module
 
 # ERF 10%–90% 宽度与高斯模糊标准差 sigma 的换算系数：2 * sqrt(2) * erfinv(0.8)
 ERF_10_90_FACTOR = float(2.0 * math.sqrt(2.0) * erfinv(0.8))
@@ -34,6 +33,7 @@ class ConeDepthConfig:
     fine_step_mm: float = 0.05
     frames_per_step: int = 3
     roi_radius_px: int = 60
+    track_search_px: int = 80
     saturation_level: int = 250
     boundary_margin_mm: float = 0.3
     min_peak_valley_ratio: float = 1.15
@@ -238,7 +238,7 @@ def cone_roi_metrics(
 
 def measure_cone_focus_frames(
     frames: Sequence[np.ndarray],
-    center_uv: tuple[float, float],
+    centers_uv: Sequence[tuple[float, float]],
     *,
     radius_px: int = 60,
     saturation_level: int = 250,
@@ -246,7 +246,7 @@ def measure_cone_focus_frames(
     """对同一 Z 位置多帧分别计算指标，取中位数汇总。"""
     per_frame = [
         cone_roi_metrics(frame, center_uv, radius_px=radius_px, saturation_level=saturation_level)
-        for frame in frames
+        for frame, center_uv in zip(frames, centers_uv, strict=True)
     ]
     ten_vals = [f["tenengrad"] for f in per_frame if f["tenengrad"] is not None]
     erf_vals = [f["erf_width_px"] for f in per_frame if f["erf_width_px"] is not None]
@@ -261,7 +261,7 @@ def measure_cone_focus_frames(
         "saturated_fraction": float(np.mean([f["saturated_fraction"] for f in per_frame])) if per_frame else 0.0,
         "roi_mean": float(np.median([f["roi_mean"] for f in per_frame])) if per_frame else 0.0,
         "roi_p99": float(np.median([f["roi_p99"] for f in per_frame])) if per_frame else 0.0,
-        "roi_box": per_frame[0]["roi_box"] if per_frame else None,
+        "roi_box": per_frame[len(per_frame) // 2]["roi_box"] if per_frame else None,
         "frame_count": len(per_frame),
         "per_frame": per_frame,
     }
@@ -457,16 +457,14 @@ def _build_z_grid(z_center: float, half_range: float, step: float, z_min: float,
 
 
 class ConeFocusScanSession:
-    """90 标定尖清晰度 Z 扫描状态机：居中 → 粗扫 → 细扫 → 拟合。"""
+    """90 标定尖清晰度 Z 扫描状态机：识别 → 粗扫 → 细扫 → 拟合。"""
 
-    def __init__(self, calibration, config: ConeDepthConfig | dict | None = None) -> None:
-        self.calibration = calibration
+    def __init__(self, config: ConeDepthConfig | dict | None = None) -> None:
         self.cfg = ConeDepthConfig.from_mapping(config)
-        self.phase: str = "center"  # center -> coarse -> fine -> done | failed
-        self.center_xy: tuple[float, float] | None = None
+        self.phase: str = "detect"
+        self.initial_xy: tuple[float, float] | None = None
         self.initial_z: float | None = None
         self.roi_center_uv: tuple[float, float] | None = None
-        self.image_size: tuple[int, int] | None = None
         self.queue: list[float] = []
         self.target_pose: tuple[float, float, float] | None = None
         self.coarse_rows: list[dict] = []
@@ -476,37 +474,25 @@ class ConeFocusScanSession:
         self.z_cone_cam: float | None = None
         self.failure: str | None = None
 
-    def plan_center_move(
+    def start_coarse(
         self,
         actual_xyz: tuple[float, float, float],
         tip_uv: tuple[float, float],
         image_size: tuple[int, int],
     ) -> tuple[float, float, float]:
-        """根据首个 90 识别到的锥尖像素，计算将锥尖移至画面中心的 XY（Z 不变）。"""
-        w, h = int(image_size[0]), int(image_size[1])
-        self.image_size = (w, h)
-        cu, cv = (w - 1) / 2.0, (h - 1) / 2.0
-        tip_xy = pixel_to_module(float(tip_uv[0]), float(tip_uv[1]), actual_xyz, self.calibration)[:2]
-        center_xy = pixel_to_module(cu, cv, actual_xyz, self.calibration)[:2]
-        next_x = float(actual_xyz[0] + (tip_xy[0] - center_xy[0]))
-        next_y = float(actual_xyz[1] + (tip_xy[1] - center_xy[1]))
-        z0 = float(actual_xyz[2])
-        self.center_xy = (next_x, next_y)
-        self.initial_z = z0
-        self.roi_center_uv = (cu, cv)
-        self.target_pose = (next_x, next_y, z0)
-        self.phase = "center_verify"
-        return self.target_pose
-
-    def start_coarse_after_center(
-        self,
-        actual_xyz: tuple[float, float, float],
-        refined_tip_uv: tuple[float, float] | None = None,
-    ) -> tuple[float, float, float]:
-        """居中到位后锁定 ROI 中心，生成粗扫 Z 队列并返回首个粗扫目标位姿。"""
-        if refined_tip_uv is not None:
-            self.roi_center_uv = (float(refined_tip_uv[0]), float(refined_tip_uv[1]))
-        self.center_xy = (float(actual_xyz[0]), float(actual_xyz[1]))
+        """用首个 90 的实测 XY 和锥尖像素开始粗扫。"""
+        w, h = image_size
+        u, v = map(float, tip_uv)
+        margin = self.cfg.roi_radius_px + 40
+        if not (margin <= u <= w - 1 - margin and margin <= v <= h - 1 - margin):
+            raise GuardError(
+                "CONEDEPTH-CONE-DETECT",
+                "锥尖靠近画面边缘，请调整 PLC 90 拍照位置",
+                "90 标定锥尖识别",
+                f"请让锥尖距画面边缘至少 {margin} px。",
+            )
+        self.roi_center_uv = (u, v)
+        self.initial_xy = (float(actual_xyz[0]), float(actual_xyz[1]))
         self.initial_z = float(actual_xyz[2])
         self.queue = _build_z_grid(
             self.initial_z,
@@ -517,7 +503,7 @@ class ConeFocusScanSession:
         )
         self.phase = "coarse"
         nxt_z = self.queue.pop(0)
-        self.target_pose = (self.center_xy[0], self.center_xy[1], nxt_z)
+        self.target_pose = (*self.initial_xy, nxt_z)
         return self.target_pose
 
     def add_scan_sample(
@@ -525,16 +511,22 @@ class ConeFocusScanSession:
         actual_xyz: tuple[float, float, float],
         metrics: dict[str, Any],
         *,
+        roi_center_uv: tuple[float, float],
+        track_ok: bool,
         raw_paths: Sequence[str | None] = (),
         overlay_path: str | None = None,
     ) -> str:
         """记录一个粗扫或细扫 Z 点，返回 'move' / 'done' / 'failed'。"""
+        self.roi_center_uv = roi_center_uv
         row = {
             "pass": self.phase,
             "z_cmd": float(self.target_pose[2]) if self.target_pose is not None else float(actual_xyz[2]),
             "z_actual": float(actual_xyz[2]),
             "x_actual": float(actual_xyz[0]),
             "y_actual": float(actual_xyz[1]),
+            "roi_u": roi_center_uv[0],
+            "roi_v": roi_center_uv[1],
+            "track_ok": track_ok,
             "tenengrad": metrics.get("tenengrad"),
             "erf_width_px": metrics.get("erf_width_px"),
             "erf_sharpness": metrics.get("erf_sharpness"),
@@ -554,7 +546,7 @@ class ConeFocusScanSession:
 
         if self.queue:
             nxt_z = self.queue.pop(0)
-            self.target_pose = (self.center_xy[0], self.center_xy[1], nxt_z)
+            self.target_pose = (*self.initial_xy, nxt_z)
             return "move"
 
         if self.phase == "coarse":
@@ -581,7 +573,7 @@ class ConeFocusScanSession:
             )
             self.phase = "fine"
             nxt_z = self.queue.pop(0)
-            self.target_pose = (self.center_xy[0], self.center_xy[1], nxt_z)
+            self.target_pose = (*self.initial_xy, nxt_z)
             return "move"
 
         # fine 完成
@@ -1058,12 +1050,16 @@ def write_cone_depth_curve_csv(directory: Path, rows: Sequence[dict]) -> Path:
         "pass", "z_cmd", "z_actual", "x_actual", "y_actual",
         "tenengrad", "erf_width_px", "erf_sharpness",
         "valid_profiles", "saturated_fraction", "roi_mean", "roi_p99",
+        "roi_u", "roi_v", "track_ok",
     )
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(fields)
         for row in rows:
-            writer.writerow(["" if row.get(k) is None else row[k] for k in fields])
+            writer.writerow([
+                str(row[k]).lower() if k == "track_ok" and row.get(k) is not None else row.get(k)
+                for k in fields
+            ])
     return path
 
 

@@ -91,19 +91,12 @@ def render_crop(image, target, principal):
 class ToolOffsetWorker(AsyncRequestWorker):
     name = 'tooloffset'
 
-    def _execute_triangulate_shot(self, payload):
-        """保存每帧原图与检测诊断，取成功帧中位数并输出代表帧叠加图。"""
-        ctx = payload['context']
-        shot_idx = payload['shot_index']
-        attempt = payload['attempt']
-        cfg = ctx.config.tool_offset['ref_tip_top']
-        cfg_tri = ctx.config.tool_offset['triangulation']
-        backend = cfg['backend']
-        if backend == 'rings':
+    @staticmethod
+    def _make_ref_tip_top_detector(cfg):
+        if cfg['backend'] == 'rings':
             from nest_clear.tooloffset.ref_tip_top_rings import (
                 RefTipTopRingsConfig,
                 RefTipTopRingsDetector,
-                render_ref_tip_top_rings_overlay,
             )
 
             rings_cfg = RefTipTopRingsConfig(
@@ -112,11 +105,20 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 dark_surround_ratio=float(cfg.get('dark_surround_ratio', 0.65)),
                 flat_top_clamp_px=cfg.get('flat_top_clamp_px', 2.0),
             )
-            detector = RefTipTopRingsDetector(rings_cfg)
-        else:
-            from nest_clear.tooloffset.ref_tip_top import RefTipTopDetector, render_ref_tip_top_overlay
+            return RefTipTopRingsDetector(rings_cfg)
+        from nest_clear.tooloffset.ref_tip_top import RefTipTopDetector
 
-            detector = RefTipTopDetector(cfg)
+        return RefTipTopDetector(cfg)
+
+    def _execute_triangulate_shot(self, payload):
+        """保存每帧原图与检测诊断，取成功帧中位数并输出代表帧叠加图。"""
+        ctx = payload['context']
+        shot_idx = payload['shot_index']
+        attempt = payload['attempt']
+        cfg = ctx.config.tool_offset['ref_tip_top']
+        cfg_tri = ctx.config.tool_offset['triangulation']
+        backend = cfg['backend']
+        detector = self._make_ref_tip_top_detector(cfg)
 
         directory = ctx.events.run_directory
         subdir = payload.get('subdir', 'tooloffset')
@@ -139,7 +141,9 @@ class ToolOffsetWorker(AsyncRequestWorker):
         raw_paths = [save_image(f'f{i}_raw', image) for i, image in enumerate(images, 1)]
         h0, w0 = images[0].shape[:2]
         predicted_uv = payload.get('predicted_uv')
-        if predicted_uv is not None:
+        if subdir == 'conedepth':
+            roi = (0, 0, w0, h0)
+        elif predicted_uv is not None:
             half = int(cfg_tri.get('search_half_px', 300))
             pu, pv = float(predicted_uv[0]), float(predicted_uv[1])
             roi = (
@@ -221,10 +225,14 @@ class ToolOffsetWorker(AsyncRequestWorker):
 
         image, result = images[rep_idx], results[rep_idx]
         if backend == 'rings':
+            from nest_clear.tooloffset.ref_tip_top_rings import render_ref_tip_top_rings_overlay
+
             overlay = render_ref_tip_top_rings_overlay(
                 image, result, title=f'视角 {shot_idx} · 第 {attempt} 次', show_legacy=False, roi=roi,
             )
         else:
+            from nest_clear.tooloffset.ref_tip_top import render_ref_tip_top_overlay
+
             principal = (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2]))
             overlay = render_ref_tip_top_overlay(
                 image, result, shot_index=shot_idx, principal=principal,
@@ -451,9 +459,30 @@ class ToolOffsetWorker(AsyncRequestWorker):
             'ref_measurement': dual['ref_measurement'],
         }
 
+    @staticmethod
+    def _track_cone_tip(detector, image, predicted_uv, search_px, *, rings):
+        u, v = predicted_uv
+        h, w = image.shape[:2]
+        # 给检测器留出完整锥体的像素，位移仍严格限制在搜索半径内。
+        padding = detector.config.crop_half_px if rings else detector.config.bg_kernel_px
+        half = search_px + padding
+        x0, y0 = max(0, math.floor(u - half)), max(0, math.floor(v - half))
+        x1, y1 = min(w, math.ceil(u + half) + 1), min(h, math.ceil(v + half) + 1)
+        if rings:
+            result = detector.detect(image, roi=(x0, y0, x1, y1))
+            offset = (0, 0)
+        else:
+            result = detector.detect(image[y0:y1, x0:x1])
+            offset = (x0, y0)
+        if result.focused and result.point_uv is not None:
+            point = (float(result.point_uv[0] + offset[0]), float(result.point_uv[1] + offset[1]))
+            if 0 <= point[0] < w and 0 <= point[1] < h and math.dist(point, predicted_uv) <= search_px:
+                return point
+        return None
+
     def _execute_cone_focus_shot(self, payload):
         """标定尖清晰度 Z 扫描单点处理：保存全帧原图，计算锥尖 ROI Tenengrad + ERF 并输出叠加图。"""
-        from nest_clear.tooloffset.cone_depth import measure_cone_focus_frames
+        from nest_clear.tooloffset.cone_depth import ConeDepthConfig, measure_cone_focus_frames
 
         ctx = payload['context']
         session = payload['session']
@@ -461,9 +490,9 @@ class ToolOffsetWorker(AsyncRequestWorker):
         step_idx = int(payload['step_index'])
         center_uv = tuple(float(v) for v in payload['center_uv'])
         z_actual = float(payload['z_actual'])
-        cd_cfg = ctx.config.tool_offset.get('cone_depth', {})
-        radius_px = int(cd_cfg.get('roi_radius_px', 60))
-        sat_level = int(cd_cfg.get('saturation_level', 250))
+        cd_cfg = ConeDepthConfig.from_mapping(ctx.config.tool_offset.get('cone_depth'))
+        top_cfg = ctx.config.tool_offset['ref_tip_top']
+        detector = self._make_ref_tip_top_detector(top_cfg)
 
         directory = ctx.events.run_directory
         if directory is not None:
@@ -481,16 +510,28 @@ class ToolOffsetWorker(AsyncRequestWorker):
 
         images = [item[0] if isinstance(item, tuple) else item for item in payload['frames']]
         raw_paths = [save_image(f'f{i}_raw', img) for i, img in enumerate(images, 1)]
+        centers_uv = []
+        track_ok = True
+        for image in images:
+            tracked_uv = self._track_cone_tip(
+                detector, image, center_uv, cd_cfg.track_search_px, rings=top_cfg['backend'] == 'rings',
+            )
+            if tracked_uv is None:
+                track_ok = False
+            else:
+                center_uv = tracked_uv
+            centers_uv.append(center_uv)
         metrics = measure_cone_focus_frames(
-            images, center_uv, radius_px=radius_px, saturation_level=sat_level,
+            images, centers_uv, radius_px=cd_cfg.roi_radius_px, saturation_level=cd_cfg.saturation_level,
         )
-        rep = images[len(images) // 2]
+        rep_idx = len(images) // 2
+        rep = images[rep_idx]
         ovl = cv2.cvtColor(rep, cv2.COLOR_GRAY2BGR) if rep.ndim == 2 else rep.copy()
         box = metrics.get('roi_box')
         if box:
             cv2.rectangle(ovl, (box[0], box[1]), (box[2] - 1, box[3] - 1), (0, 220, 255), 2, cv2.LINE_AA)
         cv2.drawMarker(
-            ovl, (int(round(center_uv[0])), int(round(center_uv[1]))),
+            ovl, tuple(round(v) for v in centers_uv[rep_idx]),
             (60, 220, 60), cv2.MARKER_CROSS, 24, 2,
         )
         erf_txt = f"{metrics['erf_width_px']:.2f}px" if metrics.get('erf_width_px') is not None else '—'
@@ -505,6 +546,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
         h, w = rep.shape[:2]
         return {
             'metrics': metrics,
+            'roi_center_uv': center_uv,
+            'track_ok': track_ok,
             'raw_paths': raw_paths,
             'overlay_path': overlay_path,
             'size': (w, h),
