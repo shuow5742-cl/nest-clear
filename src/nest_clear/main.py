@@ -306,7 +306,9 @@ class Application:
                              existing=_existing(SimpleNamespace(config=config), calibration_path.parent / 'tool_offset.yaml', metadata['calibration_sha256']))
             from nest_clear.flow.pick_accuracy import existing as accuracy_existing
             accuracy = accuracy_existing(SimpleNamespace(config=config), Path(config.tool_calibration.directory) / 'pick_compensation.yaml', metadata['calibration_sha256'])
-            self.events.emit('pickacc_state', phase='idle', message='等待 PLC 请求', existing=accuracy)
+            self.events.emit('pickacc_state', phase='idle', message='等待 PLC 请求', existing=accuracy,
+                             sheet=config.pick_accuracy.get('sheet', 'v3'),
+                             use_for_pick_z=config.pick_accuracy.get('use_for_pick_z', False))
             from nest_clear.depthcal.exposure import load_depthcal_exposure
             depth_exp = load_depthcal_exposure(self.events.directory, config.depth_calibration)
             self.events.emit(
@@ -341,8 +343,9 @@ class Application:
             for tool in (1, 2):
                 if not accuracy[f'tool{tool}'].get('type'):
                     self.events.emit('warning', reason=f'工具{tool}挑取补偿未标定', tool=tool)
-                if not accuracy[f'tool{tool}'].get('z_calibrated'):
-                    logger.warning('工具%s 未做下针深度标定，生产与菲林模式将回退使用配置 pick_depth_z=%.3f mm', tool, config.pick_depth_z)
+                z_status = accuracy[f'tool{tool}']
+                if not (z_status['legacy_z_calibrated'] or (config.pick_accuracy.get('use_for_pick_z', False) and z_status['z_calibrated'])):
+                    logger.warning('工具%s 缺少已启用的下针深度标定，将回退使用配置 pick_depth_z=%.3f mm', tool, config.pick_depth_z)
                     self.events.emit('warning', reason=f'工具{tool} 未做下针深度标定', tool=tool)
             self.board = WorldBoard()
             self.clock = BTClock(self.board)

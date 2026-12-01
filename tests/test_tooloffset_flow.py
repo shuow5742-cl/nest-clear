@@ -34,6 +34,7 @@ class PLC(AsyncRequestWorker):
         self.final_coords = {1: (130., 70., -5.), 2: (130., 70., -5.)}
         self.replies = {}
         self.jitter = 0.
+        self.jitter_axes = (0, 1, 2)
         self.reads = 0
 
     def execute(self, payload):
@@ -43,7 +44,7 @@ class PLC(AsyncRequestWorker):
         if op == 'actual':
             self.reads += 1
             delta = self.jitter * (1 if self.reads % 2 else -1)
-            return tuple(x + delta for x in self.actual)
+            return tuple(x + delta if axis in self.jitter_axes else x for axis, x in enumerate(self.actual))
         if op == 'calibration_final':
             return self.final_coords[payload['tool']]
         if op == 'reply':
@@ -60,6 +61,7 @@ class Camera(AsyncRequestWorker):
         self.plc = plc
         self.scale = 1.005
         self.blank = False
+        self.sheet = 'v2'
 
     def execute(self, payload):
         image = np.full((3000, 4000), 255, np.uint8)
@@ -74,8 +76,14 @@ class Camera(AsyncRequestWorker):
             world = origin + mat @ np.asarray(p)
             return np.array([2000 + 20 * (world[0] - pose[0]), 1500 - 20 * (world[1] - pose[1])])
 
-        d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        for i, pt in nominal_targets().items():
+        if self.sheet == 'v3':
+            from nest_clear.pickaccuracy.layout import v3_nominal_targets
+            layout = v3_nominal_targets()
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
+        else:
+            layout = nominal_targets()
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        for i, pt in layout.items():
             c = pixel(pt)
             if not (-200 < c[0] < 4200 and -200 < c[1] < 3200):
                 continue
@@ -100,13 +108,14 @@ def rig(tmp_path, request):
     initialize_tools(directory / 'tools.yaml')
     camera_path = directory / 'camera.yaml'
     camera_state = getattr(request, 'param', 'ready')
+    v3 = camera_state == 'v3'
     if camera_state != 'missing':
         camera_path.write_text('test')
     cfg = replace(
         cfg,
         tools=((0., 0., 0.), (0., 0., 0.)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(directory)),
-        travel=((80, 180), (-10, 150), (-15, 0)),
+        travel=((0, 260), (-10, 150), (-15, 0)) if v3 else ((80, 180), (-10, 150), (-15, 0)),
         camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., -5.], 'board_thickness_mm': 0.},
         tool_offset={**cfg.tool_offset, 'settle_window_s': .001},
     )
@@ -116,6 +125,8 @@ def rig(tmp_path, request):
     plc = PLC()
     clock = BTClock(board)
     camera = Camera(plc)
+    if v3:
+        camera.sheet = 'v3'
     for w in (plc, camera, ToolOffsetWorker()):
         clock.attach_worker(w)
     batch = build_batch(board, cfg, [], RequestTracker(0), events, calibration=cal, calibration_path=camera_path)

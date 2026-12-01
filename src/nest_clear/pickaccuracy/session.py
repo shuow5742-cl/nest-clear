@@ -4,13 +4,16 @@ import math
 import numpy as np
 
 from nest_clear.guard import GuardError
-from nest_clear.tooloffset.session import Session as OffsetSession, fit_similarity
+from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.geometry import pixel_to_module
+from .layout import V3_ROUNDS, v3_nominal_targets
 from .store import evaluate
 
 DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
-                outlier_mm=.1, max_points=40, calib_tool_z_mm=-10.,
+                outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
+                sheet='v3', paper_thickness_mm=.10, use_for_pick_z=False,
+                z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
                 z_flat_tol_mm=.1, z_settle_samples=6, z_settle_window_s=.5,
                 z_jitter_tol_mm=.02)
@@ -20,6 +23,12 @@ class Session(OffsetSession):
     def __init__(self, calibration, start, travel, config, tool, offsets, fine_half, board_thickness_mm=0., prior=None):
         super().__init__(calibration, start, travel, config, 'center', tool, board_thickness_mm)
         self.cfg = {**self.cfg, **DEFAULTS, **config}
+        self.is_v3 = self.cfg['sheet'] == 'v3'
+        if self.is_v3:
+            self.nominal = v3_nominal_targets()
+            self.cal = film_calibration(calibration, self.cfg['paper_thickness_mm'], board_thickness_mm)
+        self.round_number = 0
+        self.z_result = {}
         if self.cfg['center_tol_mm'] > fine_half / 2:
             raise ValueError('center_tol_mm 不能超过精定位框半宽的一半')
         self.offsets, self.fine_half, self.prior = offsets, fine_half, prior
@@ -71,6 +80,10 @@ class Session(OffsetSession):
         return selected
 
     def _start_plan(self):
+        if self.is_v3:
+            self.available = list(self.predicted)
+            self._plan_v3_round()
+            return
         self.available = [i for i in sorted(self.predicted) if self._reachable(i, 'A')]
         stage = 'simple' if self.simple else 'A'
         selected = self._spread(self.available, 5 if self.simple else 9)
@@ -94,7 +107,8 @@ class Session(OffsetSession):
         if self.phase == 'failed': return 'failed'
         if self.available is None:
             self._start_plan()
-        if self.queue and self.attempt_count >= self.cfg['max_points']:
+        if self.phase == 'failed': return 'failed'
+        if not self.is_v3 and self.queue and self.attempt_count >= self.cfg['max_points']:
             return self._fail('超过最大测点数')
         while self.queue:
             index, stage, corner = self.queue.pop(0)
@@ -152,14 +166,12 @@ class Session(OffsetSession):
         self.phase = 'tool'
         return 'tool'
 
-    def add_xy_sample(self, actual):
-        """记录本测点 XY 对准样本并进入下针 Z 测量阶段。"""
+    def _sample(self, actual):
         if self.phase != 'tool' or self.sent is None:
             raise ValueError('当前不等待工具到位')
         index, (stage, corner) = self.current, self.plan
-        self.attempt_count += 1
         residual = np.asarray(actual[:2]) - np.asarray(self.sent[:2])
-        self.pending_sample = {
+        return {
             'target': f'T{index:02d}',
             'target_xy_mm': self.measured[index].tolist(),
             'camera_xyz_mm': [float(v) for v in getattr(self, 'capture_pose', self.target_pose)],
@@ -174,6 +186,11 @@ class Session(OffsetSession):
             'camera_clamped': bool(self.camera_clamped),
             'target_uv': self.target_uv,
         }
+
+    def add_xy_sample(self, actual):
+        """V2 第一步，记录 XY 对准样本。"""
+        self.pending_sample = self._sample(actual)
+        self.attempt_count += 1
         self.phase = 'z_step'
         return 'z_step'
 
@@ -202,6 +219,8 @@ class Session(OffsetSession):
         stage, corner = sample['stage'], sample['corner']
         residual = np.asarray(sample['residual_xy_mm'])
         self.samples.append(sample)
+        if self.is_v3:
+            return self._move_next()
         if stage == 'infield':
             base = [s['residual_xy_mm'] for s in self.samples if s['target'] == sample['target'] and s['stage'] in ('A', 'simple', 'outlier_retest') and not s.get('discarded')]
             distance = float(np.linalg.norm(residual - np.mean(base, axis=0)))
@@ -225,7 +244,23 @@ class Session(OffsetSession):
                 self.queue.insert(0, (index, 'outlier_retest', None))
         return self._move_next()
 
-    def add_sample(self, actual):
+    def add_sample(self, actual, z_jitter_mm=None):
+        if self.is_v3:
+            sample = self._sample(actual)
+            # 模组 +Z 向上。针尖距纸面 0.1 mm 时，距玻璃为 0.1 mm + 纸厚；
+            # 要在同一 XY 处把间隙降到 0.1 mm，模组向下移动一个纸厚，即 Z_live - 纸厚。
+            z_glass = float(actual[2]) - self.cfg['paper_thickness_mm']
+            lo, hi = self.travel[2]
+            if not all(math.isfinite(z) and lo <= z <= hi for z in (actual[2], z_glass)):
+                raise GuardError(
+                    'POSITION-TRAVEL', f'实测 Z {actual[2]:.3f} 或换算 Z {z_glass:.3f} 超出行程 ({lo}, {hi})',
+                    f'挑取精度标定 T{self.current:02d}', '请检查纸厚与点动位置后重新按【计算补偿】。',
+                )
+            self.attempt_count += 1
+            sample['pick_z_mm'] = z_glass
+            if z_jitter_mm is not None:
+                sample['z_jitter_mm'] = float(z_jitter_mm)
+            return self._commit_sample(sample)
         self.add_xy_sample(actual)
         return self.record_z(actual[2])
 
@@ -242,6 +277,8 @@ class Session(OffsetSession):
         return self._move_next()
 
     def _fit_samples(self):
+        if self.is_v3:
+            return [s for s in self.samples if not s.get('discarded')]
         return [s for s in self.samples if s['stage'] in ('A','B','simple','repeat','outlier_retest') and not s.get('discarded')]
 
     def _constant(self, samples):
@@ -264,7 +301,90 @@ class Session(OffsetSession):
             raise ValueError('补偿表节点共线，无法生成补偿表')
         return {'type':'table','nodes':nodes}
 
+    def _plan_v3_round(self):
+        self.round_number += 1
+        stage = f'round{self.round_number}'
+        targets = V3_ROUNDS[self.round_number - 1]
+        measured = {int(s['target'][1:]) for s in self._fit_samples()}
+        needed = [i for i in targets if i not in measured]
+        self.plans[stage] = [f'T{i:02d}' for i in needed]
+        unreachable = [f'T{i:02d}' for i in needed if self._reachable(i, stage) is None]
+        if unreachable:
+            self._fail(f'第 {self.round_number} 轮目标不可达：' + '、'.join(unreachable))
+            return
+        self._queue(needed, stage)
+
+    def progress(self):
+        if not self.is_v3 or not self.round_number:
+            return {}
+        return {
+            'round_number': self.round_number,
+            'measured_count': len(self._fit_samples()),
+            'planned_count': len(V3_ROUNDS[self.round_number - 1]),
+            'next_target': f'T{self.current:02d}' if self.phase not in ('confirm', 'failed') and self.current is not None else None,
+        }
+
+    def _advance_v3(self):
+        rows = self._fit_samples()
+        targets = V3_ROUNDS[self.round_number - 1]
+        missing = {f'T{i:02d}' for i in targets} - {s['target'] for s in rows}
+        if missing:
+            return self._fail('本轮目标未测得：' + '、'.join(sorted(missing)))
+        mean, fixed = self._constant(rows)
+        self.decision['fixed'] = fixed
+        self.z_result = self._classify_v3_z(rows)
+        planar = self.z_result['z_decision']['planar']
+        last_round = self.round_number == len(V3_ROUNDS)
+        if not (fixed and planar) and not last_round:
+            self._plan_v3_round()
+            return self._move_next()
+        if fixed:
+            self.candidate = {'type': 'constant', 'constant_xy': mean.tolist()}
+        else:
+            self.b_nodes = targets
+            try:
+                self.candidate = self._table()
+            except ValueError as exc:
+                return self._fail(str(exc))
+        self.phase = 'confirm'
+        return 'confirm'
+
+    def _classify_v3_z(self, rows):
+        xy = np.asarray([s['target_xy_mm'] for s in rows])
+        z = np.asarray([s['pick_z_mm'] for s in rows])
+        origin = xy.mean(axis=0)
+        design = np.column_stack((xy - origin, np.ones(len(rows))))
+        coeff, _, rank, _ = np.linalg.lstsq(design, z, rcond=None)
+        decision = {'planar': False, 'point_count': len(rows)}
+        if rank == 3:
+            a, b, c = coeff
+            decision['plane'] = {'a': float(a), 'b': float(b), 'c': float(c - coeff[:2] @ origin)}
+            decision['max_resid_mm'] = float(np.max(np.abs(design @ coeff - z)))
+            loo = []
+            indices = np.arange(len(z))
+            for i in indices:
+                keep = indices != i
+                fitted, _, rank, _ = np.linalg.lstsq(design[keep], z[keep], rcond=None)
+                if rank < 3:
+                    break
+                loo.append(abs(design[i] @ fitted - z[i]))
+            if len(loo) == len(z):
+                decision['loo_mm'] = float(max(loo))
+                decision['planar'] = (decision['max_resid_mm'] <= self.cfg['z_plane_max_resid_mm']
+                                      and decision['loo_mm'] <= self.cfg['z_plane_loo_mm'])
+        result = {'z_decision': decision}
+        if decision['planar']:
+            result.update(z_type='plane', z_plane=decision['plane'])
+        elif self.round_number == len(V3_ROUNDS):
+            result.update(z_type='table', z_nodes=[
+                {'target': s['target'], 'x': float(x), 'y': float(y), 'z': float(value), 'n': 1}
+                for s, (x, y), value in zip(rows, xy, z)
+            ])
+        return result
+
     def _advance(self):
+        if self.is_v3:
+            return self._advance_v3()
         # 队列测完后再次按全体均值检查，覆盖首个测点及随后均值变化的情况。
         if self.candidate is None:
             rows=[s for s in self._fit_samples() if s['stage'] in ('A','B','simple')]
@@ -353,7 +473,9 @@ class Session(OffsetSession):
         self._queue(repeat,'repeat')
 
     def z_summary(self):
-        """汇总全部非作废测点的下针 Z，按最大差阈值决定全盘最大值或位置 Z 表。"""
+        """返回本轮的 Z 判定。V2 使用下针 Z 极差。"""
+        if self.is_v3:
+            return self.z_result
         z_samples = [s for s in self.samples if not s.get('discarded') and s.get('pick_z_mm') is not None]
         if not z_samples:
             return {}
@@ -383,6 +505,6 @@ class Session(OffsetSession):
         return {'z_type': 'table', 'z_nodes': nodes, 'z_decision': z_decision}
 
     def result(self):
-        return dict(self.candidate, **self.z_summary(), samples=self.samples, infield=self.edges, warnings=self.warnings,
+        return dict(self.candidate, **self.z_summary(), sheet=self.cfg['sheet'], samples=self.samples, infield=self.edges, warnings=self.warnings,
                     skipped=self.skipped, decision=self.decision, plan=self.plans,
                     verification=[s for s in self.samples if s['stage']=='verify' and not s.get('superseded')])
