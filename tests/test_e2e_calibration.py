@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 import json
-import math
 from pathlib import Path
 import threading
 import time
@@ -25,20 +24,12 @@ VIEWS = (
 
 
 @pytest.fixture
-def rig(tmp_path: Path, monkeypatch):
+def rig(tmp_path: Path):
     """建立可用基准，并让模拟相机根据 PLC 实时坐标生成剪影。"""
     for tool in (1, 2):
         save_baseline(ToolTipBaseline(f"tool{tool}", P0, VIEWS, (1.0, 2.0, 3.0) if tool == 1 else (0.0, 0.0, 0.0)), tmp_path / f"tool{tool}_baseline.yaml", tool=tool, source="test")
     initialize_tools(tmp_path / "tools.yaml")
     save_tools(tmp_path / "tools.yaml", 1, (1.0, 2.0, 3.0), source="test")
-    from nest_clear.flow.calibration import ConfirmCalibration
-    from nest_clear.tooloffset.commands import send
-    publish = ConfirmCalibration.publish
-    def abort_on_limit(node, phase, message, **fields):
-        publish(node, phase, message, **fields)
-        if phase == 'limit':
-            send(node.ctx.events.directory, 'tooltip_abort')
-    monkeypatch.setattr(ConfirmCalibration, 'publish', abort_on_limit)
     (tmp_path / 'camera.yaml').write_bytes((ROOT / 'config/calibration/examples/camera.yaml').read_bytes())
     with FakePLC() as plc:
         config = load_config(ROOT / "config/nest_clear.yaml")
@@ -138,7 +129,7 @@ def test_multiple_offsets(rig):
     assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 111
 
 
-def test_t121_scale_error_converges_automatically(rig, monkeypatch):
+def test_scale_error_converges_automatically(rig, monkeypatch):
     import nest_clear.flow.calibration as flow
 
     plc, app, path = rig
@@ -171,8 +162,9 @@ def test_t121_scale_error_converges_automatically(rig, monkeypatch):
     assert len(moves) == len(codes) - 1 and all(r['automatic'] for r in moves)
     first, first_limit, quality = checks[0]
     assert first.axis_disagreement['z'] == pytest.approx(.15, abs=.02)
-    assert cfg.max_residual_mm < quality.residuals_mm['side'] <= first_limit
-    assert first_limit == pytest.approx(cfg.max_residual_mm + cfg.consistency_relative_ratio * math.hypot(*first.delta_xyz))
+    assert first_limit == cfg.max_residual_mm < quality.residuals_mm['side']
+    assert not quality.ok
+    assert any(row['event'] == 'tooltip_advisory' and '侧面相机投影残差' in row['quality_warning'] for row in rows)
     final, final_limit, quality = checks[-1]
     assert max(abs(final.delta_xyz)) <= cfg.tip_tolerance_mm
     assert final_limit == cfg.max_residual_mm and quality.ok
@@ -374,7 +366,7 @@ def test_calibration_record_and_report(rig):
     assert "模式不允许：空闲 时收到 130（对刀完成），须先开始对应工具的对刀会话" in attention
     assert "no dark component" not in text
     assert "front" not in text
-    assert text.count("    错误码：TOOLTIP-FAILED；发生了什么：正面第 1 帧无法识别针尖：图像中未找到暗色针尖区域") == 2
+    assert text.count("    错误码：TOOLTIP-FAILED；发生了什么：正面相机无法识别针尖") == 2
     assert text.count("    排查建议：检查背光与曝光，以及针尖是否在画面内。") == 2
     assert "位置：对刀" not in text
     failed_event = next(row for row in events if row["event"] == "tooltip_failed")
@@ -408,7 +400,7 @@ def test_calibration_capture_failure_returns_131(rig, monkeypatch):
 
 @pytest.mark.parametrize('kind', ['residual', 'condition', 'z'])
 @pytest.mark.parametrize('hard', [True, False])
-def test_calibration_quality_limits(rig, monkeypatch, kind, hard):
+def test_calibration_quality_limits_are_advisory(rig, monkeypatch, kind, hard):
     from types import SimpleNamespace
     import nest_clear.flow.calibration as module
     plc, app, path = rig
@@ -428,8 +420,38 @@ def test_calibration_quality_limits(rig, monkeypatch, kind, hard):
     plc.set_actual_xyz(P0)
     task = plc.request(100, tool_id=2)
     reply = plc.wait_reply(task, 5)
-    assert reply['func_code'] == (131 if hard else 111)
+    assert reply['func_code'] == 111
     rows = [json.loads(line) for line in next((path / 'runs').glob('*/*/events.jsonl')).read_text().splitlines()]
     assert any(r['event'] == 'tooltip_quality_warning' and r['task_id'] == task for r in rows)
-    if hard:
-        assert any(r['event'] == 'tooltip_state' and r.get('phase') == 'limit' for r in rows)
+    assert not any(r['event'] == 'tooltip_state' and r.get('phase') == 'limit' for r in rows)
+    expected = {'residual': '投影残差', 'condition': '条件数', 'z': 'Z 分歧'}[kind]
+    assert any(r['event'] == 'tooltip_advisory' and expected in r['quality_warning'] for r in rows)
+
+
+def test_unstable_plc_position_resamples_before_alignment(rig, monkeypatch):
+    plc, app, _ = rig
+    execute = app.plc.execute
+    started = None
+    reads = 0
+
+    def jitter_then_settle(payload):
+        nonlocal started, reads
+        if payload['operation'] == 'actual':
+            now = time.monotonic()
+            if started is None:
+                started = now
+            if now - started <= app.config.arrival_settle['settle_timeout_s'] + .1:
+                reads += 1
+                return (P0[0] + (-1) ** reads * .2, *P0[1:])
+        return execute(payload)
+
+    monkeypatch.setattr(app.plc, 'execute', jitter_then_settle)
+    plc.set_actual_xyz(P0)
+    task = plc.request(100, tool_id=2)
+    assert plc.wait_reply(task, 5)['func_code'] == 111
+    record_path = app.events.run_directory / 'tooltip' / str(task) / 'session_record.json'
+    record = json.loads(record_path.read_text())
+    assert record['arrivals'][0]['timed_out']
+    assert record['arrivals'][-1]['stable']
+    assert record['aligned_position'] == pytest.approx(P0)
+    assert any('继续采样' in reason for note in record['quality_notes'] for reason in note['reasons'])

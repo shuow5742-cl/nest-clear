@@ -132,7 +132,12 @@ class WaitRequest(CallWorker):
             abort_commands.update(("tooloffset_abort", "abort"))
         if depth_session:
             abort_commands.add("depthcal_abort")
-        command = reader(reader_ctx).poll(baseline_commands | preview_commands | depth_commands | abort_commands)
+        commands = reader(reader_ctx)
+        tip_session = self._blackboard.read("tooltip_session", None)
+        if tip_session and not tip_session['ended'] and commands.pending_command() == 'tooltip_click':
+            command = None  # The next capture consumes the operator's request.
+        else:
+            command = commands.poll(baseline_commands | preview_commands | depth_commands | abort_commands)
         preparation = getattr(self.events, 'tooltip_preparation', None)
         baseline = getattr(self.events, 'baseline_session', None)
         if baseline and baseline.closed:

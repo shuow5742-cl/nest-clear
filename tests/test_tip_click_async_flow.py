@@ -6,7 +6,6 @@ from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker.clock import BTClock
 from autoweaver.worker import AsyncRequestWorker
@@ -74,25 +73,28 @@ class PreciseDetector:
                                coarse=False, axis_rms_px=.1, diagnostic='')
 
 
-@pytest.mark.parametrize("missing", [False, True], ids=["width-mismatch", "missing-tip"])
-def test_delayed_click_does_not_block_ticks_or_heartbeat(tmp_path, monkeypatch, caplog, missing):
+def test_delayed_click_does_not_block_ticks_or_heartbeat(tmp_path, monkeypatch, caplog):
     context = multiprocessing.get_context("spawn")
     click_started = context.Event()
     click_release = context.Event()
     import nest_clear.flow.calibration as flow
     from nest_clear.tooloffset.commands import send
     monkeypatch.setattr(flow, '_click_process', partial(delayed_click, click_started=click_started, click_release=click_release))
-    monkeypatch.setattr('nest_clear.baseline.runout.make_tip_detector', lambda cfg: PreciseDetector(missing))
+    monkeypatch.setattr('nest_clear.baseline.runout.make_tip_detector', lambda cfg: PreciseDetector(False))
     monkeypatch.setattr(
         'nest_clear.tooloffset.ref_tip_side.measure_ref_tip_frames',
-        lambda frames, cfg, *, std_max=0.3: ({}, {'views': {'front': {'median_uv': [0., 500.]}, 'side': {'median_uv': [0., 500.]}}, 'rejected': False, 'reason': ''}),
+        lambda frames, cfg, **kwargs: ({}, {'views': {'front': {'median_uv': [0., 500.]}, 'side': {'median_uv': [0., 500.]}}, 'rejected': False, 'reason': ''}),
     )
     publish = flow.ConfirmCalibration.publish
     def auto_confirm(node, phase, message, **fields):
         publish(node, phase, message, **fields)
-        if phase == 'limit': send(node.ctx.events.directory, 'tooltip_click')
-        elif phase == 'in_range': send(node.ctx.events.directory, 'tooltip_confirm_result')
+        if phase == 'in_range': send(node.ctx.events.directory, 'tooltip_confirm_result')
     monkeypatch.setattr(flow.ConfirmCalibration, 'publish', auto_confirm)
+    observe = flow.DetectTips.perform
+    def request_click(node):
+        observe(node)
+        send(node.ctx.events.directory, 'tooltip_click')
+    monkeypatch.setattr(flow.DetectTips, 'perform', request_click)
     views = [ViewCalib('front', (0, 0), ((74, 0, 0), (0, 0, 74)), width_px=20.),
              ViewCalib('side', (0, 0), ((0, 74, 0), (0, 0, 74)))]
     save_baseline(ToolTipBaseline('tool1', (0, 0, 0), views), tmp_path / 'tool1_baseline.yaml', tool=1, source='test')

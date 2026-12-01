@@ -23,12 +23,13 @@ def measure_frames(frames, configs, std_max=0.3, *, rms_max=None, capture_times=
     return _measure_frames(frames, configs, std_max, rms_max, capture_times, majority=False)
 
 
-def measure_station_tip_frames(frames, configs, std_max=0.3, *, capture_times=None):
+def measure_station_tip_frames(frames, configs, std_max=0.3, *, capture_times=None, use_all_detected=False):
     """对刀站用多数有效帧汇总坐标，并检查多数帧精定位及组内漂移。"""
-    return _measure_frames(frames, configs, std_max, None, capture_times, majority=True)
+    return _measure_frames(frames, configs, std_max, None, capture_times, majority=True,
+                           use_all_detected=use_all_detected)
 
 
-def _measure_frames(frames, configs, std_max, rms_max, capture_times, *, majority):
+def _measure_frames(frames, configs, std_max, rms_max, capture_times, *, majority, use_all_detected=False):
     representatives, views, reasons = {}, {}, []
     for camera, label in (('front', '正面'), ('side', '侧面')):
         config = configs.get(camera, {})
@@ -51,7 +52,7 @@ def _measure_frames(frames, configs, std_max, rms_max, capture_times, *, majorit
                 reason = f'无法识别针尖：{detail or "未识别"}'
                 point = None
             elif motion := tip_motion_reason(result, limit):
-                if majority:
+                if majority and not use_all_detected:
                     point = None
                 reason = motion
             elif result.coarse:
@@ -77,13 +78,13 @@ def _measure_frames(frames, configs, std_max, rms_max, capture_times, *, majorit
         identified = [row['uv'] for row in records if row['uv'] is not None]
         precise = [row for row in records if not row['reason']]
         minimum = len(records) // 2 + 1 if majority else FRAME_COUNT
-        if majority and len(precise) >= minimum:
+        if majority and len(precise) >= minimum and not use_all_detected:
             view_reasons.clear()
-        elif majority and records:
+        elif majority and records and len(precise) < minimum:
             view_reasons.append(f'{label}针尖精定位成功 {len(precise)}/{len(records)} 帧，要求至少 {minimum} 帧')
         if len(records) != FRAME_COUNT:
             view_reasons.append(f'{label}应采集 {FRAME_COUNT} 帧，实际 {len(records)} 帧')
-        elif len(identified) >= minimum:
+        if (len(identified) >= minimum and len(records) == FRAME_COUNT) or (use_all_detected and identified):
             std = np.std(identified, axis=0).tolist()
             median = np.median(identified, axis=0).tolist()
             for axis, spread in zip(('u', 'v'), std):
@@ -104,8 +105,9 @@ def _measure_frames(frames, configs, std_max, rms_max, capture_times, *, majorit
         if majority:
             view['representative_index'] = representative_index
             for metric in ('edge_width_px', 'width_px'):
-                values = [row[metric] for row in precise if row[metric] is not None and np.isfinite(row[metric])]
-                view[f'median_{metric}'] = float(np.median(values)) if len(values) >= minimum else None
+                metric_rows = records if use_all_detected else precise
+                values = [row[metric] for row in metric_rows if row[metric] is not None and np.isfinite(row[metric])]
+                view[f'median_{metric}'] = float(np.median(values)) if len(values) >= (1 if use_all_detected else minimum) else None
     return representatives, {'views': views, 'std_max_px': std_max,
                              'rejected': bool(reasons), 'reason': '；'.join(reasons)}
 

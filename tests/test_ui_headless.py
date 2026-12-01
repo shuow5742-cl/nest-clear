@@ -428,10 +428,12 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         assert len(ui.tiptable.rows) == 1
         assert ui.tip_buttons['tooltip_confirm_move'].options['state'] == 'normal'
         assert ui.tip_buttons['tooltip_confirm_result'].options['state'] == 'disabled'
-        assert ui.tip_buttons['tooltip_click'].options['state'] == 'disabled'
-        ui.update_tip({'phase':'wait_plc', 'tool':1, 'message':'自动移动已下发，等待 PLC 到位'})
+        assert ui.tip_buttons['tooltip_click'].options['state'] == 'normal'
+        ui.update_tip({'phase':'wait_plc', 'tool':1, 'message':'自动移动已下发，等待 PLC 到位',
+                       'quality_warning':'两视图 Z 分歧 0.150 mm'})
         assert ui.tip_buttons['tooltip_confirm_move'].options['state'] == 'disabled'
-        assert ui.tip_buttons['tooltip_click'].options['state'] == 'disabled'
+        assert ui.tip_buttons['tooltip_click'].options['state'] == 'normal'
+        assert '两视图 Z 分歧 0.150 mm' in ui.tip_details.options['text']
         ui.update_tip({'phase':'limit', 'tool':1, 'message':'修正量过大'})
         assert ui.tip_buttons['tooltip_confirm_move'].options['state'] == 'disabled'
         assert ui.tip_buttons['tooltip_click'].options['state'] == 'normal'

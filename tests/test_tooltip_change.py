@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 from autoweaver.motion_policy.nodes.node import Status
@@ -155,7 +156,7 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
     for i in range(cfg.max_moves + 1):
         actual = np.asarray(bb.read('actual'))
         node = frame(ctx, bb, cameras)
-        assert node.start_status == Status.SUCCESS and not node.too_large
+        assert node.start_status == Status.SUCCESS
         if node.aligned:
             break
         assert session['rounds'][-1]['automatic']
@@ -252,7 +253,7 @@ def test_130_rechecks_clearance_for_actual_drift(rig):
     assert '标准尖间隙不足' in bb.read('error')
 
 
-def test_hard_move_limit_and_stable_arrival(rig):
+def test_hard_move_limit(rig):
     ctx, _ = rig
     ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, max_moves=1))
     bb, cameras = setup(rig, offset=(-1.2, 0, 0))
@@ -264,10 +265,6 @@ def test_hard_move_limit_and_stable_arrival(rig):
     bb.write('reply_coordinates', {}, 'test')
     check = CheckPosition(ctx, False)
     check._blackboard = bb
-    bb.write('actual_settle', {'stable': False, 'timed_out': True}, 'test')
-    assert check.on_start() == Status.FAILURE
-    assert '到位后实时坐标未稳定' in bb.read('error')
-    bb.write('actual_settle', {'stable': True}, 'test')
     assert check.on_start() == Status.SUCCESS
     assert capture(ctx, bb, cameras) == Status.SUCCESS
     second = ConfirmCalibration(ctx)
@@ -315,26 +312,36 @@ def test_pending_probe_and_alignment_run_automatically(rig, tool):
     assert expected == pytest.approx(np.asarray((1,2,3) if tool == 1 else (4,5,6)) + np.asarray(bb.read('actual')) - P0)
     assert np.max(np.abs(expected - (np.asarray((1,2,3) if tool == 1 else (4,5,6)) + [.2,.2,0]))) < .1
 
-def unreliable_frame(ctx, bb, cameras):
+def test_coarse_unfocused_and_inconsistent_frames_move_automatically(rig, monkeypatch):
+    ctx, _ = rig
+    bb, cameras = setup(rig, offset=(-.2, 0, 0))
+    from itertools import cycle
+    from nest_clear.tooltip import SilhouetteTipDetector
+    from nest_clear.tooloffset.ref_tip_side import RefTipSideDetector
+
+    def noisy_detection(detect, **quality):
+        offsets = cycle((-2., -1., 0., 1., 2.))
+
+        def measure(detector, image):
+            result = detect(detector, image)
+            u, v = result.point_uv
+            return replace(result, point_uv=(u + next(offsets), v), focused=False, **quality)
+        return measure
+
+    monkeypatch.setattr(SilhouetteTipDetector, 'detect', noisy_detection(SilhouetteTipDetector.detect, coarse=True))
+    monkeypatch.setattr(RefTipSideDetector, 'detect', noisy_detection(RefTipSideDetector.detect))
     assert capture(ctx, bb, cameras) == Status.SUCCESS
-    bb.read('tooltip_focus')['front'].update(coarse=True, diagnostic='识别不准')
     node = ConfirmCalibration(ctx)
     node._blackboard = bb
-    assert node.on_start() == Status.RUNNING
-    assert node.too_large
-    return node
-
-
-def test_existing_jacobian_no_probe_and_unreliable_abort(rig):
-    ctx, _ = rig; bb, cameras = setup(rig)
-    node = unreliable_frame(ctx, bb, cameras)
-    assert node.too_large and not bb.read('tooltip_session')['probing']
-    assert command(ctx,node,'tooltip_confirm_move') == Status.RUNNING
-    assert bb.read('reply_func') is None
-    assert command(ctx,node,'tooltip_abort') == Status.FAILURE
-    assert '用户放弃' in bb.read('error')
-    failed = CalibrationFailed(ctx); failed._blackboard = bb; failed.perform()
-    assert bb.read('reply_func') == 131
+    assert node.on_start() == Status.SUCCESS
+    assert bb.read('reply_func') == 100
+    row = bb.read('tooltip_session')['rounds'][-1]
+    assert row['automatic']
+    assert any('coarse' in warning for warning in row['warnings'])
+    assert any('不清晰' in warning for warning in row['warnings'])
+    attempt = bb.read('tooltip_session')['measurements'][-1]
+    assert '标准差' in attempt['measurement']['reason']
+    assert '标准差' in attempt['ref_measurement']['reason']
 
 
 def test_t117_old_field_fit_reproduces_unobservable_y_column():
@@ -399,13 +406,14 @@ class ClickPipe:
 @pytest.mark.parametrize('aligned_after_click', [True, False])
 def test_click_recalculates_and_requires_confirmation(rig, aligned_after_click):
     ctx, _ = rig; bb, cameras = setup(rig)
-    node = unreliable_frame(ctx, bb, cameras)
-    assert node.too_large
+    assert capture(ctx, bb, cameras) == Status.SUCCESS
+    node = ConfirmCalibration(ctx)
+    node._blackboard = bb
     front = (320, 242) if aligned_after_click else (350, 242)
     node.process, node.connection = ClickProcess(), ClickPipe({'front': front, 'side': (320, 242)})
     assert node.on_running() == Status.RUNNING
     if not aligned_after_click:
-        assert not node.aligned and not node.too_large
+        assert not node.aligned
         assert node.on_running() == Status.RUNNING
         assert bb.read('reply_func') is None
         assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
@@ -425,7 +433,7 @@ def test_click_recalculates_and_requires_confirmation(rig, aligned_after_click):
         node = frame(ctx, bb, cameras)
         assert node.start_status == Status.RUNNING
         assert not node.manual
-    assert node.aligned and not node.too_large
+    assert node.aligned
     session = bb.read('tooltip_session')
     assert not session['ended']
     assert ctx.events.rows[-1][1]['phase'] == 'in_range'
@@ -438,19 +446,21 @@ def test_click_recalculates_and_requires_confirmation(rig, aligned_after_click):
     assert session['rounds'][-1]['auto_confirmed'] is False
     assert len(session['tip_clicks']) == 2
 
-def test_probe_bad_quality_and_detection_failure(rig):
+def test_probe_quality_warning_continues_without_saving_bad_fit(rig, monkeypatch):
     ctx,_ = rig; bb,cameras = setup(rig, pending=True)
     for index in range(4):
         node = frame(ctx,bb,cameras)
         assert node.start_status == Status.SUCCESS
         bb.write('actual',bb.read('reply_coordinates')['calibration1_xyz'],'test')
-    # Return to P0 with a large image disagreement; centred regression detects the drift.
-    cameras['front'].config['tip_offset'] = (3,0,0)
-    assert capture(ctx, bb, cameras) == Status.SUCCESS
-    node = ConfirmCalibration(ctx); node._blackboard=bb
-    assert node.on_start() == Status.FAILURE
-    assert '雅可比测量质量不合格' in bb.read('error')
+    from nest_clear.flow import calibration
+    def fit_with_high_rms(samples):
+        return replace(fit_view_jacobian(samples), rms_px=10.0)
+    monkeypatch.setattr(calibration, 'fit_view_jacobian', fit_with_high_rms)
+    assert frame(ctx, bb, cameras).aligned
+    assert bb.read('reply_func') == 111
+    assert '拟合残差' in bb.read('tooltip_session')['rounds'][-1]['warnings'][0]
     assert load_baseline(Path(ctx.config.tool_calibration.directory)/'tool1_baseline.yaml').jacobian_pending
+
 
 def test_probe_detection_failure(rig):
     ctx,_ = rig; bb,cameras = setup(rig, pending=True)
@@ -466,10 +476,11 @@ def test_two_corrections_and_position_validation(rig):
     first = frame(ctx,bb,cameras)
     assert first.start_status == Status.SUCCESS
     target = bb.read('reply_coordinates')['calibration1_xyz']
-    # PLC 到位公差内的误差促成第二轮修正。
-    bb.write('actual', (target[0]-.04,target[1],target[2]), 'test')
+    # PLC 到位超差只记录，仍从实测坐标继续修正。
+    bb.write('actual', (target[0]-.2,target[1],target[2]), 'test')
     check = CheckPosition(ctx, False); check._blackboard = bb; check.perform()
     second = frame(ctx,bb,cameras)
+    assert not bb.read('tooltip_session')['position_checks'][-1]['ok']
     assert not second.aligned
     assert second.start_status == Status.SUCCESS
     assert bb.read('reply_func') == 100
@@ -560,17 +571,6 @@ def test_address_contract_unchanged():
     assert [contract[f'calibration1_{axis}'].address for axis in 'xyz'] == [40948,40950,40952]
     assert [contract[f'calibration2_{axis}'].address for axis in 'xyz'] == [40954,40956,40958]
 
-def test_interrupted_progress_and_result_are_recorded(rig):
-    ctx, root = rig; bb, cameras = setup(rig)
-    node = unreliable_frame(ctx, bb, cameras)
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(298,242), 'side':(320,242)})
-    assert node.on_running() == Status.RUNNING
-    path = root/'run'/'tooltip'/'1'/'session_record.json'
-    assert json.loads(path.read_text())['pending']['stage'] == '对准'
-    assert command(ctx,node,'tooltip_confirm_move') == Status.SUCCESS
-    record = json.loads(path.read_text())
-    assert record['rounds'][0]['confirmed_at'] and record['rounds'][0]['images']
-
 def test_130_drift_is_recorded_and_saves_optical_alignment(rig):
     ctx, root = rig; bb,cameras = setup(rig, offset=(-.2,0,0))
     assert frame(ctx, bb, cameras).start_status == Status.SUCCESS
@@ -587,27 +587,82 @@ def test_130_drift_is_recorded_and_saves_optical_alignment(rig):
     consistency = next(row for name, row in ctx.events.rows if name == 'tooltip_consistency')
     assert consistency['ok'] is False and consistency['diffs'][0] == pytest.approx(.3)
 
-def test_manual_click_still_unreliable_can_only_abort(rig):
-    ctx, _ = rig; bb, cameras = setup(rig)
-    node = unreliable_frame(ctx, bb, cameras)
-    assert node.too_large
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(80,242), 'side':(320,290)})
-    assert node.on_running() == Status.RUNNING and node.too_large
-    assert command(ctx,node,'tooltip_confirm_move') == Status.RUNNING
-    assert bb.read('reply_func') is None
-    assert command(ctx,node,'tooltip_abort') == Status.FAILURE
-    failed = CalibrationFailed(ctx); failed._blackboard = bb; failed.perform()
-    assert bb.read('reply_func') == 131
+def test_fixed_side_z_disagreement_converges_and_saves_front_z(rig):
+    ctx, root = rig
+    ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, station_z_max_mm=0.0))
+    p0 = (-11.308, 223.739, -34.425)
+    offset = (.20, -.30, .80)
+    bb, cameras = setup(rig, p0=p0, offset=offset, jacobians=STATION_J,
+                        target_v=242.49581699346, ref_v=445)
+    cameras['side'].config['tip_offset'] = (*offset[:2], offset[2] + .15)
+    check = CheckPosition(ctx, False)
+    check._blackboard = bb
+    for _ in range(10):
+        node = frame(ctx, bb, cameras)
+        if node.aligned:
+            break
+        assert node.start_status == Status.SUCCESS
+        bb.write('actual', bb.read('reply_coordinates')['calibration1_xyz'], 'test')
+        check.perform()
+    else:
+        pytest.fail('固定 Z 分歧时未收敛')
+
+    assert bb.read('reply_func') == 111
+    session = bb.read('tooltip_session')
+    assert session['auto_confirmed']
+    assert all(row['z_disagreement_mm'] == pytest.approx(.15, abs=.01) for row in session['rounds'])
+    assert not any(name == 'tooltip_state' and row['phase'] in ('limit', 'clicking') for name, row in ctx.events.rows)
+    finish = SaveCompensation(ctx)
+    finish._blackboard = bb
+    finish.perform()
+    assert load_tools(root / 'tools.yaml')['tools']['tool1']['offset_xyz'] == pytest.approx(
+        np.asarray([1., 2., 3.]) - offset, abs=.01)
+    record = json.loads((ctx.events.run_directory / 'tooltip/1/session_record.json').read_text())
+    assert record['rounds'][-1]['z_disagreement_mm'] == pytest.approx(.15, abs=.01)
 
 
-def test_trident_unreliable_result_cannot_be_overridden_by_click(rig):
-    ctx, _ = rig
-    bb, cameras = setup(rig, pending=True)
-    assert capture(ctx, bb, cameras) == Status.SUCCESS
-    bb.read('tooltip_focus')['front'].update(method='trident', coarse=True, focused=False, diagnostic='工具在动或画面畸变')
+@pytest.mark.parametrize(('run', 'name', 'task'), [
+    (3, '004720_20334', 243),
+    (4, '011235_22130', 257),
+])
+def test_t122_field_first_step(rig, run, name, task):
+    from nest_clear.tooloffset.ref_tip_side import RefTipSideDetector, station_ref_config
+
+    ctx, root = rig
+    field = Path('/home/shuow/nest-clear-field')
+    runs = field / f'20261201_change{run}' / 'runs'
+    directory = runs / '2026-12-01' / name
+    if not directory.is_dir():
+        pytest.skip('现场回放数据未安装')
+    baseline_file = field / '20261201_change4/config/calibration/tool2_baseline.yaml'
+    (root / baseline_file.name).write_bytes(baseline_file.read_bytes())
+    cfg = replace(ctx.config.tool_calibration, station_z_max_mm=0.0)
+    ctx.config = replace(ctx.config, tool_calibration=cfg)
+    rows = [json.loads(line) for line in (directory / 'events.jsonl').read_text().splitlines()]
+    events = {row['event']: row for row in rows if row.get('task_id') == task}
+    observed = events['tooltip_detect']
+    actual = events['tooltip_arrival']['actual']
+    bb = Board(request_func=110, plc_tool_id=2, task_id=task, mode=Mode.IDLE, actual=actual)
+    for node in (StartCalibration(ctx), CheckPosition(ctx, True)):
+        node._blackboard = bb
+        node.perform()
+    session = bb.read('tooltip_session')
+    session['images'].append(observed['images'])
+    ref = RefTipSideDetector(station_ref_config(ctx.config))
+    ref_points = {}
+    for view, name in observed['images']['raw'].items():
+        image = cv2.imread(str(runs / name), cv2.IMREAD_GRAYSCALE)
+        assert image is not None
+        ref_points[view] = ref.detect(image).point_uv
+    bb.write('tooltip_points', observed['pixels'], 'test')
+    bb.write('tooltip_focus', observed['focus'], 'test')
+    bb.write('tooltip_ref_points', ref_points, 'test')
     node = ConfirmCalibration(ctx)
     node._blackboard = bb
-    assert node.on_start() == Status.RUNNING and node.too_large
-    assert command(ctx, node, 'tooltip_click') == Status.RUNNING
-    assert node.process is None
-    assert bb.read('tooltip_focus')['front']['coarse']
+    assert node.on_start() == Status.SUCCESS, bb.read('error')
+    row = session['rounds'][-1]
+    assert row['residuals_mm']['side'] == pytest.approx(observed['residuals_mm']['side'], abs=.001)
+    assert row['automatic']
+    assert bb.read('reply_func') == 110
+    assert bb.read('reply_coordinates')['calibration2_xyz'] == pytest.approx(np.asarray(actual) + [-.5, .5, 0])
+    assert not any(name == 'tooltip_state' and row['phase'] == 'limit' for name, row in ctx.events.rows)

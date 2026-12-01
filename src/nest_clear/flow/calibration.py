@@ -128,6 +128,9 @@ class SaveCompensation(Instant):
         final = tuple(float(v) for v in actual)
         _guard_tooltip_position(final, cfg, "换针对刀130核对")
         ok, diffs = check_final_position(final, expected, tol)
+        session['final_position_check'] = dict(expected=expected, actual=final, diffs=diffs, ok=ok, tolerance_mm=tol)
+        if not ok:
+            _note_tooltip_quality(self.ctx, bb, [f'130 实时位置偏差 {max(diffs):.3f} mm 超过 {tol:g} mm'])
         self.ctx.events.emit("tooltip_consistency", task_id=bb.read("task_id"), tool=session["tool"],
                              expected=expected, actual=actual, realtime=actual,
                              tolerance_mm=tol, diffs=list(diffs), settle=settle, ok=ok)
@@ -162,6 +165,7 @@ class SaveCompensation(Instant):
         self.ctx.events.emit('tooltip_state', phase='done', message=message,
                              tool=tool, plc_tool_id=bb.read('plc_tool_id'), auto_confirmed=auto_confirmed,
                              camera_settings_warning=f'{warning}　{message}' if warning else None,
+                             quality_warning='；'.join(session.get('round_warnings', [])),
                              old_compensation=list(old), new_compensation=list(new), compensation_difference=[n-o for n, o in zip(new, old)], rounds=session.get('rounds', []))
         save_session_record(self.ctx, session, '成功')
         write_tooltip_summary(self.ctx.events, session, "成功")
@@ -171,6 +175,15 @@ class SaveCompensation(Instant):
         bb.write("reply_func", 130, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
+
+
+def _note_tooltip_quality(ctx, bb, reasons):
+    if reasons:
+        session = bb.read('tooltip_session')
+        session.setdefault('round_warnings', []).extend(reasons)
+        row = {'task_id': bb.read('task_id'), 'reasons': list(reasons)}
+        session.setdefault('quality_notes', []).append(row)
+        ctx.events.emit('tooltip_advisory', quality_warning='；'.join(session['round_warnings']), **row)
 
 
 def _record_tooltip_arrival(bb: object, res: object) -> None:
@@ -184,12 +197,24 @@ def _record_tooltip_arrival(bb: object, res: object) -> None:
         })
 
 
+class SettleTooltipPosition(SettlePosition):
+    """Keep sampling on jitter timeout so the next image has a stable PLC pose."""
+
+    def _finish(self, res):
+        status = super()._finish(res)
+        bb = self._blackboard
+        if res.stable or not bb.read("tooltip_session", None):
+            return status
+        _note_tooltip_quality(self, bb, [f'实时坐标尚未稳定，继续采样（{format_settle_diagnostic(res.to_record())}）'])
+        return self.on_start()
+
+
 def finish_branch(ctx: FlowContext) -> TreeNode:
     """130 完成校验及保存；失败统一回 131。"""
     steps = [
         RecordTask(ctx),
         CheckSession(),
-        SettlePosition(
+        SettleTooltipPosition(
             ctx.board,
             ctx.config,
             ctx.events,
@@ -279,6 +304,7 @@ class RecordTask(Instant):
         session = self._blackboard.read("tooltip_session")
         if session:
             session["task_ids"].append(self._blackboard.read("task_id"))
+            session["round_warnings"] = []
 
 
 class ArchiveTips(Instant):
@@ -320,36 +346,29 @@ class CheckPosition(Instant):
         actual = bb.read("actual")
         expected = None if self.start else session["last_position"]
         tol = None if self.start else self.ctx.config.tool_calibration.position_tolerance_mm
-        ok = False
-        try:
-            settle = bb.read("actual_settle", None)
-            if self.start:
-                if settle is not None and not settle["stable"]:
-                    fail(f"对刀起点实时坐标未稳定（{format_settle_diagnostic(settle)}）")
-                session["station_origin"] = session["last_position"] = tuple(float(v) for v in actual)
-            elif settle is not None and not settle["stable"]:
-                fail(f"对刀到位后实时坐标未稳定（{format_settle_diagnostic(settle)}）")
-            _guard_tooltip_position(
-                actual,
-                self.ctx.config.tool_calibration,
-                f"对刀实时位置 Task_ID={bb.read('task_id')} 工具 {session['tool']}",
-                check_z=False,
-            )
-            ok = self.start or check_final_position(actual, expected, tol)[0]
-        finally:
-            self.ctx.events.emit("tooltip_position_check", task_id=bb.read("task_id"), tool=session["tool"],
-                                 actual=actual, expected=expected, tolerance_mm=tol, ok=ok)
+        if self.start:
+            session["station_origin"] = session["last_position"] = tuple(float(v) for v in actual)
+        _guard_tooltip_position(actual, self.ctx.config.tool_calibration,
+                                f"对刀实时位置 Task_ID={bb.read('task_id')} 工具 {session['tool']}",
+                                check_z=False)
+        ok, diffs = (True, None) if self.start else check_final_position(actual, expected, tol)
+        row = dict(task_id=bb.read("task_id"), actual=actual, expected=expected,
+                   tolerance_mm=tol, ok=ok, diffs=diffs)
+        session.setdefault('position_checks', []).append(row)
+        self.ctx.events.emit("tooltip_position_check", tool=session["tool"], **row)
+        if not ok:
+            _note_tooltip_quality(self.ctx, bb, [f'PLC 到位偏差 {max(diffs):.3f} mm 超过 {tol:g} mm'])
         if self.start:
             target = Mode.CALIBRATING_1 if session["tool"] == 1 else Mode.CALIBRATING_2
             change_mode(bb, self.ctx, target, self.name)
 
 
-def record_tip_attempt(ctx, bb, measurement, reason=None):
+def record_tip_attempt(ctx, bb, measurement, reason=None, ref_measurement=None):
     session = bb.read('tooltip_session')
     task = bb.read('task_id')
     attempts = session.setdefault('measurements', [])
     attempt = 1 + sum(row['task_id'] == task for row in attempts)
-    row = {'task_id': task, 'attempt': attempt, 'measurement': measurement, 'reason': reason}
+    row = {'task_id': task, 'attempt': attempt, 'measurement': measurement, 'ref_measurement': ref_measurement, 'reason': reason}
     attempts.append(row)
     ctx.events.emit('tooltip_measure', tool=session['tool'], **row)
 
@@ -373,7 +392,6 @@ class CaptureTipFrames(CallWorker):
         self._blackboard.write('error', None, self.name)
         self._blackboard.write('error_type', None, self.name)
         self._blackboard.write('error_diagnostic', None, self.name)
-        self._blackboard.write('tooltip_detection_rejected', False, self.name)
         status = super().on_start()
         if status == Status.FAILURE:
             record_tip_attempt(self.ctx, self._blackboard, None, self._blackboard.read('error'))
@@ -387,9 +405,6 @@ class CaptureTipFrames(CallWorker):
 
 
 def _require_tooltip_reference(bb):
-    ref_error = bb.read("tooltip_ref_error", None)
-    if ref_error:
-        fail(f"对刀标定尖不可识别：{ref_error}", "检查标定尖是否进入对刀相机视野及背光均匀性。")
     ref_points = bb.read("tooltip_ref_points", None)
     if not ref_points or any(ref_points.get(view) is None for view in ("front", "side")):
         fail("对刀标定尖不可识别：缺少双路标定尖坐标")
@@ -494,12 +509,13 @@ class DetectTips(Instant):
         cfg = self.ctx.config.tool_calibration
         try:
             _, measurement = measure_station_tip_frames(
-                images.frames, cfg.detection, cfg.frame_std_max_px, capture_times=images.capture_times)
+                images.frames, cfg.detection, cfg.frame_std_max_px, capture_times=images.capture_times,
+                use_all_detected=True)
             from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, station_ref_config
             _, ref_measurement = measure_ref_tip_frames(
                 images.frames,
                 station_ref_config(self.ctx.config),
-                std_max=cfg.frame_std_max_px,
+                std_max=cfg.frame_std_max_px, use_all_detected=True,
             )
         except Exception as exc:
             record_tip_attempt(self.ctx, bb, None, str(exc))
@@ -510,14 +526,15 @@ class DetectTips(Instant):
         finally:
             images.frames.clear()  # The worker retains its response. Keep only the representative images.
         ref_views = ref_measurement.get("views", {})
-        ref_points = {v: tuple(ref_views[v]["median_uv"]) for v in ("front", "side") if ref_views.get(v, {}).get("median_uv")} if not ref_measurement.get("rejected") else None
+        ref_points = {v: tuple(report['median_uv']) for v, report in ref_views.items()
+                      if report.get('median_uv') is not None}
         bb.write("tooltip_ref_points", ref_points, self.name)
-        bb.write("tooltip_ref_error", ref_measurement.get("reason") or None, self.name)
-        reason = measurement['reason']
-        record_tip_attempt(self.ctx, bb, measurement, reason or None)
+        warnings = [report['reason'] for report in (measurement, ref_measurement) if report.get('reason')]
+        record_tip_attempt(self.ctx, bb, measurement, '；'.join(warnings) or None, ref_measurement)
+        _note_tooltip_quality(self.ctx, bb, warnings)
         points, focus = {}, {}
         for view, report in measurement['views'].items():
-            points[view] = tuple(report['median_uv']) if report['accepted'] else None
+            points[view] = tuple(report['median_uv']) if report['median_uv'] is not None else None
             focus[view] = {'focused': report['accepted'], 'coarse': not report['accepted'],
                            'edge_width_px': report['median_edge_width_px'],
                            'width_px': report['median_width_px'],
@@ -539,11 +556,14 @@ class DetectTips(Instant):
                 radius_mm=visual['main_tol_mm'], threshold=cfg.detection[view]['threshold'],
                 hold=holds.get(view), ref_point=(ref_points or {}).get(view)) if archive else None
         bb.write("tooltip_points", points, self.name)
-        if reason:
-            self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=False,
-                                 reasons=[r for view in measurement['views'].values() for r in view['reasons']])
-            bb.write("tooltip_detection_rejected", True, self.name)
-            fail(reason, "检查背光与曝光，以及针尖是否在画面内。")
+        missing = []
+        for view, label in (('front', '正面'), ('side', '侧面')):
+            if points[view] is None:
+                missing.append(f'{label}相机无法识别针尖')
+            if view not in ref_points:
+                missing.append(f'{label}相机无法识别标定尖')
+        if missing:
+            fail('；'.join(missing), "检查背光与曝光，以及针尖是否在画面内。")
 
 
 class SolveTips(Instant):
@@ -567,6 +587,8 @@ class SolveTips(Instant):
                 diagnostic = {"no dark component": "图像中未找到暗色针尖区域",
                               "largest component is too small": "图像中的暗色针尖区域过小"}.get(f.get("diagnostic"), f.get("diagnostic") or "检测失败")
                 reasons.append(f"{camera}相机无法识别针尖：{diagnostic}")
+            if not f["focused"]:
+                reasons.append(f"{camera}相机不清晰")
             if f["coarse"]: reasons.append(f"{camera}相机 coarse 粗定位：{f.get('diagnostic') or '识别不准'}")
             if view.width_px is not None and f["width_px"] is not None and abs(f["width_px"] / view.width_px - 1) > .3:
                 reasons.append(f"{camera}相机针尖宽度超差")
@@ -588,40 +610,35 @@ class SolveTips(Instant):
             mm[view.name] = np.linalg.pinv(j) @ residuals[view.name]
         result = replace(result, delta_xyz=delta, residuals_uv=residuals, residuals_mm=mm)
         session = bb.read("tooltip_session")
-        aligned = is_aligned(result, cfg.tip_tolerance_mm)
-        extra_mm = 0.0
-        # 雅可比在基准附近测得。仅在远处自动分步接近时放宽一致性门限。
-        if not aligned and not is_aligned(result, cfg.max_step_mm) and not session.get("tip_clicks"):
-            extra_mm = cfg.consistency_relative_ratio * float(np.linalg.norm(delta))
-        residual_limit = max(cfg.max_residual_mm, cfg.max_residual_mm + extra_mm)
-        disagreement_limit = max(cfg.z_disagreement_mm, cfg.z_disagreement_mm + extra_mm)
+        residual_limit = cfg.max_residual_mm
+        disagreement_limit = cfg.z_disagreement_mm
         quality = check_quality(result, residual_limit, cfg.max_condition)
         disagreement = result.axis_disagreement.get("z", 0.0)
+        session['solve_diagnostics'] = dict(
+            residuals_mm=quality.residuals_mm, condition_number=result.condition_number,
+            z_estimates_mm=estimates, z_disagreement_mm=disagreement)
         self.ctx.events.emit("tooltip_detect", task_id=bb.read("task_id"), tool=session["tool"],
                              images=session["images"][-1],
                              pixels=points, focus=bb.read("tooltip_focus"), delta=delta.tolist(),
                              residuals_uv={k: v.tolist() for k, v in residuals.items()},
                              residuals_mm=quality.residuals_mm, condition_number=result.condition_number,
-                             z_disagreement_mm=disagreement)
+                             z_estimates_mm=estimates, z_disagreement_mm=disagreement)
         if not quality.ok or disagreement > disagreement_limit:
             logger.warning("对刀质量告警：残差=%s，条件数=%s，Z 分歧=%s",
                            quality.residuals_mm, quality.condition_number, disagreement)
             self.ctx.events.emit("tooltip_quality_warning", task_id=bb.read("task_id"),
                                  residuals_mm=quality.residuals_mm, condition_number=quality.condition_number,
                                  z_disagreement_mm=disagreement, quality_ok=quality.ok)
-        if cfg.quality_hard_fail:
-            for name, value in quality.residuals_mm.items():
-                if value > residual_limit:
-                    camera = {"front": "正面", "side": "侧面"}.get(name, name)
-                    reasons.append(f"{camera}相机投影残差 {value:.3f} mm 超过阈值 {residual_limit:.3f} mm")
-            if result.condition_number > cfg.max_condition:
-                reasons.append(f"条件数 {result.condition_number:.3f} 超过阈值 {cfg.max_condition:.3f}")
-            if disagreement > disagreement_limit:
-                reasons.append(f"两视图 Z 分歧 {disagreement:.3f} mm 超过阈值 {disagreement_limit:.3f} mm")
-        if aligned:
-            reasons.extend(f"{'正面' if v == 'front' else '侧面'}相机不清晰" for v in focus if not focus[v]["focused"])
+        for name, value in quality.residuals_mm.items():
+            if value > residual_limit:
+                camera = {"front": "正面", "side": "侧面"}.get(name, name)
+                reasons.append(f"{camera}相机投影残差 {value:.3f} mm 超过阈值 {residual_limit:.3f} mm")
+        if result.condition_number > cfg.max_condition:
+            reasons.append(f"条件数 {result.condition_number:.3f} 超过阈值 {cfg.max_condition:.3f}")
+        if disagreement > disagreement_limit:
+            reasons.append(f"两视图 Z 分歧 {disagreement:.3f} mm 超过阈值 {disagreement_limit:.3f} mm")
         self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=not reasons, reasons=reasons)
-        if reasons: fail("对刀不可靠：" + "；".join(reasons))
+        _note_tooltip_quality(self.ctx, bb, reasons)
         bb.write("tooltip_result", result, self.name)
 
 
@@ -637,91 +654,6 @@ def _click_process(connection, images, points, tool):
         connection.send(str(exc))
     finally:
         connection.close()
-
-
-class ReliableTips(TreeNode):
-    """不可靠时在独立进程显示窗口，tick 只轮询管道。"""
-    def __init__(self, ctx):
-        super().__init__(name="针尖可靠性和人工确认")
-        self.ctx = ctx
-        self.process = None
-
-    def on_start(self):
-        self.process = None
-        bb = self._blackboard
-        try:
-            detect = DetectTips(self.ctx); detect._blackboard = bb; detect.perform()
-            solve = SolveTips(self.ctx); solve._blackboard = bb; solve.perform()
-            return Status.SUCCESS
-        except Exception as exc:
-            bb.write("error", str(exc), self.name)
-            self.reason = str(exc)
-            focus = bb.read('tooltip_focus', {})
-            if any(item.get('method') == 'trident' and (item.get('coarse') or not item.get('focused')) for item in focus.values()):
-                return Status.FAILURE
-            if not isinstance(exc, GuardError) or self.ctx.config.tool_calibration.unreliable_action != "click":
-                return Status.FAILURE
-            parent, child = mp.get_context("spawn").Pipe(False)
-            self.connection = parent
-            self.process = mp.get_context("spawn").Process(target=_click_process, args=(child, bb.read("tooltip_images"), bb.read("tooltip_points"), bb.read("tooltip_session")["tool"]))
-            self.process.start(); child.close()
-            self.started = time.monotonic()
-            return Status.RUNNING
-
-    def on_halted(self):
-        if self.process is not None and self.process.is_alive():
-            self.process.terminate()
-            self.process.join(timeout=0.1)
-        if self.process is not None:
-            self.connection.close()
-
-    def on_running(self):
-        bb = self._blackboard
-        if self.connection.poll():
-            try: result = self.connection.recv()
-            except EOFError: result = _DISPLAY_ERROR
-            self.process.join(timeout=0)
-            self.connection.close()
-            if isinstance(result, dict) and (len(result) != 2 or any(r.point_uv is None for r in result.values())):
-                for view, r in result.items():
-                    auto = bb.read("tooltip_points")[view]
-                    correction = float(np.linalg.norm(np.asarray(r.point_uv) - auto)) if r.point_uv is not None and auto is not None else None
-                    info = dict(camera=view, tool=bb.read("tooltip_session")["tool"], auto_point=auto, manual_point=r.point_uv,
-                                correction_px=correction, correction_mm=correction * view_settings()['main_um_per_px' if view == 'front' else 'aux_um_per_px'] / 1000 if correction is not None else None,
-                                elapsed_s=r.elapsed_s, source=r.source)
-                    self.ctx.events.emit("tip_click", task_id=bb.read("task_id"), **info)
-                    bb.read("tooltip_session").setdefault("tip_clicks", []).append(info)
-            if not isinstance(result, dict) or len(result) != 2 or any(r.point_uv is None for r in result.values()):
-                bb.write("error", getattr(self, "reason", "") + "；人工点击取消或窗口失败：" + str(result), self.name)
-                return Status.FAILURE
-            points = bb.read("tooltip_points")
-            focus = bb.read("tooltip_focus")
-            session = bb.read("tooltip_session")
-            for view, r in result.items():
-                auto = points[view]
-                correction = float(np.linalg.norm(np.asarray(r.point_uv) - auto)) if auto is not None else None
-                info = dict(camera=view, tool=session["tool"], auto_point=auto, manual_point=r.point_uv,
-                            correction_px=correction, correction_mm=correction * view_settings()['main_um_per_px' if view == 'front' else 'aux_um_per_px'] / 1000 if correction is not None else None,
-                            elapsed_s=r.elapsed_s, source=r.source)
-                self.ctx.events.emit("tip_click", task_id=bb.read("task_id"), **info)
-                session.setdefault("tip_clicks", []).append(info)
-                points[view] = r.point_uv
-                focus[view].update(coarse=False, focused=True, width_px=None)
-            bb.write("tooltip_points", points, self.name)
-            bb.write("tooltip_focus", focus, self.name)
-            publish_tip_display(self.ctx, points, focus)
-            try:
-                solve = SolveTips(self.ctx); solve._blackboard = bb; solve.perform()
-                return Status.SUCCESS
-            except Exception as exc:
-                bb.write("error", str(exc), self.name); return Status.FAILURE
-        if time.monotonic() - self.started >= self.ctx.config.tool_calibration.click_timeout_s or not self.process.is_alive():
-            reason = "人工点击超时" if self.process.is_alive() else _DISPLAY_ERROR
-            if self.process.is_alive(): self.process.terminate()
-            self.process.join(timeout=0.1); self.connection.close()
-            bb.write("error", getattr(self, "reason", "") + "；" + reason, self.name)
-            return Status.FAILURE
-        return Status.RUNNING
 
 
 class PrepareCalibrationReply(Instant):
@@ -742,15 +674,7 @@ class PrepareCalibrationReply(Instant):
         session["final_edge_width_px"] = {v: focus[v]["edge_width_px"] for v in focus}
         if not focused:
             session["defocus_iterations"] = session.get("defocus_iterations", 0) + 1
-        session["defocus_hold_count"] = session.get("defocus_hold_count", 0) + 1 if aligned and not focused else 0
-        if aligned and not focused:
-            details = "；".join(f"{'正面' if v == 'front' else '侧面'}相机边缘宽度 {focus[v]['edge_width_px']} px，阈值 {focus[v]['max_edge_width_px']} px" for v in focus if not focus[v]["focused"])
-            logger.warning("对刀位置仍离焦：%s；检查对焦/针尖是否在景深内", details)
-            self.ctx.events.emit("tooltip_defocus_hold", task_id=bb.read("task_id"), tool=tool, focus=focus, count=session["defocus_hold_count"])
-            bb.write("tooltip_session", session, self.name)
-            if session["defocus_hold_count"] >= 3:
-                fail("针尖在对准位置仍不清晰，镜头焦点与基准位置不一致", "检查对焦/针尖是否在景深内。")
-        if aligned and focused:
+        if aligned:
             _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"), (0.0, 0.0, 0.0))
             session.update(ended=True, aligned_position=tuple(bb.read("actual")))
             func = 111 if tool == 1 else 121
@@ -824,7 +748,6 @@ class ConfirmCalibration(TreeNode):
     def on_start(self):
         self.process = None
         self.manual = False
-        self.reliability_reason = None
         bb = self._blackboard
         if bb.read('tooltip_session').get('measurement_exception'):
             return Status.FAILURE
@@ -833,6 +756,12 @@ class ConfirmCalibration(TreeNode):
                                  stage='探测' if bb.read('tooltip_session')['probing'] else '对准',
                                  pixels=bb.read('tooltip_points'), focus=bb.read('tooltip_focus'),
                                  images=bb.read('tooltip_session')['images'][-1], click=False)
+            from .tool_offset import reader
+            command = reader(self.ctx).poll({'tooltip_abort', 'tooltip_click'}, defer_unallowed=True)
+            if command:
+                if command[0] == 'tooltip_abort':
+                    fail('用户放弃')
+                return self.start_click()
             return self.prepare()
         except Exception as exc:
             self._blackboard.write('error', str(exc), self.name)
@@ -848,6 +777,7 @@ class ConfirmCalibration(TreeNode):
         self.ctx.events.emit('tooltip_state', phase=phase, message=message, tool=session['tool'], plc_tool_id=bb.read('plc_tool_id'),
                              camera_settings_warning=f'{warning}　{message}' if warning else None,
                              command_seq=reader(self.ctx).last_seq, rounds=session['rounds'],
+                             quality_warning='；'.join(session.get('round_warnings', [])),
                              jacobian_status=session.get('jacobian_status', '未测' if session['probing'] else '已存'),
                              jacobian_quality=session.get('jacobian_quality'),
                              jacobian_rejection=session.get('jacobian_rejection') if session['probing'] else None,
@@ -856,32 +786,45 @@ class ConfirmCalibration(TreeNode):
     def fit_probe(self):
         bb = self._blackboard; session = bb.read('tooltip_session'); baseline = bb.read('tooltip_baseline')
         samples = session['probe_samples'] + [{'actual': list(bb.read('actual')), 'points': dict(bb.read('tooltip_points'))}]
+        quality_path = Path(__file__).resolve().parents[3] / 'config' / 'tooltip_baseline.yaml'
+        quality_config = (yaml.safe_load(quality_path.read_text(encoding='utf-8')) or {}).get('quality', {})
+        max_fit_rms = float(quality_config.get('max_fit_rms_px', 2.0))
+        max_condition = self.ctx.config.tool_calibration.max_condition
+        warnings = []
         try:
-            quality_path = Path(__file__).resolve().parents[3] / 'config' / 'tooltip_baseline.yaml'
-            quality_config = (yaml.safe_load(quality_path.read_text(encoding='utf-8')) or {}).get('quality', {})
-            max_fit_rms = float(quality_config.get('max_fit_rms_px', 2.0))
-            if not math.isfinite(max_fit_rms) or max_fit_rms <= 0:
-                raise ValueError('拟合残差阈值无效')
             x = np.asarray([s['actual'] for s in samples], dtype=float)
             x -= x.mean(axis=0)
-            views = []; rms = {}
+            views, rms = [], {}
             for view in baseline.views:
                 y = np.asarray([s['points'][view.name] for s in samples], dtype=float)
                 y -= y.mean(axis=0)
                 fit = fit_view_jacobian(list(zip(x, y)))
-                if fit.rms_px > max_fit_rms or fit.condition_number > self.ctx.config.tool_calibration.max_condition:
-                    raise ValueError('拟合残差或位移矩阵条件数超限')
+                if fit.rms_px > max_fit_rms or fit.condition_number > max_condition:
+                    warnings.append(f'{view.name} 探测拟合残差 {fit.rms_px:.3f} px，位移矩阵条件数 {fit.condition_number:.3f}，超过阈值')
                 rms[view.name] = float(fit.rms_px)
                 views.append(replace(view, jacobian=fit.jacobian.tolist()))
             quality = _station_jacobian_quality(views)
-            if not quality['passed']:
-                raise ValueError(quality['reason'])
-            if quality['condition_number'] > self.ctx.config.tool_calibration.max_condition:
-                raise ValueError('联合雅可比条件数超限')
-            quality['rms_px'] = rms
-            measured = replace(baseline, views=tuple(views), jacobian_pending=False,
-                               jacobian_measured_at=self.ctx.events.clock().isoformat(),
-                               jacobian_session=str(session['task_ids'][0]), jacobian_quality=quality)
+            if quality['reason']:
+                warnings.append(quality['reason'])
+            condition = quality['condition_number']
+            if condition is not None and condition > max_condition:
+                warnings.append(f'联合雅可比条件数 {condition:.3f} 超过 {max_condition:g}')
+            # A fit must provide both lateral/Z projections for the collision guard
+            # and three independent axes for the correction solver.
+            if condition is None or np.linalg.matrix_rank(np.vstack([view.jacobian for view in views])) < 3:
+                raise ValueError('缺少可观测的三轴雅可比')
+        except (GuardError, ValueError, np.linalg.LinAlgError) as exc:
+            _note_tooltip_quality(self.ctx, bb, [*warnings, f'本组探测无法求解，自动重新探测：{exc}'])
+            session['probe_samples'] = []
+            return
+
+        quality.update(rms_px=rms, passed=not warnings, reason='；'.join(warnings))
+        _note_tooltip_quality(self.ctx, bb, warnings)
+        measured = replace(baseline, views=tuple(views), jacobian_pending=False,
+                           jacobian_measured_at=self.ctx.events.clock().isoformat(),
+                           jacobian_session=str(session['task_ids'][0]), jacobian_quality=quality)
+        status = '本次测得'
+        if quality['passed']:
             from nest_clear.baseline.session import baseline_mapping
             from nest_clear.tooloffset.store import save_mapping
             mapping = baseline_mapping(measured)
@@ -890,29 +833,23 @@ class ConfirmCalibration(TreeNode):
             if 'camera_settings' in stored:
                 mapping['camera_settings'] = stored['camera_settings']
             save_mapping(path, mapping, f"tool{session['tool']}_baseline")
-            bb.write('tooltip_baseline', measured, self.name)
-            session.update(probing=False, probe_samples=samples, jacobian_status='本次测得', jacobian_quality=quality)
-            self.ctx.events.emit('tooltip_jacobian', tool=session['tool'], quality=session['jacobian_quality'], samples=samples)
-        except (GuardError, ValueError, np.linalg.LinAlgError) as exc:
-            fail('雅可比测量质量不合格：检查针尖识别/对焦', str(exc))
+        else:
+            status = '本次测得（仅用于本次对刀）'
+        bb.write('tooltip_baseline', measured, self.name)
+        session.update(probing=False, probe_samples=samples, jacobian_status=status, jacobian_quality=quality)
+        self.ctx.events.emit('tooltip_jacobian', tool=session['tool'], quality=quality, samples=samples)
 
     def prepare(self):
         bb = self._blackboard; session = bb.read('tooltip_session'); cfg = self.ctx.config.tool_calibration
         points = bb.read('tooltip_points')
         if any(points[v] is None for v in ('front', 'side')):
-            reason = bb.read('error')
-            return self.wait_for_reliable_tips(
-                diagnostic(reason)['what'] if reason else '相机无法识别针尖：检查针尖识别/对焦'
-            )
+            fail('相机无法识别针尖')
         _require_tooltip_reference(bb)
-        if session['probing']:
-            focus = bb.read('tooltip_focus')
-            if any(focus[v]['coarse'] or not focus[v]['focused'] for v in ('front', 'side')):
-                return self.wait_for_reliable_tips('探测识别不可靠')
         if session['probing'] and len(session['probe_samples']) == 4:
             self.fit_probe()
         baseline = bb.read('tooltip_baseline'); actual = np.asarray(bb.read('actual'), dtype=float)
         where = f"对刀工具 {session['tool']}"
+        _guard_tooltip_position(actual, cfg, where)
         self.take_probe_sample = session['probing']
         self.fine_alignment = False
         if session['probing']:
@@ -942,10 +879,7 @@ class ConfirmCalibration(TreeNode):
             stage = '探测'
         else:
             solve = SolveTips(self.ctx); solve._blackboard = bb
-            try:
-                solve.perform()
-            except GuardError as exc:
-                return self.wait_for_reliable_tips(exc.what)
+            solve.perform()
             result = bb.read('tooltip_result')
             aligned = is_aligned(result, cfg.tip_tolerance_mm)
             if not aligned:
@@ -959,7 +893,7 @@ class ConfirmCalibration(TreeNode):
             _check_move_budget(session, cfg)
         _guard_tooltip_position(target, cfg, where)
         _check_tooltip_collision(self.ctx, bb, points, delta)
-        self.aligned, self.too_large, self.target, self.delta, self.stage = aligned, False, target, delta, stage
+        self.aligned, self.target, self.delta, self.stage = aligned, target, delta, stage
         self.sample = {'actual': actual.tolist(), 'points': {k: list(v) for k, v in points.items()}}
         visual = view_settings()
         deviations = {v.name: ((np.asarray(points[v.name]) - v.target_uv) * visual['main_um_per_px' if v.name == 'front' else 'aux_um_per_px'] / 1000).tolist() for v in baseline.views}
@@ -968,11 +902,17 @@ class ConfirmCalibration(TreeNode):
         auto_confirmed = aligned and not used_click
         session['pending'] = {'stage': stage, 'pixels': self.sample['points'], 'deviation_mm': deviations,
                               'delta': delta.tolist(), 'target': target.tolist(), 'cumulative': (target-baseline.p0).tolist(),
-                              'click': self.manual, 'automatic': auto_move, 'images': session['images'][-1]}
+                              'click': self.manual, 'automatic': auto_move, 'images': session['images'][-1],
+                              'warnings': list(session.get('round_warnings', []))}
+        if not session['probing']:
+            session['pending'].update(session['solve_diagnostics'])
         if auto_move or auto_confirmed:
             from .tool_offset import reader
-            if reader(self.ctx).poll({'tooltip_abort'}, defer_unallowed=True):
-                fail('用户放弃')
+            command = reader(self.ctx).poll({'tooltip_abort', 'tooltip_click'}, defer_unallowed=True)
+            if command:
+                if command[0] == 'tooltip_abort':
+                    fail('用户放弃')
+                return self.start_click()
             return self.complete_step(auto_confirmed=auto_confirmed)
         save_session_record(self.ctx, session, '进行中')
         phase = 'in_range' if aligned else 'probe' if session['probing'] else 'confirm_move'
@@ -980,11 +920,17 @@ class ConfirmCalibration(TreeNode):
                      delta=delta.tolist(), target=target.tolist(), cumulative=(target - baseline.p0).tolist(), click=self.manual)
         return Status.RUNNING
 
-    def wait_for_reliable_tips(self, reason):
-        self.aligned = False
-        self.too_large = True
-        self.reliability_reason = reason
-        self.publish('limit', reason + '，请手动点击或放弃')
+    def start_click(self):
+        bb = self._blackboard
+        context = mp.get_context('spawn')
+        parent, child = context.Pipe(False)
+        self.connection = parent
+        self.process = context.Process(target=_click_process, args=(
+            child, bb.read('tooltip_images'), bb.read('tooltip_points'), bb.read('tooltip_session')['tool']))
+        self.process.start()
+        child.close()
+        self.click_started = time.monotonic()
+        self.publish('clicking', '请依次点选两台相机的针尖')
         return Status.RUNNING
 
     def complete_step(self, *, auto_confirmed=False):
@@ -1033,13 +979,23 @@ class ConfirmCalibration(TreeNode):
         bb = self._blackboard; session = bb.read('tooltip_session')
         try:
             if self.process is not None:
-                if not self.connection.poll():
-                    if self.process.is_alive(): return Status.RUNNING
-                    fail('人工点击窗口失败')
-                result = self.connection.recv(); self.process.join(timeout=.1); self.connection.close(); self.process = None
-                if not isinstance(result, dict) or len(result) != 2 or any(r.point_uv is None for r in result.values()):
-                    self.publish('click_failed', '人工点击取消，请重试或放弃')
+                if self.connection.poll():
+                    try:
+                        result = self.connection.recv()
+                    except EOFError:
+                        result = _DISPLAY_ERROR
+                elif self.process.is_alive() and time.monotonic() - self.click_started < self.ctx.config.tool_calibration.click_timeout_s:
                     return Status.RUNNING
+                else:
+                    result = '人工点击超时' if self.process.is_alive() else _DISPLAY_ERROR
+                    if self.process.is_alive():
+                        self.process.terminate()
+                self.process.join(timeout=.1)
+                self.connection.close()
+                self.process = None
+                if not isinstance(result, dict) or len(result) != 2 or any(r.point_uv is None for r in result.values()):
+                    _note_tooltip_quality(self.ctx, bb, [f'人工点击未完成：{result}'])
+                    return self.prepare()
                 points = bb.read('tooltip_points'); focus = bb.read('tooltip_focus')
                 for view, r in result.items():
                     correction = float(np.linalg.norm(np.asarray(r.point_uv) - points[view])) if points[view] is not None else None
@@ -1064,29 +1020,16 @@ class ConfirmCalibration(TreeNode):
                 self.manual = True
                 return self.prepare()
             from .tool_offset import reader
-            allowed = {'tooltip_abort'}
-            if self.too_large:
-                allowed.add('tooltip_click')
-            else:
-                allowed.add('tooltip_confirm_result' if self.aligned else 'tooltip_confirm_move')
+            allowed = {'tooltip_abort', 'tooltip_click',
+                       'tooltip_confirm_result' if self.aligned else 'tooltip_confirm_move'}
             command = reader(self.ctx).poll(allowed)
-            if not command: return Status.RUNNING
+            if not command:
+                return Status.RUNNING
             name, _ = command
             if name == 'tooltip_abort':
-                reason = f"{self.reliability_reason}；用户放弃" if self.too_large else "用户放弃"
-                fail(reason)
+                fail('用户放弃')
             if name == 'tooltip_click':
-                focus = bb.read('tooltip_focus')
-                invalid = [f for f in focus.values() if f.get('method') == 'trident' and (
-                    '工具在动或画面畸变' in (f.get('diagnostic') or '') or
-                    '标准差' in (f.get('diagnostic') or '')
-                )]
-                if invalid:
-                    self.publish('limit', '识别不可靠：' + '；'.join(f.get('diagnostic') or '识别不准' for f in invalid))
-                    return Status.RUNNING
-                parent, child = mp.get_context('spawn').Pipe(False); self.connection = parent
-                self.process = mp.get_context('spawn').Process(target=_click_process, args=(child, bb.read('tooltip_images'), bb.read('tooltip_points'), session['tool']))
-                self.process.start(); child.close(); self.publish('clicking', '请依次点选两台相机的针尖'); return Status.RUNNING
+                return self.start_click()
             return self.complete_step()
         except Exception as exc:
             bb.write('error', str(exc), self.name)
@@ -1108,7 +1051,7 @@ def calibration_branch(ctx: FlowContext, start: bool) -> TreeNode:
     else:
         steps.append(RecordTask(ctx))
     steps.extend([
-        SettlePosition(
+        SettleTooltipPosition(
             ctx.board,
             ctx.config,
             ctx.events,
@@ -1118,11 +1061,8 @@ def calibration_branch(ctx: FlowContext, start: bool) -> TreeNode:
             on_settled=_record_tooltip_arrival,
         ),
         CheckPosition(ctx, start),
-        Fallback([
-            Sequence([CaptureTipFrames(ctx), ArchiveTips(ctx), DetectTips(ctx)],
-                     name="采集并检查对刀五帧").retry(3),
-            Predicate("识别失败后允许人工点选", lambda bb: bb.read("tooltip_detection_rejected", False)),
-        ], name="获得自动识别或尝试人工点选"),
+        Sequence([CaptureTipFrames(ctx), ArchiveTips(ctx), DetectTips(ctx)],
+                 name="采集并检查对刀五帧").retry(3),
         ConfirmCalibration(ctx),
     ])
     return Fallback([Sequence(steps, name="对刀迭代"), CalibrationFailed(ctx)], name="对刀业务或 131")

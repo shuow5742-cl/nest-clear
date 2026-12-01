@@ -3541,10 +3541,11 @@ class App:
         warning = data.get('camera_settings_warning')
         completed = phase == 'done' or (phase == 'wait130' and data.get('auto_confirmed'))
         self.tip_message.config(text=getattr(self, 'tip_command_message', '') or ('上一条命令处理中' if self.tip_pending else warning or data.get('message')) or '等待 PLC 100/110', fg=COLORS['red'] if getattr(self, 'tip_command_message', '') else COLORS['yellow'] if warning else COLORS['red'] if phase in ('limit','fail') else COLORS['green'] if completed else INK)
+        quality_warning = data.get('quality_warning')
         for name, button in self.tip_buttons.items():
             enabled = (name == 'tooltip_confirm_move' and phase in ('probe','confirm_move')
                        or name == 'tooltip_confirm_result' and phase == 'in_range'
-                       or name == 'tooltip_click' and phase in ('limit','click_failed')
+                       or name == 'tooltip_click' and phase in ('starting','wait_plc','probe','confirm_move','in_range','limit','click_failed')
                        or name == 'tooltip_abort' and phase in ('probe','confirm_move','in_range','limit','click_failed'))
             button.config(state='normal' if enabled and not self.tip_pending else 'disabled')
         rounds = data.get('rounds') or []
@@ -3563,7 +3564,8 @@ class App:
             f"雅可比：{jacobian_text}\n"
             f"旧补偿：{xyz(data.get('old_compensation'), True)} mm\n"
             f"新补偿：{xyz(data.get('new_compensation'), True)} mm\n"
-            f"补偿差值：{xyz(data.get('compensation_difference'), True)} mm")
+            f"补偿差值：{xyz(data.get('compensation_difference'), True)} mm"
+            + (f"\n质量提示：{quality_warning}" if quality_warning else ""))
 
 
     def draw_plan(self, points, count, origin_z=None):

@@ -50,7 +50,7 @@ def test_jitter(tmp_path, capsys):
     assert 'std=' in text and '0.03mm 阈值稳' in text
 
 
-def test_defocus_hold_and_clear_alignment(monkeypatch):
+def test_defocus_does_not_block_alignment(monkeypatch):
     from types import SimpleNamespace
     from nest_clear.flow.calibration import PrepareCalibrationReply
     from test_hair_integration import Board, Events
@@ -69,14 +69,8 @@ def test_defocus_hold_and_clear_alignment(monkeypatch):
                   tooltip_ref_points={'front': (320, 400), 'side': (320, 400)})
     node._blackboard = board
     node.perform()
-    assert board.read('reply_func') == 100
-    node.perform()
-    assert board.read('reply_func') == 100
-    with pytest.raises(GuardError, match='镜头焦点与基准位置不一致'):
-        node.perform()
-    focus['front']['focused'] = True
-    node.perform()
     assert board.read('reply_func') == 111
+    assert board.read('tooltip_session')['defocus_iterations'] == 1
 
 
 def test_old_detection_config(tmp_path):
@@ -150,7 +144,8 @@ def test_detect_records_actual_focus_threshold(configured):
                   tooltip_session={'tool': 1, 'images': [{'overlay': {}, 'raw': {}, 'iteration': 0}]},
                   tooltip_baseline=SimpleNamespace(views=views), task_id=1)
     node._blackboard = board
-    node.perform()
+    with pytest.raises(GuardError, match='无法识别标定尖'):
+        node.perform()
     for view in ('front', 'side'):
         actual = SilhouetteTipDetector(**{k: v for k, v in config.tool_calibration.detection[view].items() if k in ('direction', 'threshold', 'min_area', 'probe_offset_px', 'max_edge_width_px')}).max_edge_width_px
         assert board.read('tooltip_focus')[view]['max_edge_width_px'] == actual

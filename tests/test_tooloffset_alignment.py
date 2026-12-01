@@ -662,7 +662,7 @@ def test_gap_resolvable_false_rejected_in_tooloffset_and_tooltip_change(tmp_path
     assert dual["ok"] is False
     assert "相连" in dual["reason"]
 
-    # 1) 换针对刀（40905=2）：DetectTips 记录 tooltip_ref_error -> 防撞检查触发 CalibrationFailed -> 回 131
+    # 1) 换针对刀（40905=2）：DetectTips 记录缺失标定尖并触发 CalibrationFailed -> 回 131
     cfg = load_config("config/nest_clear.yaml")
     for settings in cfg.tool_calibration.detection.values():
         settings["method"] = "silhouette"
@@ -688,13 +688,12 @@ def test_gap_resolvable_false_rejected_in_tooloffset_and_tooltip_change(tmp_path
     ctx = SimpleNamespace(config=cfg, events=Events(tmp_path))
     det_node = DetectTips(ctx)
     det_node._blackboard = bb
-    det_node.on_start()
-    assert bb.read("tooltip_ref_points") is None
-    assert "相连" in bb.read("tooltip_ref_error")
+    assert det_node.on_start() == Status.FAILURE
+    assert bb.read("tooltip_ref_points") == {}
+    assert "相连" in bb.read("tooltip_session")["measurements"][-1]["ref_measurement"]["reason"]
 
     with pytest.raises(Exception, match="对刀标定尖不可识别"):
         _check_tooltip_collision(ctx, bb, {"front": (252.0, 200.0), "side": (252.0, 200.0)})
-    bb.write("error", "对刀标定尖不可识别：针尖与锥影像相连", "test")
     fail_node = CalibrationFailed(ctx)
     fail_node._blackboard = bb
     fail_node.perform()

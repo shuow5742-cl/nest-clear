@@ -112,20 +112,12 @@ def test_baseline_version_warning_agrees_in_both_hosts(tmp_path, version):
         host.close()
 
 
-@pytest.mark.parametrize(('reply', 'groups'), [(131, 3), (111, 3), (999, 1)])
-def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
+@pytest.mark.parametrize(('reply', 'groups', 'missing_tip'), [
+    (131, 3, 'tool'), (131, 3, 'reference'), (111, 3, 'tool'), (999, 1, None),
+])
+def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups, missing_tip):
     config = app_config(tmp_path)
     seed_baseline(config)  # A missing detector version must not block acquisition.
-    from nest_clear.flow.calibration import ConfirmCalibration
-    from nest_clear.tooloffset.commands import send
-    publish = ConfirmCalibration.publish
-
-    def abort_on_limit(node, phase, message, **fields):
-        publish(node, phase, message, **fields)
-        if phase == "limit":
-            send(node.ctx.events.directory, "tooltip_abort")
-
-    monkeypatch.setattr(ConfirmCalibration, "publish", abort_on_limit)
     board = WorldBoard()
     clock = BTClock(board)
     contract = load_contract('config/plc_contract.yaml')
@@ -153,12 +145,16 @@ def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
     frame = scene()
     cv2.fillPoly(frame, [np.array([[294, 550], [306, 550], [343, 599], [257, 599]], dtype=np.int32)], 25)
     blank = np.full_like(frame, 255)
+    no_ref = frame.copy()
+    no_ref[550:] = 255
     reads = {'front': [], 'side': []}
 
     def front():
         reads['front'].append(time.monotonic())
         reject = reply == 131 or (reply == 111 and len(reads['front']) <= 10)
-        return blank if reject and len(reads['front']) % 5 in (2, 3, 4) else frame
+        if reject:
+            return no_ref if missing_tip == 'reference' else blank
+        return frame
 
     def side():
         reads['side'].append(time.monotonic())
@@ -194,7 +190,11 @@ def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
             assert attempts[0]['reason'] == '测试检测器异常'
         else:
             rejected = attempts if reply == 131 else attempts[:-1]
-            assert all('正面第 3 帧无法识别针尖' in a['reason'] for a in rejected)
+            reason = '正面标定尖' if missing_tip == 'reference' else '正面第 3 帧无法识别针尖'
+            assert all(reason in a['reason'] for a in rejected)
+            if reply == 131:
+                expected_tip = '标定尖' if missing_tip == 'reference' else '针尖'
+                assert f'无法识别{expected_tip}' in record['reason']
             assert all(len(a['measurement']['views']['side']['frames']) == 5 for a in attempts)
         assert BASELINE_DETECTOR_WARNING in record['baseline_warning']
     finally:

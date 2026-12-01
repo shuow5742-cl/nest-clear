@@ -412,7 +412,7 @@ class RefTipSideDetector:
         )
 
 
-def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | RefConeConfig | dict | None, *, std_max: float | None = 0.3) -> tuple[dict, dict]:
+def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | RefConeConfig | dict | None, *, std_max: float | None = 0.3, use_all_detected: bool = False) -> tuple[dict, dict]:
     """对正面与侧面各 5 帧图像做标定尖检测、质量门限及中位数汇总。"""
     if isinstance(config, RefConeConfig):
         config = RefTipSideConfig(ref_cone=config)
@@ -426,12 +426,14 @@ def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | RefConeConfi
             results.append(res)
             if idx == 1:
                 representatives[camera] = res
-            reason = "" if res.point_uv is not None and res.focused else (res.diagnostic or "标定尖未识别")
+            point = res.point_uv
+            identified_point = point is not None and np.all(np.isfinite(point)) and res.gap_resolvable is not False
+            reason = "" if identified_point and res.focused else (res.diagnostic or "标定尖未识别")
             if reason:
                 view_reasons.append(f"{label}标定尖第 {idx} 帧{reason}")
             records.append({
                 "index": idx,
-                "uv": list(map(float, res.point_uv)) if res.point_uv is not None else None,
+                "uv": list(map(float, point)) if identified_point else None,
                 "quality": res.quality,
                 "focused": res.focused,
                 "edge_rms_px": res.edge_rms_px,
@@ -443,28 +445,31 @@ def measure_ref_tip_frames(frames: dict, config: RefTipSideConfig | RefConeConfi
                 "reason": reason,
             })
         std = median = None
-        valid = [row for row in records if not row["reason"] and row["gap_resolvable"] is not False]
+        valid = [row for row in records if row["uv"] is not None and not row["reason"]]
+        identified = [row for row in records if row["uv"] is not None]
+        usable = identified if use_all_detected else valid
         minimum = len(records) // 2 + 1
         if len(records) != FRAME_COUNT:
             view_reasons.append(f"{label}标定尖应采集 {FRAME_COUNT} 帧，实际 {len(records)} 帧")
-        elif len(valid) >= minimum:
-            view_reasons.clear()
-            pts = np.asarray([row["uv"] for row in valid], dtype=float)
+        if len(valid) < minimum:
+            view_reasons.append(f"{label}标定尖识别成功 {len(valid)}/{len(records)} 帧，要求至少 {minimum} 帧")
+        if (len(valid) >= minimum and len(records) == FRAME_COUNT) or (use_all_detected and usable):
+            if not use_all_detected:
+                view_reasons.clear()
+            pts = np.asarray([row["uv"] for row in usable], dtype=float)
             std = np.std(pts, axis=0).tolist()
             median = np.median(pts, axis=0).tolist()
             for axis_name, spread in zip(("u", "v"), std):
                 if std_max is not None and spread > std_max:
                     view_reasons.append(f"{label}标定尖五帧 {axis_name} 标准差 {spread:.3f} > {std_max:g} px")
-            rep = min(valid, key=lambda row: math.dist(row["uv"], median))
+            rep = min(usable, key=lambda row: math.dist(row["uv"], median))
             representatives[camera] = results[rep["index"] - 1]
-        else:
-            view_reasons.append(f"{label}标定尖识别成功 {len(valid)}/{len(records)} 帧，要求至少 {minimum} 帧")
         reasons.extend(view_reasons)
         views[camera] = {
             "frames": records,
             "std_uv": std,
             "median_uv": median,
-            "identified_frames": len(valid),
+            "identified_frames": len(usable),
             "accepted": not view_reasons,
             "reasons": view_reasons,
         }
