@@ -12,8 +12,8 @@ MUTED = (109, 92, 76)
 GRID = (230, 224, 218)
 RED = (55, 51, 183)
 GREEN = (86, 118, 0)
-COARSE = ((161, 89, 35), (24, 100, 167))
-FINE = ((196, 132, 0), (139, 55, 158))
+TEN = (192, 91, 27)
+ERF = (86, 130, 163)
 GAP = (116, 79, 23)
 VIEW_COLORS = (GREEN, (165, 62, 135))
 
@@ -74,7 +74,7 @@ class _Axes:
         return '< ' if z < lo else '> ' if z > hi else ''
 
 
-def _focus_panel(image, labels, coarse, fine, peak, coarse_peak, failure, cfg):
+def _focus_panel(image, labels, passes, peak, fit, uncertainty, failure, cfg):
     labels.append(((42, 26), '锥尖清晰度曲线', 'Cone focus curve', INK, 35))
     if failure:
         cn_lines = wrap(f'失败 · {failure}', width=60 if failure.isascii() else 31, max_lines=3, placeholder='…')
@@ -84,46 +84,58 @@ def _focus_panel(image, labels, coarse, fine, peak, coarse_peak, failure, cfg):
             fallback = en_lines[index] if index < len(en_lines) else ''
             labels.append(((42, 78 + 29 * index), line, fallback, RED, 23))
     elif peak is not None:
-        labels.append(((42, 78), f'成功  Z = {peak:.4f} mm', f'Success  Z = {peak:.4f} mm', GREEN, 24))
+        value = f'{peak:.4f}' if uncertainty is None else f'{peak:.4f} ± {uncertainty:.4f}'
+        labels.append(((42, 78), f'成功  Z = {value} mm', f'Success  Z = {value} mm', GREEN, 24))
     else:
         labels.append(((42, 78), '扫描中', 'Scanning', MUTED, 24))
 
-    zs = [row['z_actual'] for row in (*coarse, *fine) if np.isfinite(row['z_actual'])]
-    fitted_z = peak if peak is not None else coarse_peak
+    rows = [row for _, _, phase_rows in passes for row in phase_rows]
+    zs = [row['z_actual'] for row in rows if np.isfinite(row['z_actual'])]
+    fitted_z = peak if peak is not None else (fit or {}).get('z_peak')
     if fitted_z is not None:
         zs.append(fitted_z)
     xlim = _span(zs, min_width=0.12) if zs else (cfg.z_min_mm, cfg.z_max_mm)
-    axes = _Axes(image, 100, xlim, (0, 1))
+
+    def points(phase_rows, key):
+        return [(row['z_actual'], row[key]) for row in phase_rows
+                if np.isfinite(row['z_actual']) and row.get(key) is not None and np.isfinite(row[key])]
+
+    values = [value for _, value in points(rows, 'tenengrad')]
+    if fit is not None:
+        fit_z = np.linspace(*fit['scan_z_bounds_mm'], 120)
+        fit_x = (fit_z - fit['z_center_mm']) / fit['z_scale_mm']
+        fit_y = np.polynomial.polynomial.polyval(fit_x, fit['coefficients'])
+        values.extend(fit_y.tolist())
+    ylim = _span(values, min_width=0.02) if values else (0, 1)
+    axes = _Axes(image, 100, xlim, ylim)
     if fitted_z is not None:
         axes.vertical(fitted_z, GREEN)
-        label = 'Fit Z' if peak is not None else 'Coarse fit Z'
-        _text(image, f'{label} = {fitted_z:.4f} mm', 420, 177, GREEN, align='center')
 
     for z, key, x, align in ((cfg.z_min_mm, 'Min', 100, 'left'), (cfg.z_max_mm, 'Max', 740, 'right')):
         arrow = axes.vertical(z, RED, limit=True)
         _text(image, f'{arrow}{key} {z:g} mm', x, 177, RED, align=align)
 
-    for index, key in enumerate(('tenengrad', 'erf_width_px')):
-        # 同一指标的粗细两轮共用量程。
-        series = [sorted((row['z_actual'], row[key]) for row in rows
-                         if np.isfinite(row['z_actual']) and row.get(key) is not None and np.isfinite(row[key]))
-                  for rows in (coarse, fine)]
-        values = [value for points in series for _, value in points]
-        lo, hi = (min(values), max(values)) if values else (0, 1)
-        for points, colors, marker in zip(series, (COARSE, FINE), (cv2.MARKER_CROSS, cv2.MARKER_DIAMOND)):
-            pixels = [axes.point(z, (value - lo) / (hi - lo) if hi > lo else 0.5) for z, value in points]
-            if len(pixels) > 1:
-                cv2.polylines(image, [np.array(pixels, dtype=np.int32)], False, colors[index], 2, cv2.LINE_AA)
-            for point in pixels:
-                cv2.drawMarker(image, point, colors[index], marker, 11, 2, cv2.LINE_AA)
+    widths = [value for _, value in points(rows, 'erf_width_px')]
+    if widths:
+        lo, hi = _span(widths, min_width=0.01)
+        for _, marker, phase_rows in passes:
+            for z, width in points(phase_rows, 'erf_width_px'):
+                y = ylim[0] + (width - lo) * (ylim[1] - ylim[0]) / (hi - lo)
+                cv2.drawMarker(image, axes.point(z, y), ERF, marker, 8, 1, cv2.LINE_AA)
+
+    if fit is not None:
+        pixels = [axes.point(z, y) for z, y in zip(fit_z, fit_y)]
+        cv2.polylines(image, [np.array(pixels, dtype=np.int32)], False, TEN, 2, cv2.LINE_AA)
+    for _, marker, phase_rows in passes:
+        for z, value in points(phase_rows, 'tenengrad'):
+            cv2.drawMarker(image, axes.point(z, value), TEN, marker, 11, 2, cv2.LINE_AA)
 
     labels.append(((337, 483), '实到 Z (mm)', 'Actual Z (mm)', INK, 22))
-    for y, name, colors, marker in ((535, 'Coarse', COARSE, cv2.MARKER_CROSS),
-                                     (567, 'Fine', FINE, cv2.MARKER_DIAMOND)):
-        _text(image, name, 100, y, INK)
-        for x, name, color in zip((234, 484), ('Tenengrad (0-1)', 'ERF width (0-1)'), colors):
-            cv2.drawMarker(image, (x, y - 6), color, marker, 13, 2, cv2.LINE_AA)
-            _text(image, name, x + 16, y, color)
+    labels.append(((344, 515), 'ERF 宽度（缩放，仅参考）', 'ERF width (scaled, reference)', ERF, 21))
+    _text(image, 'Tenengrad / fit', 100, 535, TEN)
+    for x, (name, marker, _) in zip((100, 315, 530), passes):
+        cv2.drawMarker(image, (x, 561), TEN, marker, 13, 2, cv2.LINE_AA)
+        _text(image, name, x + 16, 567, INK)
 
 
 def _approach_panel(image, labels, stops, fit, failure):
@@ -177,8 +189,8 @@ def _approach_panel(image, labels, stops, fit, failure):
     ])
 
 
-def render_cone_depth_plot(coarse_rows=(), fine_rows=(), *, config=None, focus_z=None,
-                           coarse_peak=None, focus_failure=None, approach_stops=(),
+def render_cone_depth_plot(*, search_rows=(), medium_rows=(), fine_rows=(), config=None, focus_z=None,
+                           tenengrad_fit=None, focus_uncertainty=None, focus_failure=None, approach_stops=(),
                            approach_fit=None, approach_failure=None) -> np.ndarray:
     """将实际采样和已有拟合结果绘成 1600×600 的 BGR 图。"""
     cfg = ConeDepthConfig.from_mapping(config)
@@ -186,6 +198,11 @@ def render_cone_depth_plot(coarse_rows=(), fine_rows=(), *, config=None, focus_z
     for x in (16, 806):
         cv2.rectangle(image, (x, 14), (x + 778, 585), (255, 255, 255), -1)
     labels = []
-    _focus_panel(image, labels, coarse_rows, fine_rows, focus_z, coarse_peak, focus_failure, cfg)
+    passes = (
+        ('Search', cv2.MARKER_CROSS, search_rows),
+        ('Medium', cv2.MARKER_TRIANGLE_UP, medium_rows),
+        ('Fine', cv2.MARKER_DIAMOND, fine_rows),
+    )
+    _focus_panel(image, labels, passes, focus_z, tenengrad_fit, focus_uncertainty, focus_failure, cfg)
     _approach_panel(image, labels, approach_stops, approach_fit, approach_failure)
     return _draw_labels(image, labels)

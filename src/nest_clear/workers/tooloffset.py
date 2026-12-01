@@ -486,7 +486,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
 
         ctx = payload['context']
         session = payload['session']
-        pass_name = str(payload.get('pass_name') or 'coarse')
+        pass_name = str(payload.get('pass_name') or 'search')
         step_idx = int(payload['step_index'])
         center_uv = tuple(float(v) for v in payload['center_uv'])
         z_actual = float(payload['z_actual'])

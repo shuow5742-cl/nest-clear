@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from nest_clear.tooloffset.cone_depth import fit_contact_z
+from nest_clear.tooloffset.cone_depth import fit_contact_z, fit_tenengrad_peak
 from nest_clear.tooloffset.cone_depth_plot import render_cone_depth_plot
 
 
@@ -29,14 +29,15 @@ def sample_data():
     return scan(np.linspace(-21, -15, 31)), scan(np.linspace(-18.85, -17.85, 21)), stops
 
 
-@pytest.mark.parametrize('state', ['empty', 'coarse', 'fitted', 'failed', 'approach'])
+@pytest.mark.parametrize('state', ['empty', 'search', 'fitted', 'failed', 'approach'])
 def test_render_cone_curve(state):
-    coarse, fine, stops = sample_data()
+    search, fine, stops = sample_data()
     params = {
         'empty': {},
-        'coarse': {'coarse_rows': [*coarse, {'z_actual': -14.8, 'tenengrad': None}]},
-        'fitted': {'coarse_rows': coarse, 'fine_rows': fine, 'focus_z': -18.35},
-        'failed': {'coarse_rows': coarse, 'focus_failure': '锥尖最清晰位置超出范围'},
+        'search': {'search_rows': [*search, {'z_actual': -14.8, 'tenengrad': None}]},
+        'fitted': {'search_rows': search, 'medium_rows': search[8:-8], 'fine_rows': fine, 'focus_z': -18.35,
+                   'tenengrad_fit': fit_tenengrad_peak(fine), 'focus_uncertainty': 0.003},
+        'failed': {'search_rows': search, 'focus_failure': '锥尖最清晰位置超出范围'},
         'approach': {'approach_stops': stops, 'approach_fit': fit_contact_z(stops)},
     }
     image = render_cone_depth_plot(**params[state])
