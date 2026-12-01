@@ -17,7 +17,16 @@ from autoweaver.motion_policy.nodes.node import TreeNode, Status
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic, format_pose
 from nest_clear.record.summary import write_tooltip_summary
-from nest_clear.tooltip import check_quality, compute_compensation, is_aligned, solve_correction, fit_view_jacobian
+from nest_clear.tooltip import (
+    LARGE_CAMERA_DRIFT_WARNING,
+    MISSING_REF_CONE_WARNING,
+    apply_camera_drift,
+    check_quality,
+    compute_compensation,
+    fit_view_jacobian,
+    is_aligned,
+    solve_correction,
+)
 from nest_clear.tooltip.factory import baseline_detector_warning
 from nest_clear.tooltip.jacobian_quality import check_station_jacobians
 from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, display_frames
@@ -44,6 +53,22 @@ def save_session_record(ctx, session, result, reason=None):
 def view_settings():
     from nest_clear.baseline.session import settings
     return settings(Path(__file__).resolve().parents[3] / 'config' / 'tooltip_baseline.yaml')
+
+
+def _view_scales_mm_per_px(visual=None):
+    visual = visual or view_settings()
+    return {
+        'front': visual['main_um_per_px'] / 1000.0,
+        'side': visual['aux_um_per_px'] / 1000.0,
+    }
+
+
+def _bb_read(bb, key, default=None):
+    try:
+        return bb.read(key, default)
+    except TypeError:
+        value = bb.read(key)
+        return default if value is None else value
 
 
 def _station_jacobian_quality(views):
@@ -137,6 +162,8 @@ class SaveCompensation(Instant):
         _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"),
                                  tuple(a - b for a, b in zip(final, expected)), observation_xyz=expected)
         # 同一基准像素对应同一工具尖空间点，新针所需的模组位移 Δ = P_final − P0。
+        # 相机相对机架漂移时，target_live = target_uv + (cone_live − ref_cone_uv) 只改变“对准像素”，
+        # 使针尖仍对准同一机架物理空间点；到位后的 P_final 仍为采图确认对准时的 PLC 实时坐标，补偿公式不变。
         # 130 时坐标可能已漂移，补偿使用采图确认对准时的位置。
         # 挑取坐标使用目标 + 工具补偿，故持久化的绝对补偿 = 基准补偿 + Δ。
         result = compute_compensation(baseline, expected)
@@ -166,6 +193,7 @@ class SaveCompensation(Instant):
                              tool=tool, plc_tool_id=bb.read('plc_tool_id'), auto_confirmed=auto_confirmed,
                              camera_settings_warning=f'{warning}　{message}' if warning else None,
                              quality_warning='；'.join(session.get('round_warnings', [])),
+                             camera_drift=session.get('camera_drift'),
                              old_compensation=list(old), new_compensation=list(new), compensation_difference=[n-o for n, o in zip(new, old)], rounds=session.get('rounds', []))
         save_session_record(self.ctx, session, '成功')
         write_tooltip_summary(self.ctx.events, session, "成功")
@@ -265,6 +293,10 @@ class StartCalibration(Instant):
         version_warning = baseline_detector_warning(baseline.detector, self.ctx.config.tool_calibration.detection)
         if version_warning:
             warnings.append(version_warning)
+        session['drift_compensation_enabled'] = baseline.ref_cone_uv is not None
+        if baseline.ref_cone_uv is None:
+            warnings.append(MISSING_REF_CONE_WARNING)
+            session['camera_drift'] = {'enabled': False, 'reason': MISSING_REF_CONE_WARNING}
         if warnings:
             message = '；'.join(warnings)
             session['baseline_warning'] = message
@@ -289,8 +321,11 @@ class StartCalibration(Instant):
         session['rounds'] = []
         bb.write("tooltip_baseline", baseline, self.name)
         bb.write("tooltip_guard_jacobian_cache", None, self.name)
+        bb.write("tooltip_target_live", None, self.name)
+        bb.write("tooltip_camera_drift", session.get('camera_drift'), self.name)
         bb.write("tooltip_session", session, self.name)
-        self.ctx.events.emit("tooltip_target", target_uv={view.name: view.target_uv for view in baseline.views})
+        self.ctx.events.emit("tooltip_target", target_uv={view.name: view.target_uv for view in baseline.views},
+                             camera_drift=session.get('camera_drift'))
 
 
 class RecordTask(Instant):
@@ -529,7 +564,25 @@ class DetectTips(Instant):
         ref_points = {v: tuple(report['median_uv']) for v, report in ref_views.items()
                       if report.get('median_uv') is not None}
         bb.write("tooltip_ref_points", ref_points, self.name)
+        baseline = bb.read("tooltip_baseline")
+        visual = view_settings()
+        effective_baseline, camera_drift = apply_camera_drift(
+            baseline, ref_points, _view_scales_mm_per_px(visual),
+        )
+        target_live = {view.name: view.target_uv for view in effective_baseline.views}
+        bb.write("tooltip_target_live", target_live, self.name)
+        bb.write("tooltip_camera_drift", camera_drift, self.name)
+        session = bb.read("tooltip_session")
+        if camera_drift is not None:
+            session["camera_drift"] = camera_drift
+        self.ctx.events.emit(
+            "tooltip_target",
+            target_uv={name: list(uv) for name, uv in target_live.items()},
+            camera_drift=camera_drift,
+        )
         warnings = [report['reason'] for report in (measurement, ref_measurement) if report.get('reason')]
+        if camera_drift and camera_drift.get("large_drift"):
+            warnings.append(LARGE_CAMERA_DRIFT_WARNING)
         record_tip_attempt(self.ctx, bb, measurement, '；'.join(warnings) or None, ref_measurement)
         _note_tooltip_quality(self.ctx, bb, warnings)
         points, focus = {}, {}
@@ -542,12 +595,10 @@ class DetectTips(Instant):
                            'diagnostic': '；'.join(report['reasons']) or FRAME_QUALITY_PASSED,
                            **report['detector']}
         bb.write("tooltip_focus", focus, self.name)
-        session = bb.read("tooltip_session")
         holds = publish_tip_display(self.ctx, points, focus, measurement)
         paths = session["images"][-1]
         archive = getattr(self.ctx.events, "archive", None)
-        targets = {view.name: view.target_uv for view in bb.read("tooltip_baseline").views}
-        visual = view_settings()
+        targets = target_live
         for view in ("front", "side"):
             paths["overlay"][view] = archive.calibration(
                 images[view], session["tool"], bb.read("task_id"), paths["iteration"], view,
@@ -595,8 +646,22 @@ class SolveTips(Instant):
         if any(points[v] is None for v in points):
             self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=False, reasons=reasons)
             fail("；".join(reasons), "检查背光与曝光，以及针尖是否在画面内。")
-        # J Δxyz = target_uv − measured_uv；解是从本轮实际位置出发的位移。
-        result = solve_correction(points, baseline, primary_view="front")
+        # J Δxyz = target_live − measured_uv；target_live 含标定尖漂移平移，解是从本轮实际位置出发的位移。
+        target_live = _bb_read(bb, "tooltip_target_live", None)
+        camera_drift = _bb_read(bb, "tooltip_camera_drift", None)
+        if target_live is None:
+            effective_baseline, camera_drift = apply_camera_drift(
+                baseline, _bb_read(bb, "tooltip_ref_points", None), _view_scales_mm_per_px(),
+            )
+            target_live = {view.name: view.target_uv for view in effective_baseline.views}
+            bb.write("tooltip_target_live", target_live, self.name)
+            bb.write("tooltip_camera_drift", camera_drift, self.name)
+        else:
+            effective_baseline = replace(
+                baseline,
+                views=tuple(replace(view, target_uv=target_live[view.name]) for view in baseline.views),
+            )
+        result = solve_correction(points, effective_baseline, primary_view="front")
         estimates = result.axis_estimates["z"]
         if "front" not in estimates:
             fail("正面相机基准无法观测 Z 轴")
@@ -604,7 +669,7 @@ class SolveTips(Instant):
         delta[2] = estimates["front"]
         residuals = {}
         mm = {}
-        for view in baseline.views:
+        for view in effective_baseline.views:
             j = np.asarray(view.jacobian)
             residuals[view.name] = j @ delta - (np.asarray(view.target_uv) - points[view.name])
             mm[view.name] = np.linalg.pinv(j) @ residuals[view.name]
@@ -614,15 +679,18 @@ class SolveTips(Instant):
         disagreement_limit = cfg.z_disagreement_mm
         quality = check_quality(result, residual_limit, cfg.max_condition)
         disagreement = result.axis_disagreement.get("z", 0.0)
+        target_live_json = {name: list(uv) for name, uv in target_live.items()}
         session['solve_diagnostics'] = dict(
             residuals_mm=quality.residuals_mm, condition_number=result.condition_number,
-            z_estimates_mm=estimates, z_disagreement_mm=disagreement)
+            z_estimates_mm=estimates, z_disagreement_mm=disagreement,
+            target_live=target_live_json, camera_drift=camera_drift)
         self.ctx.events.emit("tooltip_detect", task_id=bb.read("task_id"), tool=session["tool"],
                              images=session["images"][-1],
                              pixels=points, focus=bb.read("tooltip_focus"), delta=delta.tolist(),
                              residuals_uv={k: v.tolist() for k, v in residuals.items()},
                              residuals_mm=quality.residuals_mm, condition_number=result.condition_number,
-                             z_estimates_mm=estimates, z_disagreement_mm=disagreement)
+                             z_estimates_mm=estimates, z_disagreement_mm=disagreement,
+                             target_live=target_live_json, camera_drift=camera_drift)
         if not quality.ok or disagreement > disagreement_limit:
             logger.warning("对刀质量告警：残差=%s，条件数=%s，Z 分歧=%s",
                            quality.residuals_mm, quality.condition_number, disagreement)
@@ -724,6 +792,7 @@ class CalibrationFailed(Instant):
             warning = session.get('baseline_warning')
             self.ctx.events.emit('tooltip_state', phase='fail', message=str(reason), tool=session['tool'], plc_tool_id=bb.read('plc_tool_id'),
                                  rounds=session.get('rounds', []),
+                                 camera_drift=session.get('camera_drift'),
                                  camera_settings_warning=f'{warning}　{diagnostic(reason)["what"]}' if warning else None)
             save_session_record(self.ctx, session, '失败', str(reason))
             write_tooltip_summary(self.ctx.events, session, "失败", str(reason))
@@ -778,6 +847,7 @@ class ConfirmCalibration(TreeNode):
                              camera_settings_warning=f'{warning}　{message}' if warning else None,
                              command_seq=reader(self.ctx).last_seq, rounds=session['rounds'],
                              quality_warning='；'.join(session.get('round_warnings', [])),
+                             camera_drift=session.get('camera_drift'),
                              jacobian_status=session.get('jacobian_status', '未测' if session['probing'] else '已存'),
                              jacobian_quality=session.get('jacobian_quality'),
                              jacobian_rejection=session.get('jacobian_rejection') if session['probing'] else None,
@@ -896,13 +966,16 @@ class ConfirmCalibration(TreeNode):
         self.aligned, self.target, self.delta, self.stage = aligned, target, delta, stage
         self.sample = {'actual': actual.tolist(), 'points': {k: list(v) for k, v in points.items()}}
         visual = view_settings()
-        deviations = {v.name: ((np.asarray(points[v.name]) - v.target_uv) * visual['main_um_per_px' if v.name == 'front' else 'aux_um_per_px'] / 1000).tolist() for v in baseline.views}
+        target_live = _bb_read(bb, 'tooltip_target_live', None) or {v.name: v.target_uv for v in baseline.views}
+        deviations = {v.name: ((np.asarray(points[v.name]) - target_live[v.name]) * visual['main_um_per_px' if v.name == 'front' else 'aux_um_per_px'] / 1000).tolist() for v in baseline.views}
         used_click = bool(session.get('tip_clicks'))
         auto_move = not (aligned or used_click)
         auto_confirmed = aligned and not used_click
         session['pending'] = {'stage': stage, 'pixels': self.sample['points'], 'deviation_mm': deviations,
                               'delta': delta.tolist(), 'target': target.tolist(), 'cumulative': (target-baseline.p0).tolist(),
                               'click': self.manual, 'automatic': auto_move, 'images': session['images'][-1],
+                              'target_live': {k: list(v) for k, v in target_live.items()},
+                              'camera_drift': _bb_read(bb, 'tooltip_camera_drift', None),
                               'warnings': list(session.get('round_warnings', []))}
         if not session['probing']:
             session['pending'].update(session['solve_diagnostics'])
@@ -1011,9 +1084,11 @@ class ConfirmCalibration(TreeNode):
                 archive = getattr(self.ctx.events, 'archive', None)
                 if archive:
                     visual = view_settings(); paths = session['images'][-1]
-                    for view in bb.read('tooltip_baseline').views:
+                    baseline = bb.read('tooltip_baseline')
+                    target_live = _bb_read(bb, 'tooltip_target_live', None) or {v.name: v.target_uv for v in baseline.views}
+                    for view in baseline.views:
                         paths['overlay'][view.name] = archive.calibration(bb.read('tooltip_images')[view.name], session['tool'], bb.read('task_id'), paths['iteration'], view.name,
-                                            points[view.name], view.target_uv, paths['raw'].get(view.name), focus=focus,
+                                            points[view.name], target_live[view.name], paths['raw'].get(view.name), focus=focus,
                                             um_per_px=visual['main_um_per_px' if view.name == 'front' else 'aux_um_per_px'], radius_mm=visual['main_tol_mm'], manual=True,
                                             threshold=self.ctx.config.tool_calibration.detection[view.name]['threshold'],
                                             ref_point=(bb.read('tooltip_ref_points') or {}).get(view.name))

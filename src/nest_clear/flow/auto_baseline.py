@@ -18,7 +18,9 @@ from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Samp
 from nest_clear.baseline import ref_cone_guard
 from nest_clear.tooloffset.ref_tip_side import station_ref_config
 from nest_clear.baseline.tip_display import TipDisplay, display_frames, publish_hold_deadline
-from nest_clear.baseline.session import persist_baseline, refresh_existing, station_scales_um_per_px
+from nest_clear.baseline.session import (
+    baseline_cone_uv, measure_baseline_cone_frames, persist_baseline, refresh_existing, station_scales_um_per_px,
+)
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.paths import live_image_file
@@ -26,6 +28,7 @@ from nest_clear.preview.control import close_previews_for
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import detector_identity
 from nest_clear.tooltip.jacobian_quality import check_station_jacobians
+from nest_clear.tooltip.schema import ref_cone_fields
 from nest_clear.tooltip.store import load_baseline, load_tools
 from .calibration import change_mode, view_settings
 from .modes import Mode
@@ -476,6 +479,20 @@ class AutoBaseline(DeviceSampling):
         offset = load_tools(directory / 'tools.yaml')['tools'][f'tool{tool}']['offset_xyz']
         ratios = search.ratios(search.best)
         pending = not search.jacobian
+        cone_frames = {}
+        # The saved target pixels come from the best-point capture. Reuse its guard measurements.
+        if search.best.clearance is not None:
+            for name in VIEWS:
+                cone = getattr(search.best.clearance, name).cone
+                if cone is not None and cone.ok and cone.gap_resolvable:
+                    cone_frames[name] = {
+                        'median_uv': list(cone.point_uv),
+                        'std_uv': list(cone.point_std_uv) if cone.point_std_uv is not None else None,
+                        'identified_frames': cone.identified_frames,
+                    }
+        if baseline_cone_uv(cone_frames) is None:
+            cone_frames = measure_baseline_cone_frames(
+                images.frames, session.cone_config, cfg.tool_calibration.frame_std_max_px)
         views = [ViewCalib(n, search.best.views[n]['uv'], search.jacobian.get(n, {}).get('matrix'),
                            edge_width_px=float(search.best.views[n]['edge']), focus_percent=100*ratios[n],
                            focus_peak=search.peaks[n]['value'], peak_confirmed=True) for n in VIEWS]
@@ -487,12 +504,15 @@ class AutoBaseline(DeviceSampling):
                                    jacobian_quality=search.jacobian_quality,
                                    detector={n: detector_identity(cfg.tool_calibration.detection[n])
                                                                          for n in VIEWS},
-                                   baseline_rule='auto_focus_intersection_v1', focus_criteria=asdict(session.cfg))
+                                   baseline_rule='auto_focus_intersection_v1', focus_criteria=asdict(session.cfg),
+                                   ref_cone_uv=baseline_cone_uv(cone_frames), ref_cone_frames=cone_frames or None)
+        cone_fields = ref_cone_fields(baseline)
+        session.confirmation.update(cone_fields)
         path, _ = persist_baseline(baseline, tool, directory, calibration, getattr(images, 'camera_settings', None))
         session.saved_path = str(path)
         session.result('saved')
         self.ctx.events.emit('baseline_saved', tool=tool, path=str(path), p0=baseline.p0, offset_xyz=list(offset),
-                             detector=baseline.detector, task_id=self._blackboard.read('task_id'))
+                             detector=baseline.detector, task_id=self._blackboard.read('task_id'), **cone_fields)
         refresh_existing(self.ctx)
         session.state('saved', active=False)
         self.finish()

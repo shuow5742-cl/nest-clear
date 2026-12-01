@@ -25,6 +25,8 @@ from nest_clear.guard import GuardError
 from nest_clear.tooloffset.store import _read, save_mapping
 from nest_clear.tooltip import SilhouetteTipDetector, ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import baseline_detector_warning, make_tip_detector
+from nest_clear.tooltip.schema import ref_cone_fields
+from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, station_ref_config
 from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, active_hold
 from nest_clear.baseline.tip_display_image import held_marker
 from nest_clear.record.live import write_tip_images
@@ -314,8 +316,25 @@ def baseline_mapping(baseline: ToolTipBaseline) -> dict[str, Any]:
         **({"manual_override": True} if baseline.manual_override else {}),
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
+        **ref_cone_fields(baseline),
         "views": views,
     }
+
+
+def measure_baseline_cone_frames(frames, cone_config, std_max):
+    """Keep the reference pixels and sample statistics from the target capture."""
+    _, report = measure_ref_tip_frames(frames, cone_config, std_max=std_max)
+    return {
+        name: {key: view[key] for key in ("median_uv", "std_uv", "identified_frames")}
+        for name, view in report["views"].items()
+    }
+
+
+def baseline_cone_uv(cone_frames):
+    """Enable drift correction only when the baseline has both reference points."""
+    points = {name: view["median_uv"] for name, view in cone_frames.items()
+              if view["median_uv"] is not None}
+    return points if set(points) == {"front", "side"} else None
 
 
 def persist_baseline(baseline, tool, directory, calibration_path, camera_settings=None):
@@ -949,6 +968,7 @@ class BaselineSession:
                 if override_note:
                     clicked[name]["override_note"] = override_note
         self.detections = ds
+        cone_frames = self.measurement.get("ref_cone_frames", {})
         if aux_only:
             if not self.candidate or not self.candidate.get("p0"):
                 raise ValueError("请先建立主相机基准")
@@ -956,6 +976,8 @@ class BaselineSession:
             self.candidate["click"]["side"] = clicked["side"]
             self.candidate["focus"]["side"] = focus["side"]
             self.candidate["detector"]["side"] = self.measurement["views"]["side"]["detector"]
+            if "side" in cone_frames:
+                self.candidate.setdefault("ref_cone_frames", {})["side"] = cone_frames["side"]
             self.candidate["manual_override"] = any(
                 self.candidate["focus"][n].get("manual_override") for n in ("front", "side")
             )
@@ -988,6 +1010,7 @@ class BaselineSession:
             "detector": {name: view["detector"] for name, view in self.measurement["views"].items()},
             "click": clicked,
             "manual_override": any(focus[n].get("manual_override") for n in ("front", "side")),
+            "ref_cone_frames": cone_frames,
             "p0": None,
         }
         self._annotate(images, ds)
@@ -1076,12 +1099,15 @@ class BaselineSession:
             manual_override=has_override,
             baseline_rule=BASELINE_RULE,
             focus_criteria=criteria,
+            ref_cone_uv=baseline_cone_uv(c.get("ref_cone_frames", {})),
+            ref_cone_frames=c.get("ref_cone_frames") or None,
         )
         camera_settings = ({name: camera.settings_snapshot() for name, camera in self.cameras.cameras.items()}
                            if hasattr(self.cameras, 'cameras') else None)
         path, offsets_path = persist_baseline(baseline, self.tool, directory, self.calibration_path, camera_settings)
         self.saved_path = str(path)
-        self.events.emit("baseline_saved", tool=self.tool, path=str(path), p0=c["p0"], offset_xyz=list(offset), detector=baseline.detector)
+        self.events.emit("baseline_saved", tool=self.tool, path=str(path), p0=c["p0"], offset_xyz=list(offset),
+                         detector=baseline.detector, **ref_cone_fields(baseline))
         try:
             from nest_clear.flow.tool_offset import _existing
             digest = hashlib.sha256(self.calibration_path.read_bytes()).hexdigest()
@@ -1167,6 +1193,8 @@ class BaselineSession:
             self._archive(images)
             try:
                 ds, self.measurement = self._measure(images)
+                self.measurement["ref_cone_frames"] = measure_baseline_cone_frames(
+                    images.frames, station_ref_config(self.config), self.config.tool_calibration.frame_std_max_px)
             finally:
                 images.frames.clear()  # Keep the selected frames for display and manual picks.
             manual_pre: dict[str, ClickResult] = {}

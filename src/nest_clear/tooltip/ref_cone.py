@@ -41,6 +41,8 @@ class RefConeResult:
     gap_resolvable: bool = False
     elapsed_ms: float = 0.0
     median_point_uv: tuple[float, float] | None = None  # original axis median
+    point_std_uv: tuple[float, float] | None = None  # populated for multi-frame results
+    identified_frames: int | None = None
 
 
 def _cross(profile, level, center):

@@ -190,11 +190,13 @@ def _aggregate_cones(cones, minimum):
     total = len(cones)
     valid = [c for c in cones if c.ok and c.gap_resolvable and c.point_uv is not None]
     if len(valid) >= minimum:
-        point_uv = tuple(float(v) for v in np.median([c.point_uv for c in valid], axis=0))
+        points = [c.point_uv for c in valid]
+        point_uv = tuple(np.median(points, axis=0).tolist())
         med_pts = [c.median_point_uv for c in valid if c.median_point_uv is not None]
         median_point_uv = tuple(float(v) for v in np.median(med_pts, axis=0)) if med_pts else None
         rep = min(valid, key=lambda c: math.hypot(c.point_uv[0] - point_uv[0], c.point_uv[1] - point_uv[1]))
-        return replace(rep, point_uv=point_uv, median_point_uv=median_point_uv)
+        return replace(rep, point_uv=point_uv, median_point_uv=median_point_uv,
+                       point_std_uv=tuple(np.std(points, axis=0).tolist()), identified_frames=len(valid))
     invalid = [c for c in cones if not (c.ok and c.gap_resolvable and c.point_uv is not None)]
     touching = [c for c in invalid if c.ok and not c.gap_resolvable]
     rep = touching[0] if touching else invalid[0]
@@ -202,6 +204,7 @@ def _aggregate_cones(cones, minimum):
     return replace(
         rep,
         gap_resolvable=False,
+        identified_frames=len(valid),
         diagnostic=f'{base_diag}（识别成功 {len(valid)}/{total} 帧，要求至少 {minimum}/{total} 帧）',
     )
 

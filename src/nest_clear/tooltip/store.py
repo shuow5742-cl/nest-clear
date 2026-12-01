@@ -143,6 +143,7 @@ def save_baseline(
         **({"manual_override": True} if baseline.manual_override else {}),
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
+        **schema.ref_cone_fields(baseline),
         "views": [
             {
                 "name": view.name,

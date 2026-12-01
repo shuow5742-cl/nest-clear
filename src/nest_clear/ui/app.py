@@ -24,7 +24,7 @@ from .model import (EventTail, camcal_progress, command_timeout_message, decode_
                     read_json, status_indicators, parent_process_row, child_process_row, tooltip_progress, preview_controls, edge_corner_label,
                     pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_missing_tools,
                     pickacc_stage, pickacc_note, pickacc_infield,
-                    tooltip_vector, tooltip_deviation, tooltip_pixels, tooltip_quality, tooltip_time,
+                    tooltip_vector, tooltip_deviation, tooltip_pixels, tooltip_quality, tooltip_time, tooltip_camera_drift,
                     page_for_mode, depthcal_session_key, next_auto_page,
                     baseline_focus_status, baseline_preview_display, extract_tooltip_preview,
                     CAMERA_AXES, EDGE_MARGIN_MESSAGE, GEOMETRY_SUMMARY, PEAK_OVERSHOOT_HINT,
@@ -3539,8 +3539,12 @@ class App:
         self.tip_plc_id.config(text=f"40905={data.get('plc_tool_id', '—')}")
         self.tip_heading.config(text=f'当前：工具{tool}（PLC 功能码指定）' if tool else '当前：等待 PLC 指定', bg='#2563eb' if tool == 1 else '#d56713' if tool == 2 else COLORS['gray'])
         warning = data.get('camera_settings_warning')
+        drift = data.get('camera_drift')
+        drift_text = tooltip_camera_drift(drift)
+        drift_warning = (drift.get('warning') or '相机漂移较大，建议检查相机固定并重建基准') if isinstance(drift, dict) and drift.get('large_drift') else None
+        banner_warning = warning or (f"{drift_warning}　{data.get('message')}" if drift_warning and data.get('message') else drift_warning)
         completed = phase == 'done' or (phase == 'wait130' and data.get('auto_confirmed'))
-        self.tip_message.config(text=getattr(self, 'tip_command_message', '') or ('上一条命令处理中' if self.tip_pending else warning or data.get('message')) or '等待 PLC 100/110', fg=COLORS['red'] if getattr(self, 'tip_command_message', '') else COLORS['yellow'] if warning else COLORS['red'] if phase in ('limit','fail') else COLORS['green'] if completed else INK)
+        self.tip_message.config(text=getattr(self, 'tip_command_message', '') or ('上一条命令处理中' if self.tip_pending else banner_warning or data.get('message')) or '等待 PLC 100/110', fg=COLORS['red'] if getattr(self, 'tip_command_message', '') else COLORS['yellow'] if banner_warning else COLORS['red'] if phase in ('limit','fail') else COLORS['green'] if completed else INK)
         quality_warning = data.get('quality_warning')
         for name, button in self.tip_buttons.items():
             enabled = (name == 'tooltip_confirm_move' and phase in ('probe','confirm_move')
@@ -3565,6 +3569,7 @@ class App:
             f"旧补偿：{xyz(data.get('old_compensation'), True)} mm\n"
             f"新补偿：{xyz(data.get('new_compensation'), True)} mm\n"
             f"补偿差值：{xyz(data.get('compensation_difference'), True)} mm"
+            + (f"\n{drift_text}" if drift_text else "")
             + (f"\n质量提示：{quality_warning}" if quality_warning else ""))
 
 

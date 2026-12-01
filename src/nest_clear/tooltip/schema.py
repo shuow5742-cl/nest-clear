@@ -70,6 +70,8 @@ def load_baseline(path: str | Path) -> ToolTipBaseline:
                 "manual_override",
                 "baseline_rule",
                 "focus_criteria",
+                "ref_cone_uv",
+                "ref_cone_frames",
             },
             "baseline",
         )
@@ -115,9 +117,21 @@ def load_baseline(path: str | Path) -> ToolTipBaseline:
             raw.get("baseline_rule"),
             raw.get("focus_criteria"),
             raw.get("jacobian_quality"),
+            ref_cone_uv=raw.get("ref_cone_uv"),
+            ref_cone_frames=raw.get("ref_cone_frames"),
         )
     except (yaml.YAMLError, GuardError, ValueError, TypeError, OSError) as exc:
         raise ToolCalSchemaError(f"{path}: {exc}") from exc
+
+
+def ref_cone_fields(baseline: ToolTipBaseline) -> dict:
+    """Serialize the optional reference pixels and capture statistics."""
+    fields = {}
+    if baseline.ref_cone_uv is not None:
+        fields["ref_cone_uv"] = {name: list(uv) for name, uv in baseline.ref_cone_uv.items()}
+    if baseline.ref_cone_frames is not None:
+        fields["ref_cone_frames"] = dict(baseline.ref_cone_frames)
+    return fields
 
 
 def save_baseline(baseline: ToolTipBaseline, path: str | Path) -> None:
@@ -138,6 +152,7 @@ def save_baseline(baseline: ToolTipBaseline, path: str | Path) -> None:
         **({"manual_override": True} if baseline.manual_override else {}),
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
+        **ref_cone_fields(baseline),
         "views": [
             {
                 "name": v.name,

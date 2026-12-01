@@ -1,11 +1,16 @@
 """双相机针尖对准的局部线性求解与模组坐标补偿。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Mapping, Sequence
+import math
 from typing import Any
 import numpy as np
 
 from nest_clear.guard import GuardError
+
+CAMERA_DRIFT_WARN_PX = 10.0
+LARGE_CAMERA_DRIFT_WARNING = "相机漂移较大，建议检查相机固定并重建基准"
+MISSING_REF_CONE_WARNING = "基准缺标定尖参考，建议重建对刀基准以启用相机漂移补偿"
 
 
 def _error(message: str, values: dict) -> GuardError:
@@ -97,6 +102,8 @@ class ToolTipBaseline:
     baseline_rule: str | None = None
     focus_criteria: dict[str, Any] | None = None
     jacobian_quality: dict[str, Any] | None = None
+    ref_cone_uv: dict[str, tuple[float, float]] | None = None
+    ref_cone_frames: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """校验并冻结基准数据，供求解与 YAML 共用。"""
@@ -127,6 +134,14 @@ class ToolTipBaseline:
             raise _error("focus_criteria must be a mapping", locals())
         if self.jacobian_quality is not None and not isinstance(self.jacobian_quality, Mapping):
             raise _error("jacobian_quality must be a mapping", locals())
+        if self.ref_cone_uv is not None:
+            if not isinstance(self.ref_cone_uv, Mapping) or set(self.ref_cone_uv) != {"front", "side"}:
+                raise _error("ref_cone_uv must contain front and side", locals())
+            object.__setattr__(self, "ref_cone_uv", {
+                name: _tuple(uv, (2,), f"ref_cone_uv.{name}") for name, uv in self.ref_cone_uv.items()
+            })
+        if self.ref_cone_frames is not None and not isinstance(self.ref_cone_frames, Mapping):
+            raise _error("ref_cone_frames must be a mapping", locals())
 
 
 @dataclass(frozen=True)
@@ -333,6 +348,8 @@ def compute_compensation(
     delta = _array(p_final, (3,), "p_final") - baseline.p0
     # §8：挑取坐标 = 目标 + 补偿，故新补偿 = 基准补偿 + Δ。
     # Δ = 最终模组坐标 - 基准 P0；反号约定仅为兼容原 API。
+    # 相机漂移补偿（target_live = target_uv + cone_live - ref_cone_uv）只改变“对准像素”，
+    # 使新针仍对准同一机架物理空间点；到位后的 p_final 仍为 PLC 实时坐标，补偿公式不变。
     if convention == "target_plus_compensation":
         sign = 1
     elif convention == "target_minus_compensation":
@@ -340,3 +357,65 @@ def compute_compensation(
     else:
         raise _error("convention must be target_plus_compensation or target_minus_compensation", locals())
     return CompensationResult(delta, np.asarray(baseline.offset_xyz) + sign * delta)
+
+
+def apply_camera_drift(
+    baseline: ToolTipBaseline,
+    cone_live: Mapping[str, Sequence[float]] | None,
+    scales_mm_per_px: Mapping[str, float] | None = None,
+    *,
+    warn_px: float = CAMERA_DRIFT_WARN_PX,
+) -> tuple[ToolTipBaseline, dict[str, Any] | None]:
+    """用本轮标定尖多帧中位数平移基准 target_uv，抵消对刀相机相对机架的像面漂移。
+
+    有效目标 target_live[view] = target_uv[view] + (cone_live[view] − ref_cone_uv[view])。
+    基准缺少 ref_cone_uv（旧基准）时不平移，返回 enabled=False 及提示原因。
+    """
+    ref_cone_map = getattr(baseline, "ref_cone_uv", None)
+    if ref_cone_map is None:
+        return baseline, {"enabled": False, "reason": MISSING_REF_CONE_WARNING}
+    view_names = [v.name for v in baseline.views]
+    if not cone_live or any(cone_live.get(name) is None for name in view_names):
+        return baseline, None
+    drift_px: dict[str, list[float]] = {}
+    drift_mm: dict[str, list[float]] = {}
+    norm_px: dict[str, float] = {}
+    target_base_uv: dict[str, list[float]] = {}
+    target_live_uv: dict[str, tuple[float, float]] = {}
+    ref_cone_uv: dict[str, list[float]] = {}
+    cone_live_uv: dict[str, list[float]] = {}
+    new_views = []
+    for view in baseline.views:
+        name = view.name
+        ref_uv = _array(baseline.ref_cone_uv[name], (2,), f"ref_cone_uv.{name}")
+        live_uv = _array(cone_live[name], (2,), f"cone_live.{name}")
+        du, dv = float(live_uv[0] - ref_uv[0]), float(live_uv[1] - ref_uv[1])
+        drift_px[name] = [du, dv]
+        norm_px[name] = float(math.hypot(du, dv))
+        if scales_mm_per_px and name in scales_mm_per_px:
+            scale = float(scales_mm_per_px[name])
+            drift_mm[name] = [du * scale, dv * scale]
+        base_uv = view.target_uv
+        live_target = (float(base_uv[0] + du), float(base_uv[1] + dv))
+        ref_cone_uv[name] = [float(ref_uv[0]), float(ref_uv[1])]
+        cone_live_uv[name] = [float(live_uv[0]), float(live_uv[1])]
+        target_base_uv[name] = [float(base_uv[0]), float(base_uv[1])]
+        target_live_uv[name] = live_target
+        new_views.append(replace(view, target_uv=live_target))
+    max_drift_px = max(norm_px.values()) if norm_px else 0.0
+    large_drift = bool(max_drift_px > warn_px)
+    info: dict[str, Any] = {
+        "enabled": True,
+        "ref_cone_uv": ref_cone_uv,
+        "cone_live_uv": cone_live_uv,
+        "drift_px": drift_px,
+        **({"drift_mm": drift_mm} if drift_mm else {}),
+        "norm_px": norm_px,
+        "max_drift_px": max_drift_px,
+        "large_drift": large_drift,
+        "target_base_uv": target_base_uv,
+        "target_live_uv": {k: list(v) for k, v in target_live_uv.items()},
+    }
+    if large_drift:
+        info["warning"] = LARGE_CAMERA_DRIFT_WARNING
+    return replace(baseline, views=tuple(new_views)), info

@@ -543,6 +543,39 @@ def tooltip_time(value):
     return dt.strftime('%H:%M:%S') if dt else '—'
 
 
+def tooltip_camera_drift(value):
+    if not isinstance(value, dict):
+        return ''
+    if value.get('enabled') is False:
+        return value.get('reason') or '基准缺标定尖参考，建议重建对刀基准以启用相机漂移补偿'
+    if not value.get('enabled'):
+        return ''
+    px = value.get('drift_px') or {}
+    mm = value.get('drift_mm') or {}
+    try:
+        fp, sp = px['front'], px['side']
+        if len(fp) != 2 or len(sp) != 2:
+            return ''
+        fu, fv, su, sv = float(fp[0]), float(fp[1]), float(sp[0]), float(sp[1])
+        if not all(math.isfinite(x) for x in (fu, fv, su, sv)):
+            return ''
+    except (KeyError, TypeError, ValueError):
+        return ''
+    text = f"相机漂移 正面({fu:+.2f},{fv:+.2f}) 侧面({su:+.2f},{sv:+.2f}) px"
+    try:
+        fm, sm = mm['front'], mm['side']
+        if len(fm) == 2 and len(sm) == 2:
+            fmu, fmv, smu, smv = float(fm[0]), float(fm[1]), float(sm[0]), float(sm[1])
+            if all(math.isfinite(x) for x in (fmu, fmv, smu, smv)):
+                text += f" / 正面({fmu:+.3f},{fmv:+.3f}) 侧面({smu:+.3f},{smv:+.3f}) mm"
+    except (KeyError, TypeError, ValueError):
+        pass
+    if value.get('large_drift'):
+        warn = value.get('warning') or '相机漂移较大，建议检查相机固定并重建基准'
+        text += f"（{warn}）"
+    return text
+
+
 def _with_baseline_detector_warning(state):
     baseline = state.get('baseline') or {}
     existing = baseline.get('existing') or {}
