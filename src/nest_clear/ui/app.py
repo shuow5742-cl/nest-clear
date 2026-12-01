@@ -930,13 +930,18 @@ class App:
         left.rowconfigure(0, weight=1, minsize=140)
         left.rowconfigure(1, weight=2, minsize=250)
 
-        tri_card = self.card(left, '主相机三角定位视角叠加图 · 点击放大', 0, 0)
+        self.offset_image_rows = left
+        self.offset_tri_title = '主相机三角定位视角叠加图 · 点击放大'
+        tri_card = self.card(left, self.offset_tri_title, 0, 0)
+        self.offset_tri_title_label = tri_card.master.title_label
+        self.offset_cone_layout = False
         for col in range(6):
             tri_card.columnconfigure(col, weight=1, uniform='tri_thumbs')
         tri_card.rowconfigure(0, weight=1)
         tri_card.grid_propagate(False)
         self.offset_tri_pics = []
         self.offset_tri_labels = []
+        self.offset_tri_slots = []
         for idx in range(6):
             slot = tk.Frame(tri_card, bg=WHITE)
             slot.grid(row=0, column=idx, sticky='nsew', padx=3)
@@ -945,8 +950,14 @@ class App:
             pic = self.picture(slot, f'tooloffset_tri_{idx + 1}')
             caption = tk.Label(slot, text=f'视角 {idx + 1}：—', bg=WHITE, fg=MUTED, font=(self.theme.body[0], 9), anchor='center')
             caption.grid(row=1, column=0, sticky='ew')
+            self.offset_tri_slots.append(slot)
             self.offset_tri_pics.append(pic)
             self.offset_tri_labels.append(caption)
+
+        self.offset_cone_curve = self.picture(tri_card, 'tooloffset_cone_curve')
+        self.offset_cone_curve.grid_configure(column=1, columnspan=5, padx=3)
+        self.offset_cone_curve.grid_remove()
+        self.pictures.remove(self.offset_cone_curve)
 
         side_card = self.card(left, '对刀相机实时叠加（工具尖 + 标定尖 + 过工具尖 Z 方向线）', 1, 0)
         side_card.columnconfigure(0, weight=1, uniform='offset_side')
@@ -1944,6 +1955,26 @@ class App:
     def offset_command(self, name, params=None):
         self._send_page_command('offset', name, params)
 
+    def update_offset_cone_layout(self, enabled):
+        if self.offset_cone_layout == enabled:
+            return
+        self.offset_cone_layout = enabled
+        self.offset_tri_title_label.config(
+            text='锥尖实时图 + 清晰度曲线 / 逼近外推 · 点击放大' if enabled else self.offset_tri_title,
+        )
+        self.offset_image_rows.rowconfigure(0, minsize=250 if enabled else 140, weight=2 if enabled else 1)
+        self.offset_image_rows.rowconfigure(1, minsize=190 if enabled else 250)
+        if enabled:
+            for slot in self.offset_tri_slots[1:]:
+                slot.grid_remove()
+            self.offset_cone_curve.grid()
+            self.pictures.append(self.offset_cone_curve)
+        else:
+            self.offset_cone_curve.grid_remove()
+            self.pictures.remove(self.offset_cone_curve)
+            for slot in self.offset_tri_slots[1:]:
+                slot.grid()
+
     def update_offset(self, main):
         data = main.get('tooloffset') or {}
         phase = data.get('phase') or 'idle'
@@ -2006,6 +2037,11 @@ class App:
         self.offset_abort.config(state='normal' if active else 'disabled')
 
         for idx, lbl in enumerate(self.offset_tri_labels, 1):
+            if getattr(self, 'offset_cone_layout', False):
+                if idx == 1:
+                    self.offset_tri_pics[0].grid()
+                    lbl.config(text='锥尖实时图', fg=INK)
+                continue
             view = tri_views[idx - 1] if idx - 1 < len(tri_views) else None
             if view:
                 self.offset_tri_pics[idx - 1].grid()
@@ -3196,6 +3232,7 @@ class App:
             cone_enabled = read_cone_mode(self.directory)
         except (OSError, ValueError):
             cone_enabled = False
+        self.update_offset_cone_layout(cone_enabled)
         if cone_enabled:
             if getattr(self, 'cone_depth_banner', None) is not None:
                 self.cone_depth_banner.grid(row=4, column=0, sticky='ew', padx=6, pady=(0, 4))
