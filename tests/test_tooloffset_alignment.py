@@ -563,13 +563,13 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             assert got_99
             assert "间隙不足" in app.events.status.data["tooloffset"]["message"]
 
-            # 7) 40905=2（换针对刀）防撞 -> 回 999 且界面显示“间隙不足”；缺标定尖 -> 回 131
+            # 7) 40905=2（换针对刀）防撞与缺标定尖均回 131
             plc.set_actual_xyz((100.0, 30.0, -6.8))
             # baseline target_uv=(320, 280), ref_uv=(320, 430), 间隙 = (430-280)/50 = 3.0mm;
-            # 让针尖向下错位 tip_offset_z = -2.5mm -> 间隙 0.5mm < 1mm，应直接回 999！
+            # 让针尖向下错位 tip_offset_z = -2.5mm，实测间隙 0.5mm 小于 1mm。
             state["tooltip_tip_offset"] = [0.0, 0.0, -2.5]
             rep_col2 = plc.wait_reply(plc.request(100, tool_id=2), 8)
-            assert (rep_col2["func_code"], rep_col2["pc_tool_id"]) == (999, 2)
+            assert (rep_col2["func_code"], rep_col2["pc_tool_id"]) == (131, 2)
             assert "间隙不足" in app.events.status.data["tooltip"]["message"]
 
             state["tooltip_tip_offset"] = [0.0, 0.0, 0.0]

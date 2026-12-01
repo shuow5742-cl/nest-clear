@@ -217,20 +217,15 @@ def test_130_rechecks_clearance_for_actual_drift(rig):
     assert '标准尖间隙不足' in bb.read('error')
 
 
-@pytest.mark.parametrize('limit,offset,position_error,reason', [
-    ('max_iterations', -.4, -.06, '对刀偏移超过最大次数 1'),
-    ('max_moves', -1.2, 0, 'max_moves=1'),
-])
-def test_move_limits_and_stable_arrival(rig, limit, offset, position_error, reason):
+def test_hard_move_limit_and_stable_arrival(rig):
     ctx, _ = rig
-    ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, **{limit: 1}))
-    bb, cameras = setup(rig, offset=(offset, 0, 0))
+    ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, max_moves=1))
+    bb, cameras = setup(rig, offset=(-1.2, 0, 0))
     first = frame(ctx, bb, cameras)
     assert first.start_status == Status.SUCCESS
-    assert bb.read('tooltip_session')['iterations'] == int(limit == 'max_iterations')
+    assert bb.read('tooltip_session')['iterations'] == 0
     assert bb.read('tooltip_session')['moves'] == 1
-    x, y, z = bb.read('reply_coordinates')['calibration1_xyz']
-    bb.write('actual', (x + position_error, y, z), 'test')
+    bb.write('actual', bb.read('reply_coordinates')['calibration1_xyz'], 'test')
     bb.write('reply_coordinates', {}, 'test')
     check = CheckPosition(ctx, False)
     check._blackboard = bb
@@ -243,7 +238,7 @@ def test_move_limits_and_stable_arrival(rig, limit, offset, position_error, reas
     second = ConfirmCalibration(ctx)
     second._blackboard = bb
     assert second.on_start() == Status.FAILURE
-    assert reason in bb.read('error')
+    assert 'max_moves=1' in bb.read('error')
     failed = CalibrationFailed(ctx); failed._blackboard = bb; failed.perform()
     assert bb.read('reply_func') == 131
     assert bb.read('reply_coordinates') == {}
@@ -451,16 +446,18 @@ def test_two_corrections_and_position_validation(rig):
     assert bb.read('reply_func') == 111
     assert bb.read('tooltip_session')['iterations'] == 2
 
-@pytest.mark.parametrize('shortening,origin_dx', [(3.2, .513), (5.0, .513), (0., 3.6)])
+@pytest.mark.parametrize('shortening,origin_dx', [(3.2, .513), (5.0, .513), (0., 3.6), (8.0, .513)])
 def test_t120_long_automatic_alignment(rig, shortening, origin_dx):
     ctx, root = rig
-    cfg = replace(ctx.config.tool_calibration, station_z_max_mm=0.0, max_iterations=1)
+    cfg = replace(ctx.config.tool_calibration, station_z_max_mm=0.0)
     ctx.config = replace(ctx.config, tool_calibration=cfg)
     p0 = (-11.308, 223.739, -34.425)
+    if shortening == 8.0:
+        p0 = (*p0[:2], -33.891)
     origin = (-10.795, 222.959, -33.891) if shortening else (p0[0] + origin_dx, *p0[1:])
     bb, cameras = setup(rig, offset=(0, 0, shortening), p0=p0, actual=origin,
-                        jacobians=STATION_J, mock_target_v=510, target_v=512.49581699346,
-                        ref_v=675, task_id=228)
+                        jacobians=STATION_J, mock_target_v=680, target_v=682.49581699346,
+                        ref_v=845, task_id=228)
     session = bb.read('tooltip_session')
     min_gap = ctx.config.tool_offset['align']['min_gap_mm']
     check = CheckPosition(ctx, False)
@@ -479,6 +476,7 @@ def test_t120_long_automatic_alignment(rig, shortening, origin_dx):
         target = np.asarray(bb.read('reply_coordinates')['calibration1_xyz'])
         step = target - actual
         assert np.max(np.abs(step)) <= .5 + 1e-9
+        assert cfg.change_z_min_mm <= target[2] <= cfg.station_z_max_mm
         if step[2] < 0:
             down_steps += 1
             assert step[:2] == pytest.approx([0, 0])
@@ -490,7 +488,7 @@ def test_t120_long_automatic_alignment(rig, shortening, origin_dx):
     else:
         pytest.fail('换针对刀未收敛')
     assert bb.read('reply_func') == 111
-    assert session['iterations'] == 1 and session['moves'] > cfg.max_iterations
+    assert session['iterations'] == 1 and session['moves'] > 1
     if shortening:
         assert down_steps > 0
     else:
@@ -503,6 +501,22 @@ def test_t120_long_automatic_alignment(rig, shortening, origin_dx):
     assert session['delta'] == pytest.approx([0, 0, -shortening], abs=.01)
     offset = load_tools(root / 'tools.yaml')['tools']['tool1']['offset_xyz']
     assert offset == pytest.approx([1, 2, 3 - shortening], abs=.01)
+
+
+@pytest.mark.parametrize('z,correction', [(-33.891, -8.3), (-.1, .2)])
+def test_required_z_outside_range_returns_131_without_a_move(rig, z, correction):
+    ctx, _ = rig
+    ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, station_z_max_mm=0.0))
+    bb, cameras = setup(rig, p0=(-10.795, 222.959, z), offset=(0, 0, -correction),
+                        jacobians=STATION_J, mock_target_v=680, target_v=682.49581699346, ref_v=845)
+    assert capture(ctx, bb, cameras) == Status.SUCCESS
+    node = ConfirmCalibration(ctx)
+    node._blackboard = bb
+    assert node.on_start() == Status.FAILURE
+    failed = CalibrationFailed(ctx); failed._blackboard = bb; failed.perform()
+    assert bb.read('reply_func') == 131 and bb.read('reply_coordinates') == {}
+    assert bb.read('reply_diagnostic')['what'] == '针尖安装位置导致 Z 超出换针对刀范围 -42~0，请重新安装针尖'
+    assert not any(name == 'tooltip_offset' for name, _ in ctx.events.rows)
 
 
 def test_address_contract_unchanged():
@@ -522,20 +536,21 @@ def test_interrupted_progress_and_result_are_recorded(rig):
     record = json.loads(path.read_text())
     assert record['rounds'][0]['confirmed_at'] and record['rounds'][0]['images']
 
-def test_final_coordinate_mismatch_rejected(rig):
-    from nest_clear.guard import GuardError
+def test_130_drift_is_recorded_and_saves_optical_alignment(rig):
     ctx, root = rig; bb,cameras = setup(rig, offset=(-.2,0,0))
     assert frame(ctx, bb, cameras).start_status == Status.SUCCESS
     bb.write('actual',bb.read('reply_coordinates')['calibration1_xyz'],'test')
     assert frame(ctx, bb, cameras).start_status == Status.SUCCESS
-    # T116：130 核对改读稳定后的实时坐标（40917 不再参与）。40917 写任意值不影响；实时坐标偏离 >0.10mm 才拒绝。
+    # 130 记录实时偏差，补偿仍来自图像已确认的对准位置。
     bb.write('tooltip_final',(15.,20.,30.),'test')
     exp = bb.read('actual')
     bb.write('actual',(exp[0]+0.3, exp[1], exp[2]),'test')
-    before = (root/'tools.yaml').read_bytes()
-    finish=SaveCompensation(ctx); finish._blackboard=bb
-    with pytest.raises(GuardError, match='最终坐标不一致'): finish.perform()
-    assert (root/'tools.yaml').read_bytes() == before
+    finish = SaveCompensation(ctx); finish._blackboard = bb
+    finish.perform()
+    assert bb.read('reply_func') == 130
+    assert load_tools(root/'tools.yaml')['tools']['tool1']['offset_xyz'] == pytest.approx([1.2, 2, 3], abs=.01)
+    consistency = next(row for name, row in ctx.events.rows if name == 'tooltip_consistency')
+    assert consistency['ok'] is False and consistency['diffs'][0] == pytest.approx(.3)
 
 def test_manual_click_still_unreliable_can_only_abort(rig):
     ctx, _ = rig; bb, cameras = setup(rig)

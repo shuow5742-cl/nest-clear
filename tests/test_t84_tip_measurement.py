@@ -116,6 +116,16 @@ def test_baseline_version_warning_agrees_in_both_hosts(tmp_path, version):
 def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
     config = app_config(tmp_path)
     seed_baseline(config)  # A missing detector version must not block acquisition.
+    from nest_clear.flow.calibration import ConfirmCalibration
+    from nest_clear.tooloffset.commands import send
+    publish = ConfirmCalibration.publish
+
+    def abort_on_limit(node, phase, message, **fields):
+        publish(node, phase, message, **fields)
+        if phase == "limit":
+            send(node.ctx.events.directory, "tooltip_abort")
+
+    monkeypatch.setattr(ConfirmCalibration, "publish", abort_on_limit)
     board = WorldBoard()
     clock = BTClock(board)
     contract = load_contract('config/plc_contract.yaml')

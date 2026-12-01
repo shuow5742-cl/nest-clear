@@ -379,7 +379,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
 
 
 def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Path) -> None:
-    """40905=2 换针对刀在 (-27, 200, -41) 正常完成，Z>0 拦截回 131，撞标定尖回 999。"""
+    """40905=2 换针对刀在 (-27, 200, -41) 正常完成，靠近 Z 上限时向下探测，撞标定尖回 131。"""
     from nest_clear.devices.calib_cameras import CalibCamera
 
     config = load_config(ROOT / "config/nest_clear.yaml")
@@ -430,7 +430,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     assert node2.start_status == Status.SUCCESS
     assert bb.read("reply_func") == 111
 
-    # 2) Z>0 目标在 ConfirmCalibration 被拦截回 131，且不写坐标
+    # 2) 靠近 Z 上限时向下探测
     p_near_zero = (-27.0, 200.0, -0.1)
     save_baseline(
         ToolTipBaseline("tool1", p_near_zero, [ViewCalib(n, (320.0, 242.0), None) for n in j], config.tools[0], jacobian_pending=True),
@@ -452,18 +452,13 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
         n_z = tooltip_frame(ctx, bb_z, cameras)
         assert n_z.start_status == Status.SUCCESS
         bb_z.write("actual", bb_z.read("reply_coordinates")["calibration1_xyz"], "test")
-    # 第 3 步 Z+0.2 -> +0.1 > 0 触发 GuardError -> CalibrationFailed 回 131
-    assert tooltip_capture(ctx, bb_z, cameras)
-    n_z3 = ConfirmCalibration(ctx)
-    n_z3._blackboard = bb_z
-    assert n_z3.on_start().name == "FAILURE"
-    assert "超过上限 Z≤0" in bb_z.read("error")
-    assert "Z=" in bb_z.read("error")
-    fail_z = CalibrationFailed(ctx)
-    fail_z._blackboard = bb_z
-    fail_z.perform()
-    assert bb_z.read("reply_func") == 131
-    assert bb_z.read("reply_coordinates") == {}
+    n_z3 = tooltip_frame(ctx, bb_z, cameras)
+    assert n_z3.start_status == Status.SUCCESS
+    assert bb_z.read("reply_coordinates")["calibration1_xyz"] == pytest.approx(p_near_zero)
+    bb_z.write("actual", bb_z.read("reply_coordinates")["calibration1_xyz"], "test")
+    n_z4 = tooltip_frame(ctx, bb_z, cameras)
+    assert n_z4.start_status == Status.SUCCESS
+    assert bb_z.read("reply_coordinates")["calibration1_xyz"] == pytest.approx((-27, 200, -.3))
 
     # 3) 超过起点 XY±3 的修正自动拆步
     bb_p = Board(
@@ -485,7 +480,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     assert bb_p.read("reply_coordinates")["calibration1_xyz"] == pytest.approx(
         (STATION_ORIGIN[0] + config.tool_calibration.max_step_mm, *STATION_ORIGIN[1:]))
 
-    # 4) 向下防撞仍按原规则回 999
+    # 4) 防撞拒绝移动，返回 131
     bb_col = Board(
         task_id=4,
         request_func=100,
@@ -494,7 +489,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
         actual=STATION_ORIGIN,
         tooltip_session={"tool": 1, "iterations": 0, "offset": False, "ended": False, "station_origin": STATION_ORIGIN, "rounds": [], "task_ids": [4], "images": []},
         tooltip_baseline=ToolTipBaseline("tool1", STATION_ORIGIN, views, config.tools[0]),
-        tooltip_result=type("Res", (), {"delta_xyz": np.array([0.0, 0.0, -7.6])})(),
+        tooltip_result=type("Res", (), {"delta_xyz": np.array([0.0, 0.0, -.6])})(),
         tooltip_focus={"front": {"focused": True, "edge_width_px": 2.0, "max_edge_width_px": 10.0}, "side": {"focused": True, "edge_width_px": 2.0, "max_edge_width_px": 10.0}},
         tooltip_points={"front": (320.0, 240.0), "side": (320.0, 240.0)},
         tooltip_ref_points={"front": (320.0, 250.0), "side": (320.0, 250.0)},
@@ -508,7 +503,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     fail_col = CalibrationFailed(ctx)
     fail_col._blackboard = bb_col
     fail_col.perform()
-    assert bb_col.read("reply_func") == 999
+    assert bb_col.read("reply_func") == 131
 
 
 def test_production_still_uses_global_travel() -> None:

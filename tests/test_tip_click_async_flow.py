@@ -6,6 +6,7 @@ from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker.clock import BTClock
 from autoweaver.worker import AsyncRequestWorker
@@ -64,20 +65,24 @@ class Camera(AsyncRequestWorker):
 
 class PreciseDetector:
     max_edge_width_px = 6
-    def __init__(self, **kwargs): pass
+    def __init__(self, missing):
+        self.missing = missing
+
     def detect(self, image):
-        return SimpleNamespace(point_uv=(5., 0.), focused=True, edge_width_px=1., width_px=10.,
+        return SimpleNamespace(point_uv=None if self.missing else (5., 0.),
+                               focused=not self.missing, edge_width_px=1., width_px=10.,
                                coarse=False, axis_rms_px=.1, diagnostic='')
 
 
-def test_delayed_click_does_not_block_ticks_or_heartbeat(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("missing", [False, True], ids=["width-mismatch", "missing-tip"])
+def test_delayed_click_does_not_block_ticks_or_heartbeat(tmp_path, monkeypatch, caplog, missing):
     context = multiprocessing.get_context("spawn")
     click_started = context.Event()
     click_release = context.Event()
     import nest_clear.flow.calibration as flow
     from nest_clear.tooloffset.commands import send
     monkeypatch.setattr(flow, '_click_process', partial(delayed_click, click_started=click_started, click_release=click_release))
-    monkeypatch.setattr('nest_clear.baseline.runout.make_tip_detector', lambda cfg: PreciseDetector())
+    monkeypatch.setattr('nest_clear.baseline.runout.make_tip_detector', lambda cfg: PreciseDetector(missing))
     monkeypatch.setattr(
         'nest_clear.tooloffset.ref_tip_side.measure_ref_tip_frames',
         lambda frames, cfg, *, std_max=0.3: ({}, {'views': {'front': {'median_uv': [0., 500.]}, 'side': {'median_uv': [0., 500.]}}, 'rejected': False, 'reason': ''}),

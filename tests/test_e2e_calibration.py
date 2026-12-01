@@ -122,7 +122,7 @@ def test_offset_and_wrong_tool(rig, tool):
 
 
 def test_multiple_offsets(rig):
-    """小于位置公差的定位误差迫使多轮收敛。"""
+    """到位坐标超差后继续以实测坐标闭环。"""
     plc, app, _ = rig
     object.__setattr__(app.config.tool_calibration, "tip_tolerance_mm", 0.03)
     offset(app, (0.5, 0.3, 0.2))
@@ -130,35 +130,29 @@ def test_multiple_offsets(rig):
     first = plc.wait_reply(plc.request(100, tool_id=2), 5)
     assert first["func_code"] == 100
     x, y, z = first["calibration1_xyz"]
-    plc.set_actual_xyz((x + .04, y, z))
+    plc.set_actual_xyz((x + .2, y, z))
     second = plc.wait_reply(plc.request(100, tool_id=2), 5)
     assert second["func_code"] == 100
     plc.set_actual_xyz(second["calibration1_xyz"])
     assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 111
 
 
-@pytest.mark.parametrize("case", ["initial", "arrival", "iterations", "detect", "placeholder", "disabled"])
+@pytest.mark.parametrize("case", ["initial", "moves", "detect", "placeholder", "disabled"])
 def test_failures_recover_to_idle(rig, case):
     """每种业务失败返回 131，随后可正常开始挑毛。"""
     plc, app, path = rig
-    offset(app, (0.5, 0, 0))
-    actual = P0
-    error = (0, 0, 0)
+    offset(app, (1.2, 0, 0))
     if case == "initial":
         object.__setattr__(app.config.tool_calibration, "station_z_max_mm", 0.0)
-    elif case == "arrival":
-        error = (0.2, 0, 0)
-    elif case == "iterations":
-        object.__setattr__(app.config.tool_calibration, "tip_tolerance_mm", 0.03)
-        object.__setattr__(app.config.tool_calibration, "max_iterations", 1)
-        error = (0.04, 0, 0)
+    elif case == "moves":
+        object.__setattr__(app.config.tool_calibration, "max_moves", 1)
     elif case == "detect":
         app.calib_camera.cameras["front"].config["undetectable"] = True
     elif case == "placeholder":
         (path / "tool1_baseline.yaml").write_text('status: "占位，未标定"\n', encoding="utf-8")
     elif case == "disabled":
         object.__setattr__(app.config.tool_calibration, "enabled", False)
-    records = plc.start_tool_calibration(1, actual, timeout_s=5, position_error=error)
+    records = plc.start_tool_calibration(1, P0, timeout_s=5)
     assert records[-1]["func_code"] == 131
     assert records[-1]["pc_tool_id"] == 2
     task = plc.request(1)
@@ -222,14 +216,12 @@ def test_finish_saves_compensation(rig, tool, monkeypatch):
     assert {plc.contract["pick1_x"].address, plc.contract["pick2_x"].address} <= {address for address, _ in plc.writes}
 
 
-def test_finish_inconsistent_and_unfinished(rig):
+def test_finish_uses_confirmed_position_and_rejects_unfinished_session(rig):
     plc, app, path = rig
     offset(app, (0.5, 0.3, 0.2))
-    before = (path / "tools.yaml").read_bytes()
-    old = app.config.tools
-    records = plc.start_tool_calibration(1, P0, timeout_s=5, finish=True, final_error=(0.1, 0, 0))
-    assert records[-1]["func_code"] == 131
-    assert (path / "tools.yaml").read_bytes() == before and app.config.tools == old
+    records = plc.start_tool_calibration(1, P0, timeout_s=5, finish=True, final_error=(0.2, 0, 0))
+    assert records[-1]["func_code"] == 130
+    assert load_tools(path / "tools.yaml")["tools"]["tool1"]["offset_xyz"] == pytest.approx([1.5, 2.3, 3.2], abs=.03)
     plc.set_actual_xyz(P0)
     assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 100
     assert plc.wait_reply(plc.request(130, tool_id=2), 5)["func_code"] == 131
@@ -246,7 +238,8 @@ def test_finish_without_offset_and_realtime_check(rig):
     assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 111
     plc.set_calibration_final(1, P0)
     plc.set_actual_xyz((11, 20, 30))
-    assert plc.wait_reply(plc.request(130, tool_id=2), 5)["func_code"] == 131
+    assert plc.wait_reply(plc.request(130, tool_id=2), 5)["func_code"] == 130
+    assert app.config.tools[0] == pytest.approx([1.51, 2, 3])
 
 
 def test_t118_task_98_field_arrival_replay(rig):
