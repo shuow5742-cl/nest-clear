@@ -62,12 +62,13 @@ class Camera(AsyncRequestWorker):
         self.scale = 1.005
         self.blank = False
         self.sheet = 'v2'
+        self.angle = .02
 
     def execute(self, payload):
         image = np.full((3000, 4000), 255, np.uint8)
         if self.blank:
             return image, {}
-        angle = .02
+        angle = self.angle
         mat = self.scale * np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
         origin = np.array([130., 70.])
         pose = self.plc.actual
@@ -78,7 +79,7 @@ class Camera(AsyncRequestWorker):
 
         if self.sheet == 'v3':
             from nest_clear.pickaccuracy.layout import v3_nominal_targets
-            layout = v3_nominal_targets()
+            layout = v3_nominal_targets('x')
             d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
         else:
             layout = nominal_targets()
@@ -115,7 +116,7 @@ def rig(tmp_path, request):
         cfg,
         tools=((0., 0., 0.), (0., 0., 0.)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(directory)),
-        travel=((0, 260), (-10, 150), (-15, 0)) if v3 else ((80, 180), (-10, 150), (-15, 0)),
+        travel=((0, 260), (-60, 200), (-15, 0)) if v3 else ((80, 180), (-10, 150), (-15, 0)),
         camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., -5.], 'board_thickness_mm': 0.},
         tool_offset={**cfg.tool_offset, 'settle_window_s': .001},
     )
@@ -127,6 +128,7 @@ def rig(tmp_path, request):
     camera = Camera(plc)
     if v3:
         camera.sheet = 'v3'
+        camera.angle += math.pi / 2
     for w in (plc, camera, ToolOffsetWorker()):
         clock.attach_worker(w)
     batch = build_batch(board, cfg, [], RequestTracker(0), events, calibration=cal, calibration_path=camera_path)

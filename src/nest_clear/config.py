@@ -906,11 +906,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     accuracy = _mapping({**accuracy_defaults, **root['pick_accuracy']}, 'pick_accuracy', list(accuracy_defaults))
     if accuracy['sheet'] not in ('v2', 'v3'):
         _fail('pick_accuracy.sheet', '须为 v2 或 v3')
+    if accuracy['sheet_long_axis'] not in ('x', 'y'):
+        _fail('pick_accuracy.sheet_long_axis', '须为 x 或 y')
     if type(accuracy['use_for_pick_z']) is not bool:
         _fail('pick_accuracy.use_for_pick_z', '须为布尔值')
     nonnegative_accuracy = ('z_flat_tol_mm', 'paper_thickness_mm', 'z_plane_max_resid_mm', 'z_plane_loo_mm')
     for key in accuracy_defaults:
-        if key in ('sheet', 'use_for_pick_z'):
+        if key in ('sheet', 'sheet_long_axis', 'use_for_pick_z'):
             continue
         if key in ('max_points', 'min_points_a', 'min_points_b', 'min_infield_corners', 'z_settle_samples'):
             bounds = {'max_points': (1, 1000), 'min_points_a': (3, 9), 'min_points_b': (3, 16), 'min_infield_corners': (0, 4), 'z_settle_samples': (2, 100)}

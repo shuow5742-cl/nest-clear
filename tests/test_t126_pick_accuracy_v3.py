@@ -14,10 +14,11 @@ from nest_clear.pickaccuracy.layout import v3_nominal_targets
 from nest_clear.pickaccuracy.session import Session
 from nest_clear.pickaccuracy.store import evaluate, evaluate_z, read, save
 from nest_clear.tooloffset.commands import send
+from nest_clear.tooloffset.detection import detect
 from nest_clear.vision.fine import FineResult
 from nest_clear.vision.geometry import Calibration
 from test_hair_integration import Board, Events
-from test_tooloffset_flow import rig
+from test_tooloffset_flow import Camera, PLC, rig
 
 
 CAL = Calibration(np.array([[2000., 0, 2000], [0, 2000., 1500], [0, 0, 1]]),
@@ -25,7 +26,7 @@ CAL = Calibration(np.array([[2000., 0, 2000], [0, 2000., 1500], [0, 0, 1]]),
 
 
 def make_session(**config):
-    engine = Session(CAL, (130., 70., -5.), ((0, 260), (-10, 150), (-15, 0)),
+    engine = Session(CAL, (130., 70., -5.), ((0, 260), (-60, 200), (-15, 0)),
                      config, 1, ((0, 0, 0), (0, 0, 0)), 4.)
     engine.image_size = (4000, 3000)
     engine.predicted = {i: p + [130, 70] for i, p in engine.nominal.items()}
@@ -35,20 +36,49 @@ def make_session(**config):
 def test_layout_and_v2_configuration(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
     assert cfg.pick_accuracy['sheet'] == 'v3'
+    assert cfg.pick_accuracy['sheet_long_axis'] == 'y'
     assert cfg.pick_accuracy['use_for_pick_z'] is False
     assert cfg.pick_accuracy['calib_tool_z_mm'] == -5.
-    nominal = v3_nominal_targets()
+    nominal = v3_nominal_targets('x')
     assert list(nominal) == list(range(1, 73))
     grid = np.array(list(nominal.values())).reshape(6, 12, 2)
     np.testing.assert_array_equal(np.diff(grid[:, :, 0], axis=1), 20)
     np.testing.assert_array_equal(np.diff(grid[:, :, 1], axis=0), -20)
     assert nominal[1].tolist() == [-110., 50.]
     assert nominal[72].tolist() == [110., -50.]
+    vertical = v3_nominal_targets()
+    assert vertical[1].tolist() == [-50., -110.]
+    assert vertical[72].tolist() == [50., 110.]
+    np.testing.assert_array_equal(list(vertical.values()), np.column_stack((-grid[..., 1].ravel(), grid[..., 0].ravel())))
     source = Path('config/nest_clear.yaml')
     legacy_cfg = tmp_path / 'legacy.yaml'
     legacy_cfg.write_text(source.read_text().replace('sheet: v3', 'sheet: v2'), encoding='utf-8')
     v2 = make_session(**load_config(legacy_cfg).pick_accuracy)
     assert not v2.is_v3 and list(v2.nominal) == list(range(32))
+    legacy_cfg.write_text(source.read_text().replace('sheet_long_axis: y', 'sheet_long_axis: x'), encoding='utf-8')
+    horizontal = make_session(**load_config(legacy_cfg).pick_accuracy)
+    np.testing.assert_array_equal(list(horizontal.nominal.values()), list(nominal.values()))
+    legacy_cfg.write_text(source.read_text().replace('sheet_long_axis: y', 'sheet_long_axis: z'), encoding='utf-8')
+    with pytest.raises(GuardError, match='sheet_long_axis'):
+        load_config(legacy_cfg)
+
+
+@pytest.mark.parametrize('configured_axis,paper_angle', [('x', 0), ('y', np.pi / 2), ('x', np.pi / 2)])
+def test_detector_registers_paper_orientation_and_predicts_unseen_targets(configured_axis, paper_angle):
+    engine = make_session(sheet_long_axis=configured_axis, paper_thickness_mm=0.)
+    camera = Camera(PLC())
+    camera.sheet, camera.angle, camera.scale = 'v3', paper_angle, 1.
+    image, _ = camera.execute({})
+    detected = detect(image, sheet='v3')
+    assert 2 < len(detected) < 72
+    assert engine.image(detected, camera.plc.actual, (image.shape[1], image.shape[0])) == 'continue'
+    rotation = np.array([[np.cos(paper_angle), -np.sin(paper_angle)],
+                         [np.sin(paper_angle), np.cos(paper_angle)]])
+    assert len(engine.predicted) == 72
+    for i in range(1, 73):
+        row, col = divmod(i - 1, 12)
+        expected = [130., 70.] + rotation @ np.array([-110. + 20*col, 50. - 20*row])
+        assert np.linalg.norm(engine.predicted[i] - expected) < .05
 
 
 @pytest.mark.parametrize('vary_xy,vary_z', [(False, False), (True, False), (False, True), (True, True)])
@@ -73,7 +103,7 @@ def test_rounds_xy_decision_and_z_plane(vary_xy, vary_z, tmp_path):
         glass_z = .003*x - .002*y - 8.0
         if vary_z and i == 14:
             glass_z += .16
-        dx = .001*x if vary_xy else .03
+        dx = .002*x if vary_xy else .03
         status = engine.add_sample((x + dx, y - .01, glass_z + .13), z_jitter_mm=.002)
         assert engine.samples[-1]['pick_z_mm'] == pytest.approx(glass_z)
         assert engine.samples[-1]['actual_xyz_mm'][2] == pytest.approx(glass_z + .13)
@@ -89,7 +119,7 @@ def test_rounds_xy_decision_and_z_plane(vary_xy, vary_z, tmp_path):
     result = engine.result()
     assert result['decision']['fixed'] is not vary_xy
     assert result['type'] == ('table' if vary_xy else 'constant')
-    assert evaluate(result, (130, 70)) == pytest.approx((.13 if vary_xy else .03, -.01))
+    assert evaluate(result, (130, 70)) == pytest.approx((.26 if vary_xy else .03, -.01))
     assert result['z_decision']['planar'] is not vary_z
     path = tmp_path / 'pick_compensation.yaml'
     save(path, 1, result)
@@ -102,7 +132,7 @@ def test_rounds_xy_decision_and_z_plane(vary_xy, vary_z, tmp_path):
         x, y = engine.predicted[14]
         assert evaluate_z(result, (x, y)) == pytest.approx(.003*x - .002*y - 8 + .16)
         assert evaluate_z(result, (130, 70)) == pytest.approx(-7.75)
-        assert evaluate_z(result, (1000, 1000)) == pytest.approx(.003*240 - .002*120 - 8)
+        assert evaluate_z(result, (1000, 1000)) == pytest.approx(.003*180 - .002*180 - 8)
     else:
         assert result['z_type'] == 'plane'
         assert result['z_plane'] == pytest.approx({'a': .003, 'b': -.002, 'c': -8})
@@ -125,9 +155,10 @@ def test_z_loo_can_reject_a_fit_below_residual_limit():
 def test_v3_reports_unreachable_required_points():
     engine = make_session()
     engine.travel = ((80, 180), (-10, 150), (-15, 0))
+    engine.offsets = ((29.43, 24.16, 0), (29.94, -25.40, 0))
     assert engine._move_next() == 'failed'
     assert '目标不可达' in engine.failure
-    assert {s['target'] for s in engine.skipped} >= {'T14', 'T23', 'T50', 'T59'}
+    assert {s['target'] for s in engine.skipped} == {'T23', 'T50', 'T59'}
 
 
 def test_paper_correction_respects_z_travel_without_committing_xy():

@@ -6,14 +6,21 @@ V3_ROWS = 6
 V3_SPACING_MM = 20
 
 
-def v3_nominal_targets():
-    return {
+def v3_nominal_targets(long_axis='y'):
+    """V3 靶点在模组 XY 中的名义坐标，编号始终按纸面行列。"""
+    paper_xy = {
         row * V3_COLUMNS + col + 1: np.array([
             (col - (V3_COLUMNS - 1) / 2) * V3_SPACING_MM,
             ((V3_ROWS - 1) / 2 - row) * V3_SPACING_MM,
         ])
         for row in range(V3_ROWS) for col in range(V3_COLUMNS)
     }
+    if long_axis == 'x':
+        return paper_xy
+    if long_axis == 'y':
+        # 纸面向右对应模组 +Y，向上对应模组 -X。保留手性，供相似变换配准。
+        return {i: np.array([-y, x]) for i, (x, y) in paper_xy.items()}
+    raise ValueError('V3 标定纸长边轴须为 x 或 y')
 
 
 def _grid(columns, rows):

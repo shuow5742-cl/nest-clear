@@ -68,6 +68,7 @@ def draw(path, font_path, nominal):
     centered_text(pdf, 190, '燕窝二代挑取精度标定纸 V3 · A4 横向 · 72 点', 4)
     centered_text(pdf, 180, '按 100% 实际尺寸打印，不缩放；打印后用尺核对校验尺', 2.8)
     centered_text(pdf, 173, '纸厚用千分尺量 5 点取均值，填入配置 pick_accuracy.paper_thickness_mm', 2.6)
+    centered_text(pdf, 166, '贴放：长边平行于模组 Y 轴', 2.6)
     centered_text(pdf, 38, '此面朝上贴在玻璃料盘上，保持纸面平整', 2.6)
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
     for index, (dx, dy) in nominal.items():
@@ -117,7 +118,7 @@ def main():
     parser.add_argument('--font', type=Path, default=DEFAULT_FONT)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    nominal = v3_nominal_targets()
+    nominal = v3_nominal_targets('x')  # PDF 使用 A4 横向的纸面坐标
     with tempfile.TemporaryDirectory(dir=args.output_dir) as scratch:
         pdf = Path(scratch) / f'{NAME}.pdf'
         preview = Path(scratch) / f'{NAME}_preview.png'

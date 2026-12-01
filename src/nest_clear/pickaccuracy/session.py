@@ -12,7 +12,7 @@ from .store import evaluate
 DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
-                sheet='v3', paper_thickness_mm=.10, use_for_pick_z=False,
+                sheet='v3', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
                 z_flat_tol_mm=.1, z_settle_samples=6, z_settle_window_s=.5,
@@ -25,7 +25,7 @@ class Session(OffsetSession):
         self.cfg = {**self.cfg, **DEFAULTS, **config}
         self.is_v3 = self.cfg['sheet'] == 'v3'
         if self.is_v3:
-            self.nominal = v3_nominal_targets()
+            self.nominal = v3_nominal_targets(self.cfg['sheet_long_axis'])
             self.cal = film_calibration(calibration, self.cfg['paper_thickness_mm'], board_thickness_mm)
         self.round_number = 0
         self.z_result = {}
