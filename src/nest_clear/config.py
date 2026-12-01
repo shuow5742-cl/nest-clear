@@ -575,6 +575,28 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "scale_mode_relative_tol": 0.03,
             "safety_margin_fallback_mm": 0.15,
         },
+        "cone_depth": {
+            "z_min_mm": -42.0,
+            "z_max_mm": 0.0,
+            "coarse_half_range_mm": 3.0,
+            "coarse_step_mm": 0.2,
+            "fine_half_range_mm": 0.5,
+            "fine_step_mm": 0.05,
+            "frames_per_step": 3,
+            "roi_radius_px": 60,
+            "saturation_level": 250,
+            "boundary_margin_mm": 0.3,
+            "min_peak_valley_ratio": 1.15,
+            "approach_max_step_mm": 0.5,
+            "approach_fine_gap_mm": 1.0,
+            "approach_fine_step_mm": 0.1,
+            "approach_target_gaps_mm": [0.6, 0.4, 0.2],
+            "approach_stop_tol_mm": 0.05,
+            "min_safe_predicted_gap_mm": 0.15,
+            "max_approach_steps": 40,
+            "board_thickness_mm": None,
+            "board_thickness_sign": -1.0,
+        },
     }
     offset = _mapping({**offset_defaults, **new_offset_defaults, **root["tool_offset"]}, "tool_offset", list(offset_defaults) + list(new_offset_defaults))
     for key in ("center_tol_mm", "outlier_mm", "se_tol_mm", "edge_warn_mm", "card_thickness_mm", "ring_cross_tol_mm", "settle_window_s", "jitter_tol_mm"):
@@ -681,6 +703,30 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if align_cfg["max_jacobian_condition"] < 1.0:
         _fail("tool_offset.align.max_jacobian_condition", "条件数门限须 >= 1.0")
     offset["align"] = align_cfg
+    cd_raw = offset["cone_depth"] if isinstance(offset["cone_depth"], dict) else _fail("tool_offset.cone_depth", "应为映射")
+    cd_cfg = _mapping({**new_offset_defaults["cone_depth"], **cd_raw}, "tool_offset.cone_depth", list(new_offset_defaults["cone_depth"]))
+    for key in ("z_min_mm", "z_max_mm", "board_thickness_sign"):
+        cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key)
+    if cd_cfg["z_min_mm"] >= cd_cfg["z_max_mm"]:
+        _fail("tool_offset.cone_depth", "z_min_mm 必须小于 z_max_mm")
+    if cd_cfg["board_thickness_sign"] not in (-1.0, 1.0):
+        _fail("tool_offset.cone_depth.board_thickness_sign", "须为 -1 或 1")
+    if cd_cfg["board_thickness_mm"] is not None:
+        cd_cfg["board_thickness_mm"] = _number(cd_cfg["board_thickness_mm"], "tool_offset.cone_depth.board_thickness_mm")
+        if cd_cfg["board_thickness_mm"] < 0:
+            _fail("tool_offset.cone_depth.board_thickness_mm", "须为非负数")
+    for key in ("coarse_half_range_mm", "coarse_step_mm", "fine_half_range_mm", "fine_step_mm",
+                "boundary_margin_mm", "min_peak_valley_ratio", "approach_max_step_mm",
+                "approach_fine_gap_mm", "approach_fine_step_mm", "approach_stop_tol_mm",
+                "min_safe_predicted_gap_mm"):
+        cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key, True)
+    for key in ("frames_per_step", "roi_radius_px", "saturation_level", "max_approach_steps"):
+        if type(cd_cfg[key]) is not int or cd_cfg[key] < 1:
+            _fail("tool_offset.cone_depth." + key, "须为正整数")
+    if not isinstance(cd_cfg["approach_target_gaps_mm"], list) or len(cd_cfg["approach_target_gaps_mm"]) < 2:
+        _fail("tool_offset.cone_depth.approach_target_gaps_mm", "须为至少 2 个正数的列表")
+    cd_cfg["approach_target_gaps_mm"] = [_number(v, "tool_offset.cone_depth.approach_target_gaps_mm", True) for v in cd_cfg["approach_target_gaps_mm"]]
+    offset["cone_depth"] = cd_cfg
     camcal = _camera_calibration(root["camera_calibration"])
     start = camcal.get("start_xyz")
     plc_data = root["plc"]

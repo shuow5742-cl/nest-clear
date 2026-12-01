@@ -494,7 +494,9 @@ def run(
     """持续处理各盘；暂停时仍按节拍向父程序报告活性。"""
     config = load_config(config_path)
     from nest_clear.film_mode import clear_stale_tray, end_tray
+    from nest_clear.cone_depth_mode import clear_stale_session, end_session
     clear_stale_tray(config.record_directory)
+    clear_stale_session(config.record_directory)
     app = Application(config, config_path, events=events)
     if gate is None and (supervised or supervisor_state_file(config.record_directory).exists()):
         gate = SupervisorGate(config.record_directory, mark=app.mark)
@@ -507,6 +509,7 @@ def run(
             app.close()
         finally:
             end_tray(config.record_directory)
+            end_session(config.record_directory)
 
 
 def main() -> None:

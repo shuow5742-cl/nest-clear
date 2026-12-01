@@ -1,6 +1,7 @@
 """工具偏移图像处理放在 worker 线程，不阻塞行为树时钟。"""
 import inspect
 import math
+from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -118,8 +119,9 @@ class ToolOffsetWorker(AsyncRequestWorker):
             detector = RefTipTopDetector(cfg)
 
         directory = ctx.events.run_directory
+        subdir = payload.get('subdir', 'tooloffset')
         if directory is not None:
-            directory = directory / 'tooloffset' / payload['session']['directory']
+            directory = directory / subdir / payload['session']['directory']
             directory.mkdir(parents=True, exist_ok=True)
         prefix = f'tri_s{shot_idx:02d}'
         if attempt > 1:
@@ -278,6 +280,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
 
         raw_paths = {}
         rep_images = {}
+        subdir = payload.get('subdir', 'tooloffset')
+        cone_depth_mode = bool(payload.get('cone_depth_mode'))
         try:
             for view in ('front', 'side'):
                 view_frames = list(images.frames.get(view, ()))
@@ -290,7 +294,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                     if ctx.events.run_directory is not None:
                         raw_file = (
                             ctx.events.run_directory
-                            / 'tooloffset'
+                            / subdir
                             / session['directory']
                             / f'align_s{step_idx:02d}_{view}_f{f_idx}_raw.png'
                         )
@@ -300,13 +304,47 @@ class ToolOffsetWorker(AsyncRequestWorker):
                         raw_rel = str(raw_file.relative_to(ctx.events.directory))
                     raw_paths[view].append(raw_rel)
 
-            dual = measure_dual_tips(
-                images.frames,
-                ctx.config.tool_calibration.detection,
-                ref_cfg,
-                std_max=float(align_cfg.get('frame_std_max_px', 0.3)),
-                capture_times=images.capture_times,
-            )
+            if cone_depth_mode:
+                from nest_clear.baseline.runout import measure_station_tip_frames
+                from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames
+                tool_reps, tool_meas = measure_station_tip_frames(
+                    images.frames, ctx.config.tool_calibration.detection,
+                    std_max=float(align_cfg.get('frame_std_max_px', 0.3)),
+                    capture_times=images.capture_times, use_all_detected=True,
+                )
+                ref_reps, ref_meas = measure_ref_tip_frames(
+                    images.frames, ref_cfg,
+                    std_max=float(align_cfg.get('frame_std_max_px', 0.3)),
+                    use_all_detected=True,
+                )
+                tool_pts = {cam: tuple(tool_meas['views'][cam]['median_uv']) for cam in ('front', 'side') if tool_meas['views'][cam]['median_uv']}
+                ref_pts = {cam: tuple(ref_meas['views'][cam]['median_uv']) for cam in ('front', 'side') if ref_meas['views'][cam]['median_uv']}
+                warnings = [r for r in (tool_meas.get('reason'), ref_meas.get('reason')) if r]
+                missing = []
+                for cam, label in (('front', '正面'), ('side', '侧面')):
+                    if cam not in tool_pts:
+                        missing.append(f'{label}相机未识别到工具尖')
+                    if cam not in ref_pts:
+                        missing.append(f'{label}相机未识别到标定尖')
+                dual = {
+                    'ok': len(missing) == 0,
+                    'reason': '；'.join(missing),
+                    'warnings': warnings,
+                    'tool_points': tool_pts,
+                    'ref_points': ref_pts,
+                    'tool_reps': tool_reps,
+                    'ref_reps': ref_reps,
+                    'tool_measurement': tool_meas,
+                    'ref_measurement': ref_meas,
+                }
+            else:
+                dual = measure_dual_tips(
+                    images.frames,
+                    ctx.config.tool_calibration.detection,
+                    ref_cfg,
+                    std_max=float(align_cfg.get('frame_std_max_px', 0.3)),
+                    capture_times=images.capture_times,
+                )
         finally:
             images.frames.clear()
 
@@ -367,7 +405,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
             if ctx.events.run_directory is not None:
                 ovl_file = (
                     ctx.events.run_directory
-                    / 'tooloffset'
+                    / subdir
                     / session['directory']
                     / f'align_s{step_idx:02d}_{view}_ovl.png'
                 )
@@ -401,6 +439,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         return {
             'ok': bool(dual['ok']),
             'reason': dual['reason'],
+            'warnings': dual.get('warnings', []),
             'tool_points': {k: list(v) for k, v in dual['tool_points'].items()},
             'ref_points': {k: list(v) for k, v in dual['ref_points'].items()},
             'raw_paths': raw_paths,
@@ -412,11 +451,210 @@ class ToolOffsetWorker(AsyncRequestWorker):
             'ref_measurement': dual['ref_measurement'],
         }
 
+    def _execute_cone_focus_shot(self, payload):
+        """标定尖清晰度 Z 扫描单点处理：保存全帧原图，计算锥尖 ROI Tenengrad + ERF 并输出叠加图。"""
+        from nest_clear.tooloffset.cone_depth import measure_cone_focus_frames
+
+        ctx = payload['context']
+        session = payload['session']
+        pass_name = str(payload.get('pass_name') or 'coarse')
+        step_idx = int(payload['step_index'])
+        center_uv = tuple(float(v) for v in payload['center_uv'])
+        z_actual = float(payload['z_actual'])
+        cd_cfg = ctx.config.tool_offset.get('cone_depth', {})
+        radius_px = int(cd_cfg.get('roi_radius_px', 60))
+        sat_level = int(cd_cfg.get('saturation_level', 250))
+
+        directory = ctx.events.run_directory
+        if directory is not None:
+            directory = directory / 'conedepth' / session['directory']
+            directory.mkdir(parents=True, exist_ok=True)
+        prefix = f'focus_{pass_name}_s{step_idx:03d}'
+
+        def save_image(suffix, image):
+            if directory is None:
+                return None
+            path = directory / f'{prefix}_{suffix}.png'
+            if not cv2.imwrite(str(path), image):
+                raise OSError(f'保存标定尖清晰度图像失败：{path}')
+            return str(path.relative_to(ctx.events.directory))
+
+        images = [item[0] if isinstance(item, tuple) else item for item in payload['frames']]
+        raw_paths = [save_image(f'f{i}_raw', img) for i, img in enumerate(images, 1)]
+        metrics = measure_cone_focus_frames(
+            images, center_uv, radius_px=radius_px, saturation_level=sat_level,
+        )
+        rep = images[len(images) // 2]
+        ovl = cv2.cvtColor(rep, cv2.COLOR_GRAY2BGR) if rep.ndim == 2 else rep.copy()
+        box = metrics.get('roi_box')
+        if box:
+            cv2.rectangle(ovl, (box[0], box[1]), (box[2] - 1, box[3] - 1), (0, 220, 255), 2, cv2.LINE_AA)
+        cv2.drawMarker(
+            ovl, (int(round(center_uv[0])), int(round(center_uv[1]))),
+            (60, 220, 60), cv2.MARKER_CROSS, 24, 2,
+        )
+        erf_txt = f"{metrics['erf_width_px']:.2f}px" if metrics.get('erf_width_px') is not None else '—'
+        ten_txt = f"{metrics['tenengrad']:.4f}" if metrics.get('tenengrad') is not None else '—'
+        cv2.putText(
+            ovl, f"{pass_name} Z={z_actual:.3f}mm  ERF={erf_txt}  Ten={ten_txt}",
+            (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 220, 255), 2, cv2.LINE_AA,
+        )
+        overlay_path = save_image('ovl', ovl)
+        write_live(ctx.events.directory, 'tooloffset_latest', ovl)
+        write_live(ctx.events.directory, 'tooloffset_tri_1', ovl)
+        h, w = rep.shape[:2]
+        return {
+            'metrics': metrics,
+            'raw_paths': raw_paths,
+            'overlay_path': overlay_path,
+            'size': (w, h),
+        }
+
+    def _execute_cone_approach_step(self, payload):
+        """标定尖下针模式 Z 逼近单步：保存 5 帧双路图像、测双尖（含 T123 漂移补偿信息）并推进逼近决策。"""
+        from nest_clear.baseline.runout import measure_station_tip_frames
+        from nest_clear.tooloffset.alignment import solve_view_delta
+        from nest_clear.tooloffset.ref_tip_side import (
+            measure_ref_tip_frames,
+            render_tooloffset_side_overlay,
+            station_ref_config,
+        )
+        from nest_clear.tooltip.core import apply_camera_drift
+        from nest_clear.tooltip.store import load_baseline
+
+        ctx, session = payload['context'], payload['session']
+        images = payload['images']
+        step_idx = int(payload['step_index'])
+        approach = payload['approach_session']
+        actual = tuple(float(v) for v in payload['actual'])
+        align_cfg = ctx.config.tool_offset['align']
+        ref_cfg = station_ref_config(ctx.config)
+
+        raw_paths = {}
+        rep_images = {}
+        try:
+            for view in ('front', 'side'):
+                view_frames = list(images.frames.get(view, ()))
+                if not view_frames:
+                    view_frames = [images[view]]
+                rep_images[view] = view_frames[0]
+                raw_paths[view] = []
+                for f_idx, frame in enumerate(view_frames, 1):
+                    raw_rel = None
+                    if ctx.events.run_directory is not None:
+                        raw_file = (
+                            ctx.events.run_directory
+                            / 'conedepth'
+                            / session['directory']
+                            / f'approach_s{step_idx:02d}_{view}_f{f_idx}_raw.png'
+                        )
+                        raw_file.parent.mkdir(parents=True, exist_ok=True)
+                        if not cv2.imwrite(str(raw_file), frame):
+                            raise OSError(f'保存逼近原图失败：{raw_file}')
+                        raw_rel = str(raw_file.relative_to(ctx.events.directory))
+                    raw_paths[view].append(raw_rel)
+
+            tool_reps, tool_meas = measure_station_tip_frames(
+                images.frames, ctx.config.tool_calibration.detection,
+                std_max=float(align_cfg.get('frame_std_max_px', 0.3)),
+                capture_times=images.capture_times, use_all_detected=True,
+            )
+            ref_reps, ref_meas = measure_ref_tip_frames(
+                images.frames, ref_cfg,
+                std_max=float(align_cfg.get('frame_std_max_px', 0.3)),
+                use_all_detected=True,
+            )
+        finally:
+            images.frames.clear()
+
+        tool_pts = {cam: tuple(tool_meas['views'][cam]['median_uv']) for cam in ('front', 'side') if tool_meas['views'][cam]['median_uv']}
+        ref_pts = {cam: tuple(ref_meas['views'][cam]['median_uv']) for cam in ('front', 'side') if ref_meas['views'][cam]['median_uv']}
+        warnings = [r for r in (tool_meas.get('reason'), ref_meas.get('reason')) if r]
+        missing = []
+        for cam, label in (('front', '正面'), ('side', '侧面')):
+            if cam not in tool_pts:
+                missing.append(f'{label}相机未识别到工具尖')
+            if cam not in ref_pts:
+                missing.append(f'{label}相机未识别到标定尖')
+        ok = len(missing) == 0
+
+        # T123 相机漂移补偿信息（若有基准）
+        camera_drift = None
+        if ok:
+            try:
+                base_dir = Path(ctx.config.tool_calibration.directory)
+                baseline = load_baseline(base_dir, f"tool{session['tool']}")
+                scales_mm = {k: v / 1000.0 for k, v in (approach.scales_um_per_px or {}).items()} if approach.scales_um_per_px else None
+                _, camera_drift = apply_camera_drift(baseline, ref_pts, scales_mm)
+            except Exception:
+                camera_drift = None
+
+        decision = None
+        if ok:
+            decision = approach.step(actual, tool_pts, ref_pts, camera_drift=camera_drift)
+
+        ovl_paths = {}
+        per_view_gap = {}
+        jacs = approach.jacobians
+        for view in ('front', 'side'):
+            t_uv = tool_pts.get(view)
+            r_uv = ref_pts.get(view)
+            z_dir = None
+            gap_v = None
+            if view in jacs and t_uv is not None and r_uv is not None:
+                J = jacs[view]
+                z_dir = (float(J[0, 2]), float(J[1, 2]))
+                xy_col = 0 if view == 'front' else 1
+                try:
+                    _, _, gap_v = solve_view_delta(t_uv, r_uv, J[:, xy_col], J[:, 2])
+                except ValueError:
+                    pass
+            per_view_gap[view] = gap_v
+            status_text = '逼近完成' if (decision and decision['status'] == 'done') else ('识别失败' if not ok else 'Z 逼近')
+            ovl = render_tooloffset_side_overlay(
+                rep_images[view], view,
+                tool_uv=t_uv, ref_uv=r_uv, ref_result=ref_reps.get(view),
+                z_dir_uv=z_dir, delta_mm=None, gap_mm=gap_v, status_text=status_text,
+            )
+            ovl_rel = None
+            if ctx.events.run_directory is not None:
+                ovl_file = (
+                    ctx.events.run_directory
+                    / 'conedepth'
+                    / session['directory']
+                    / f'approach_s{step_idx:02d}_{view}_ovl.png'
+                )
+                ovl_file.parent.mkdir(parents=True, exist_ok=True)
+                if not cv2.imwrite(str(ovl_file), ovl):
+                    raise OSError(f'保存逼近叠加图失败：{ovl_file}')
+                ovl_rel = str(ovl_file.relative_to(ctx.events.directory))
+            ovl_paths[view] = ovl_rel
+            write_tip_images(ctx.events.directory, f'tooloffset_{view}_latest', ovl)
+
+        return {
+            'ok': ok,
+            'reason': '；'.join(missing),
+            'warnings': warnings,
+            'tool_points': {k: list(v) for k, v in tool_pts.items()},
+            'ref_points': {k: list(v) for k, v in ref_pts.items()},
+            'raw_paths': raw_paths,
+            'overlay_paths': ovl_paths,
+            'decision': decision,
+            'per_view_gap': per_view_gap,
+            'camera_drift': camera_drift,
+            'tool_measurement': tool_meas,
+            'ref_measurement': ref_meas,
+        }
+
     def execute(self, payload):
         if payload.get('operation') == 'triangulate_shot':
             return self._execute_triangulate_shot(payload)
         if payload.get('operation') == 'align_step':
             return self._execute_align_step(payload)
+        if payload.get('operation') == 'cone_focus_shot':
+            return self._execute_cone_focus_shot(payload)
+        if payload.get('operation') == 'cone_approach_step':
+            return self._execute_cone_approach_step(payload)
         captured, ctx, session = payload['captured'], payload['context'], payload['session']
         image, meta = captured if isinstance(captured, tuple) else (captured, {})
         session['shots'] += 1

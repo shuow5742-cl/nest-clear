@@ -28,6 +28,7 @@ class MainStatus:
         with self.lock:
             e = row.get('event',''); d = self.data
             if e == 'film_mode_tray': d['film_mode'] = bool(row.get('enabled'))
+            if e == 'cone_depth_mode_session': d['cone_depth_mode'] = bool(row.get('enabled'))
             if e == 'mode_change': d['mode'] = row.get('mode','空闲')
             if e == 'request':
                 d.update(task_id=row.get('task_id'), request_func=row.get('func'), plc_tool_id=row.get('plc_tool_id'))
@@ -55,8 +56,10 @@ class MainStatus:
                     d['camcal']['current_index'] = count if count < len(row.get('plan') or []) else None
             if e == 'tooloffset_command': d['command_seq'] = row.get('seq', d['command_seq'])
             if e == 'tooloffset_state':
-                if row.get('phase') == 'triangulate' and not (row.get('triangulation') or {}).get('views'):
-                    for key in ('triangulation', 'alignment', 'p0', 'p_final', 'plc_final', 'offset_xy', 'old_offset_xy', 'failure_code', 'failure_what', 'failure_where', 'failure_hint', 'next_camera_xyz'):
+                if (row.get('phase') == 'triangulate' and not (row.get('triangulation') or {}).get('views')) or (
+                    row.get('phase') == 'cone_focus' and ((row.get('cone_depth') or {}).get('focus') or {}).get('subphase') == 'center'
+                ):
+                    for key in ('triangulation', 'alignment', 'cone_depth', 'p0', 'p_final', 'plc_final', 'offset_xy', 'old_offset_xy', 'failure_code', 'failure_what', 'failure_where', 'failure_hint', 'next_camera_xyz'):
                         d['tooloffset'].pop(key, None)
                 d['tooloffset'].update(row)
             if e == 'pickacc_state': d['pickacc'].update(row)

@@ -536,6 +536,8 @@ class App:
             banner.grid(row=0, column=0, sticky='ew', padx=6, pady=(4, 0))
         self.film_banner = tk.Label(self.root, text='主流程测试模式（菲林片）已开启：识别菲林片目标，非燕窝挑毛',
                                     bg='#b00020', fg='white', font=self.theme.status, anchor='center', padx=8, pady=5)
+        self.cone_depth_banner = tk.Label(self.root, text='标定尖下针标定模式已开启（仅记录显示，不写生产）',
+                                          bg='#b45309', fg='white', font=self.theme.status, anchor='center', padx=8, pady=5)
         self.pick_z_banner = tk.Label(self.root, text='', bg='#fef0c7', fg='#b42318', font=self.theme.title, anchor='center', padx=8, pady=4)
         self._tip_hold_deadlines = []
         self.tail = EventTail(root); self.pictures = []; self.cache = {}; self.events = []; self.files = {}
@@ -894,8 +896,21 @@ class App:
         self.offset_plc_id.grid(row=0, column=1, sticky='w', padx=(0, 12))
         self.offset_stage = tk.Label(heading, text='阶段：空闲', bg='#eef2f6', fg=INK, font=self.theme.title, padx=12, pady=3)
         self.offset_stage.grid(row=0, column=2, sticky='w')
+        self.cone_depth_button = tk.Button(heading, text='标定尖下针标定模式：关', command=self.toggle_cone_depth_mode)
+        self.cone_depth_button.grid(row=0, column=4, sticky='e', padx=(4, 8))
         self.offset_abort = ttk.Button(heading, text='放弃本次标定', command=lambda: self.offset_command('tooloffset_abort'))
-        self.offset_abort.grid(row=0, column=4, sticky='e', padx=4)
+        self.offset_abort.grid(row=0, column=5, sticky='e', padx=4)
+
+        self.offset_cone_banner = tk.Label(
+            header,
+            text='标定尖下针标定模式已开启：90 扫锥尖清晰度 + 100/110 工具尖逼近外推接触 Z（仅显示记录，不写生产）',
+            bg='#b45309', fg='white', font=self.theme.status, anchor='center', padx=8, pady=4,
+        )
+        self.offset_cone_banner.grid(row=5, column=0, sticky='ew', pady=(4, 2))
+        self.offset_cone_banner.grid_remove()
+        self.cone_depth_reason = tk.Label(header, text='', bg=WHITE, fg=MUTED, font=(self.theme.body[0], 9), anchor='e')
+        self.cone_depth_reason.grid(row=6, column=0, sticky='ew')
+        self.cone_depth_reason.grid_remove()
 
         self.offset_message = tk.Label(header, text='等待 PLC 90 (40905=1)', bg=WHITE, fg=INK, font=(self.theme.title[0], 17), anchor='w', justify='left', wraplength=1260)
         self.offset_message.grid(row=1, column=0, sticky='ew', pady=(4, 2))
@@ -983,6 +998,12 @@ class App:
             self.theme,
         )
         self.offset_compare_grid.grid(row=0, column=0, sticky='nsew')
+        self.offset_cone_summary = tk.Label(
+            cmp_info, text='', bg='#fffbeb', fg='#78350f',
+            font=(self.theme.mono[0], 10), anchor='nw', justify='left', padx=6, pady=4, wraplength=460,
+        )
+        self.offset_cone_summary.grid(row=1, column=0, sticky='ew', pady=(4, 0))
+        self.offset_cone_summary.grid_remove()
         for grid in (self.offset_tri_grid, self.offset_align_grid, self.offset_compare_grid):
             for widget in getattr(grid, 'winfo_children', lambda: ())():
                 widget.configure(font=(self.theme.body[0], 10), pady=1)
@@ -1948,12 +1969,14 @@ class App:
         stage_map = {
             'idle': ('空闲（等待 PLC 90）', '#eef2f6', INK),
             'triangulate': (f"三角定位 第 {view_index}/{view_total} 视角", '#dbeafe', '#1d4ed8'),
-            'wait_tool_start': ('三角定位完成 · 等待 100/110', '#e0f2fe', '#0369a1'),
+            'cone_focus': ('标定尖清晰度 Z 扫描', '#fef3c7', '#92400e'),
+            'wait_tool_start': ('90 完成 · 等待 100/110', '#e0f2fe', '#0369a1'),
             'probing': (f"姿态测量 第 {max(1, probe_step)}/4 步", '#fef3c7', '#92400e'),
             'aligning': (f"对准 第 {max(1, align_iter)} 轮", '#fef3c7', '#92400e'),
-            'wait_130': ('已对准 · 等待 PLC 130 核对', '#dcfce7', '#166534'),
-            'done': ('完成并已保存', '#dcfce7', '#166534'),
-            'failed': ('失败（已回 99/999）', '#fee2e2', '#b91c1c'),
+            'approaching': ('工具尖 Z 逼近外推', '#fef3c7', '#92400e'),
+            'wait_130': ('已到位 · 等待 PLC 130 核对', '#dcfce7', '#166534'),
+            'done': ('完成（仅记录）' if data.get('cone_depth_mode') else '完成并已保存', '#dcfce7', '#166534'),
+            'failed': ('失败（已回 99/131/999）', '#fee2e2', '#b91c1c'),
         }
         stage_text, stage_bg, stage_fg = stage_map.get(phase, (f'阶段：{phase}', '#eef2f6', INK))
         self.offset_stage.config(text=f"阶段：{stage_text}", bg=stage_bg, fg=stage_fg)
@@ -1979,7 +2002,7 @@ class App:
             self.offset_failure_detail.grid_remove()
             self.offset_message.grid()
 
-        active = phase in ('triangulate', 'wait_tool_start', 'probing', 'aligning', 'wait_130') and not self.offset_pending and not data.get('abort_requested')
+        active = phase in ('triangulate', 'cone_focus', 'wait_tool_start', 'probing', 'aligning', 'approaching', 'wait_130') and not self.offset_pending and not data.get('abort_requested')
         self.offset_abort.config(state='normal' if active else 'disabled')
 
         for idx, lbl in enumerate(self.offset_tri_labels, 1):
@@ -2098,6 +2121,39 @@ class App:
         else:
             self.offset_caution.config(text='')
             self.offset_caution.grid_remove()
+
+        cone_summary_widget = getattr(self, 'offset_cone_summary', None)
+        cone_depth = data.get('cone_depth') or {}
+        if cone_summary_widget is not None:
+            if data.get('cone_depth_mode') or cone_depth:
+                lines = ['【标定尖下针标定结果（仅记录不写生产）】']
+                focus = cone_depth.get('focus') or {}
+                z_cam = cone_depth.get('z_cone_cam_mm')
+                if z_cam is not None:
+                    erf_p = focus.get('erf_z_peak')
+                    ten_p = focus.get('tenengrad_z_peak')
+                    ten_s = f"{ten_p:.4f}" if isinstance(ten_p, (int, float)) else '—'
+                    erf_s = f"{erf_p:.4f}" if isinstance(erf_p, (int, float)) else f"{z_cam:.4f}"
+                    lines.append(f"Z_cone_cam={z_cam:.4f} mm (ERF={erf_s}, Ten={ten_s})")
+                elif focus:
+                    lines.append(f"清晰度扫描：{focus.get('subphase', '—')} 粗={focus.get('coarse_count', 0)} 细={focus.get('fine_count', 0)}")
+                fit = cone_depth.get('approach_fit') or {}
+                if fit.get('z_touch_mm') is not None:
+                    lines.append(
+                        f"Z_touch={fit['z_touch_mm']:.4f} mm "
+                        f"(正 {fit['z_touch_front_mm']:.4f} / 侧 {fit['z_touch_side_mm']:.4f}, 差 {fit['view_diff_mm']:+.4f})"
+                    )
+                summary = cone_depth.get('summary') or {}
+                if summary.get('available') and summary.get('points'):
+                    pts = '  '.join(f"{pt['label']}:{pt['z_pick_mm']:.3f}" for pt in summary['points'])
+                    lines.append(f"推算下针 Z (mm): {pts}")
+                elif summary.get('reason'):
+                    lines.append(f"160 汇总：{summary['reason']}")
+                cone_summary_widget.config(text='\n'.join(lines))
+                cone_summary_widget.grid()
+            else:
+                cone_summary_widget.config(text='')
+                cone_summary_widget.grid_remove()
         if hasattr(self, 'tip_stale'):
             self.tip_stale.config(text='；'.join(w + '，需重建对刀基准后才能换针对刀' for w in stale_flags))
         if self.offset_dialog is not None:
@@ -3070,6 +3126,26 @@ class App:
             messagebox.showerror('切换失败', str(exc), parent=self.root)
         self.refresh()
 
+    def toggle_cone_depth_mode(self):
+        from nest_clear.cone_depth_mode import may_change_mode, mode_lock, read_mode, session_active, write_mode
+        from nest_clear.record.events import EventRecorder
+        try:
+            with mode_lock(self.directory):
+                supervisor = read_json(supervisor_state_file(self.directory))
+                main = read_json(main_status_file(self.directory))
+                busy = session_active(self.directory, supervisor.get('child_pid'))
+                if not may_change_mode(supervisor, main, busy):
+                    messagebox.showwarning('无法切换', '请等待当前标定或任务结束后再切换。', parent=self.root)
+                    return
+                previous = read_mode(self.directory)
+                write_mode(self.directory, not previous)
+            EventRecorder(self.directory, process='ui').emit(
+                'cone_depth_mode_change', previous_enabled=previous, enabled=not previous,
+            )
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('切换失败', str(exc), parent=self.root)
+        self.refresh()
+
     def refresh(self):
         self._tip_hold_deadlines = []
         supervisor = self.file_data(supervisor_state_file(self.directory))
@@ -3111,6 +3187,42 @@ class App:
         else:
             reason = '主程序状态未就绪或正在运行，空闲后可切换'
         self.film_reason.config(text=reason)
+        from nest_clear.cone_depth_mode import (
+            may_change_mode as may_change_cone_mode,
+            read_mode as read_cone_mode,
+            session_active as cone_session_active,
+        )
+        try:
+            cone_enabled = read_cone_mode(self.directory)
+        except (OSError, ValueError):
+            cone_enabled = False
+        if cone_enabled:
+            if getattr(self, 'cone_depth_banner', None) is not None:
+                self.cone_depth_banner.grid(row=4, column=0, sticky='ew', padx=6, pady=(0, 4))
+            if getattr(self, 'offset_cone_banner', None) is not None:
+                self.offset_cone_banner.grid()
+        else:
+            if getattr(self, 'cone_depth_banner', None) is not None:
+                self.cone_depth_banner.grid_remove()
+            if getattr(self, 'offset_cone_banner', None) is not None:
+                self.offset_cone_banner.grid_remove()
+        cone_busy = cone_session_active(self.directory, supervisor.get('child_pid'))
+        cone_allowed = may_change_cone_mode(supervisor, main, cone_busy) and not cone_busy
+        if getattr(self, 'cone_depth_button', None) is not None:
+            self.cone_depth_button.config(
+                text='标定尖下针标定模式：' + ('开' if cone_enabled else '关'),
+                fg='#b45309' if cone_enabled else '#222222',
+                disabledforeground='#b45309' if cone_enabled else '#777777',
+                state='normal' if cone_allowed else 'disabled',
+            )
+        if getattr(self, 'cone_depth_reason', None) is not None:
+            if cone_allowed:
+                self.cone_depth_reason.config(text='')
+                self.cone_depth_reason.grid_remove()
+            else:
+                cone_reason = '工具偏移/标定尖会话进行中，结束后可切换' if cone_busy else '主程序空闲后可切换标定尖下针标定模式'
+                self.cone_depth_reason.config(text=cone_reason)
+                self.cone_depth_reason.grid()
         page, self.last_mode, self.last_depth_session = next_auto_page(
             main, self.last_mode, getattr(self, 'last_depth_session', None),
         )
