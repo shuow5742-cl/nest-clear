@@ -120,16 +120,13 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
     for i in range(cfg.max_iterations + 5):
         actual = np.asarray(bb.read('actual'))
         node = frame(ctx, bb, cameras)
+        assert node.start_status == Status.SUCCESS and not node.too_large
         if node.aligned:
-            assert node.start_status == Status.SUCCESS
             break
+        assert session['rounds'][-1]['automatic']
         if node.stage == '对准':
-            assert node.start_status == Status.SUCCESS and not node.too_large
-            assert session['rounds'][-1]['automatic']
             alignment_moves += 1
             assert session['iterations'] == alignment_moves
-        else:
-            assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
         assert bb.read('reply_func') == (100 if tool == 1 else 110)
         target = np.asarray(bb.read('reply_coordinates')[f'calibration{tool}_xyz'])
         step = target - actual
@@ -153,7 +150,7 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
 
     assert bb.read('reply_func') == (111 if tool == 1 else 121)
     assert session['ended'] and session['aligned_position'] == bb.read('actual')
-    assert not any(name == 'tooltip_state' and row['phase'] in ('limit', 'confirm_move', 'in_range')
+    assert not any(name == 'tooltip_state' and row['phase'] in ('limit', 'probe', 'confirm_move', 'in_range')
                    for name, row in ctx.events.rows)
     confirmed = [row for name, row in ctx.events.rows if name == 'tooltip_confirmed'][-1]
     aligned = [row for name, row in ctx.events.rows if name == 'tooltip_aligned']
@@ -162,7 +159,7 @@ def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending,
     state = ctx.events.rows[-1][1]
     assert state['phase'] == 'wait130' and state['auto_confirmed'] is True
     assert len([row for name, row in ctx.events.rows
-                if name == 'tooltip_offset' and row['automatic']]) == alignment_moves
+                if name == 'tooltip_offset' and row['automatic']]) == alignment_moves + 4 * pending
     if tip_offset[2] == 2:
         assert alignment_moves >= 6
     elif tip_offset[2] == -2:
@@ -243,23 +240,20 @@ def test_automatic_moves_count_toward_iteration_limit_and_require_stable_arrival
 
 
 @pytest.mark.parametrize('tool', [1,2])
-def test_pending_probe_confirm_align_and_save(rig, tool):
+def test_pending_probe_and_alignment_run_automatically(rig, tool):
     from nest_clear.flow.calibration import CheckPosition
     ctx, root = rig
-    ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, tip_tolerance_mm=0.03))
+    assert ctx.config.tool_calibration.tip_tolerance_mm == 0.04
     bb, cameras = setup(rig, tool, pending=True, offset=(-.2,-.2,0))
     codes = []
     for index in range(6):
         check = CheckPosition(ctx, False); check._blackboard = bb; check.perform()
         node = frame(ctx, bb, cameras)
-        for _ in range(100):
-            assert node.on_running() == Status.RUNNING
-        assert bb.read('reply_func') is None
-        assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
+        assert node.start_status == Status.SUCCESS
         codes.append(bb.read('reply_func'))
         target = bb.read('reply_coordinates')[f'calibration{tool}_xyz']
         if index == 4:
-            target = (target[0] - .04, target[1], target[2])
+            target = (target[0] - .06, target[1], target[2])
         bb.write('actual', target, 'test'); bb.write('reply_func', None, 'test')
     assert codes == [100 if tool == 1 else 110]*6
     saved = load_baseline(root / f'tool{tool}_baseline.yaml')
@@ -269,6 +263,10 @@ def test_pending_probe_confirm_align_and_save(rig, tool):
     assert node.aligned
     assert node.start_status == Status.SUCCESS
     assert bb.read('reply_func') == (111 if tool == 1 else 121)
+    assert np.max(np.abs(bb.read('tooltip_result').delta_xyz)) <= 0.04
+    assert np.max(np.abs(np.asarray(bb.read('actual')) - P0 - (.2, .2, 0))) <= 0.04
+    assert not any(name == 'tooltip_state' and row['phase'] in ('probe', 'confirm_move', 'in_range')
+                   for name, row in ctx.events.rows)
     bb.write('tooltip_final', bb.read('actual'), 'test')
     finish = SaveCompensation(ctx); finish._blackboard = bb; finish.perform()
     assert bb.read('reply_func') == 130
@@ -331,9 +329,9 @@ def test_t117_field_baseline_starts_tool_change_probe(rig):
     bb.write('tooltip_focus', {v.name: {'coarse': False, 'focused': True} for v in baseline.views}, 'test')
     node = ConfirmCalibration(ctx)
     node._blackboard = bb
-    assert node.on_start() == Status.RUNNING, bb.read('error')
+    assert node.on_start() == Status.SUCCESS, bb.read('error')
     state = next(fields for name, fields in reversed(ctx.events.rows) if name == 'tooltip_state')
-    assert state['phase'] == 'probe'
+    assert state['phase'] == 'wait_plc'
     assert state['jacobian_rejection'] == rejected['reason']
     assert state['target'] == pytest.approx(np.asarray(baseline.p0) + [ctx.config.tool_calibration.probe_step_mm, 0, 0])
 
@@ -358,12 +356,22 @@ def test_click_recalculates_and_requires_confirmation(rig, aligned_after_click):
     assert node.on_running() == Status.RUNNING
     if not aligned_after_click:
         assert not node.aligned and not node.too_large
+        assert node.on_running() == Status.RUNNING
+        assert bb.read('reply_func') is None
         assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
         actual = bb.read('reply_coordinates')['calibration1_xyz']
         bb.write('actual', actual, 'test')
-        # 后续一轮恢复自动识别，检测到 PLC 移动后针尖已到位。
+        # 恢复自动识别后仍需确认下一次移动。
         for camera in cameras.values():
-            camera.config['tip_offset'] = np.asarray(P0) - actual
+            camera.config['tip_offset'] = np.asarray(P0) - actual + (.15, 0, 0)
+        node = frame(ctx, bb, cameras)
+        assert node.start_status == Status.RUNNING
+        assert not node.manual and not node.aligned
+        assert ctx.events.rows[-1][1]['phase'] == 'confirm_move'
+        assert node.on_running() == Status.RUNNING
+        assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
+        assert bb.read('tooltip_session')['rounds'][-1]['automatic'] is False
+        bb.write('actual', bb.read('reply_coordinates')['calibration1_xyz'], 'test')
         node = frame(ctx, bb, cameras)
         assert node.start_status == Status.RUNNING
         assert not node.manual
@@ -384,7 +392,7 @@ def test_probe_bad_quality_and_detection_failure(rig):
     ctx,_ = rig; bb,cameras = setup(rig, pending=True)
     for index in range(4):
         node = frame(ctx,bb,cameras)
-        assert command(ctx,node,'tooltip_confirm_move') == Status.SUCCESS
+        assert node.start_status == Status.SUCCESS
         bb.write('actual',bb.read('reply_coordinates')['calibration1_xyz'],'test')
     # Return to P0 with a large image disagreement; centred regression detects the drift.
     cameras['front'].config['tip_offset'] = (3,0,0)
@@ -406,14 +414,14 @@ def test_two_corrections_and_position_validation(rig):
     ctx.config = replace(ctx.config, tool_calibration=replace(ctx.config.tool_calibration, tip_tolerance_mm=0.03))
     bb,cameras = setup(rig, offset=(-.4,-.2,0))
     first = frame(ctx,bb,cameras)
-    assert command(ctx,first,'tooltip_confirm_move') == Status.SUCCESS
+    assert first.start_status == Status.SUCCESS
     target = bb.read('reply_coordinates')['calibration1_xyz']
     # PLC 到位公差内的误差促成第二轮修正。
     bb.write('actual', (target[0]-.04,target[1],target[2]), 'test')
     check = CheckPosition(ctx, False); check._blackboard = bb; check.perform()
     second = frame(ctx,bb,cameras)
     assert not second.aligned
-    assert command(ctx,second,'tooltip_confirm_move') == Status.SUCCESS
+    assert second.start_status == Status.SUCCESS
     assert bb.read('reply_func') == 100
     bb.write('actual', bb.read('reply_coordinates')['calibration1_xyz'], 'test')
     check.perform()
@@ -436,11 +444,13 @@ def test_manual_click_over_limit_recalculates_to_move(rig, offset, dx, limit):
     assert any(name == 'tooltip_state' and row['phase'] == 'limit' and limit in row['message']
                for name, row in ctx.events.rows)
     assert bb.read('reply_coordinates') is None
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(298,242), 'side':(320,242)})
+    node.process, node.connection = ClickProcess(), ClickPipe({'front':(270,242), 'side':(320,242)})
     assert node.on_running() == Status.RUNNING
     assert not node.too_large and not node.aligned
+    assert bb.read('reply_func') is None
     assert command(ctx,node,'tooltip_confirm_move') == Status.SUCCESS
     assert bb.read('tooltip_session')['rounds'][0]['click']
+    assert node.delta[0] == pytest.approx(ctx.config.tool_calibration.max_step_mm)
 
 def test_address_contract_unchanged():
     from nest_clear.comm import load_contract
@@ -449,9 +459,10 @@ def test_address_contract_unchanged():
     assert [contract[f'calibration2_{axis}'].address for axis in 'xyz'] == [40954,40956,40958]
 
 def test_interrupted_progress_and_result_are_recorded(rig):
-    import json
-    ctx, root = rig; bb,cameras = setup(rig, offset=(-.2,0,0))
+    ctx, root = rig; bb,cameras = setup(rig, offset=(-3.2,0,0))
     node = frame(ctx,bb,cameras)
+    node.process, node.connection = ClickProcess(), ClickPipe({'front':(298,242), 'side':(320,242)})
+    assert node.on_running() == Status.RUNNING
     path = root/'run'/'tooltip'/'1'/'session_record.json'
     assert json.loads(path.read_text())['pending']['stage'] == '对准'
     assert command(ctx,node,'tooltip_confirm_move') == Status.SUCCESS
@@ -461,7 +472,7 @@ def test_interrupted_progress_and_result_are_recorded(rig):
 def test_final_coordinate_mismatch_rejected(rig):
     from nest_clear.guard import GuardError
     ctx, root = rig; bb,cameras = setup(rig, offset=(-.2,0,0))
-    node = frame(ctx,bb,cameras); command(ctx,node,'tooltip_confirm_move')
+    assert frame(ctx, bb, cameras).start_status == Status.SUCCESS
     bb.write('actual',bb.read('reply_coordinates')['calibration1_xyz'],'test')
     assert frame(ctx, bb, cameras).start_status == Status.SUCCESS
     # T116：130 核对改读稳定后的实时坐标（40917 不再参与）。40917 写任意值不影响；实时坐标偏离 >0.10mm 才拒绝。

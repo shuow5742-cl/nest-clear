@@ -37,7 +37,7 @@ from autoweaver.motion_policy.nodes.node import Status
 
 from test_auto_baseline import FocusPlanes, MemoryCamera, MemoryRegisters, physical_cone_rows, run_plc_search
 from test_tooloffset_alignment import _oblique_main_cal, _render_backlit_scene, _render_cone_for_pose, _tilted_jacobians
-from test_tooltip_change import Board, Events as TooltipEvents, capture as tooltip_capture, command as tooltip_command, frame as tooltip_frame
+from test_tooltip_change import Board, Events as TooltipEvents, capture as tooltip_capture, frame as tooltip_frame
 
 ROOT = Path(__file__).resolve().parents[1]
 STATION_ORIGIN = (-27.0, 200.0, -41.0)
@@ -419,7 +419,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     # 1) 在 (-27, 200, -41) 完成对准 -> 111
     node = tooltip_frame(ctx, bb, cameras)
     assert not node.aligned
-    assert tooltip_command(ctx, node, "tooltip_confirm_move") == Status.SUCCESS
+    assert node.start_status == Status.SUCCESS
     assert bb.read("reply_func") == 100
     bb.write("actual", bb.read("reply_coordinates")["calibration1_xyz"], "test")
     check1 = CheckPosition(ctx, False)
@@ -450,7 +450,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
         cameras[name].position = lambda: bb_z.read("actual")
     for _ in range(2):
         n_z = tooltip_frame(ctx, bb_z, cameras)
-        assert tooltip_command(ctx, n_z, "tooltip_confirm_move")
+        assert n_z.start_status == Status.SUCCESS
         bb_z.write("actual", bb_z.read("reply_coordinates")["calibration1_xyz"], "test")
     # 第 3 步 Z+0.2 -> +0.1 > 0 触发 GuardError -> CalibrationFailed 回 131
     assert tooltip_capture(ctx, bb_z, cameras)

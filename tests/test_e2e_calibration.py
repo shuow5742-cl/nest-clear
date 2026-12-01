@@ -33,13 +33,11 @@ def rig(tmp_path: Path, monkeypatch):
     from nest_clear.flow.calibration import ConfirmCalibration
     from nest_clear.tooloffset.commands import send
     publish = ConfirmCalibration.publish
-    def auto_confirm(node, phase, message, **fields):
+    def abort_on_limit(node, phase, message, **fields):
         publish(node, phase, message, **fields)
-        if phase in ('probe', 'confirm_move'):
-            send(node.ctx.events.directory, 'tooltip_confirm_move')
-        elif phase == 'limit':
+        if phase == 'limit':
             send(node.ctx.events.directory, 'tooltip_abort')
-    monkeypatch.setattr(ConfirmCalibration, 'publish', auto_confirm)
+    monkeypatch.setattr(ConfirmCalibration, 'publish', abort_on_limit)
     (tmp_path / 'camera.yaml').write_bytes((ROOT / 'config/calibration/examples/camera.yaml').read_bytes())
     with FakePLC() as plc:
         config = load_config(ROOT / "config/nest_clear.yaml")
@@ -184,6 +182,13 @@ def test_finish_saves_compensation(rig, tool, monkeypatch):
     assert [words for addr, words in writes if addr == 40933] == [[r["task_id"]] for r in records]
     assert all(r["pc_tool_id"] == 2 for r in records)
     final = records[0][f"calibration{tool}_xyz"]
+    assert app.config.tool_calibration.tip_tolerance_mm == 0.04
+    assert all(abs(x - p - delta) <= 0.04 for x, p, delta in zip(final, P0, (0.5, 0.3, 0.2)))
+    events = [json.loads(line) for line in next((path / 'runs').glob('*/*/events.jsonl')).read_text().splitlines()]
+    assert not any(row["event"] == "tooltip_state" and row["phase"] in ("probe", "confirm_move", "in_range")
+                   for row in events)
+    assert not any(row["event"] == "tooloffset_command" and row["command"].startswith("tooltip_confirm")
+                   for row in events)
     base = (1, 2, 3) if tool == 1 else (0, 0, 0)
     expected = [b + x - p for b, x, p in zip(base, final, P0)]
     assert load_tools(path / "tools.yaml")["tools"][f"tool{tool}"]["offset_xyz"] == pytest.approx(expected)

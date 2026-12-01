@@ -814,7 +814,7 @@ class CalibrationFailed(Instant):
 
 
 class ConfirmCalibration(TreeNode):
-    """自动下发安全的拆步移动，等待需要操作员确认的请求。"""
+    """自动下发探测和对准移动，处理需要操作员介入的轮次。"""
     def __init__(self, ctx):
         super().__init__('等待对刀人工确认')
         self.ctx = ctx
@@ -914,7 +914,6 @@ class ConfirmCalibration(TreeNode):
         travel = _session_station_travel(self.ctx, session)
         where = f"对刀工具 {session['tool']}"
         self.take_probe_sample = session['probing']
-        auto_move = False
         limit_reason = None
         if session['probing']:
             index = len(session['probe_samples'])
@@ -960,8 +959,6 @@ class ConfirmCalibration(TreeNode):
             elif limit_reason:
                 delta = result.delta_xyz
             else:
-                needs_split = np.any(np.abs(result.delta_xyz) > cfg.max_step_mm)
-                auto_move = bool(needs_split or (session.get('auto_stepping') and not self.manual))
                 delta = _correction_step(result.delta_xyz, cfg)
             target = actual + delta
             message = '已在范围内，请确认' if aligned else '等待确认移动'
@@ -978,10 +975,12 @@ class ConfirmCalibration(TreeNode):
         self.sample = {'actual': actual.tolist(), 'points': {k: list(v) for k, v in points.items()}}
         visual = view_settings()
         deviations = {v.name: ((np.asarray(points[v.name]) - v.target_uv) * visual['main_um_per_px' if v.name == 'front' else 'aux_um_per_px'] / 1000).tolist() for v in baseline.views}
+        used_click = bool(session.get('tip_clicks'))
+        auto_move = not (aligned or too_large or used_click)
+        auto_confirmed = aligned and not used_click
         session['pending'] = {'stage': stage, 'pixels': self.sample['points'], 'deviation_mm': deviations,
                               'delta': delta.tolist(), 'target': target.tolist(), 'cumulative': (target-baseline.p0).tolist(),
                               'click': self.manual, 'automatic': auto_move, 'images': session['images'][-1]}
-        auto_confirmed = aligned and not session.get('tip_clicks')
         if auto_move or auto_confirmed:
             from .tool_offset import reader
             if reader(self.ctx).poll({'tooltip_abort'}, defer_unallowed=True):
@@ -1010,8 +1009,6 @@ class ConfirmCalibration(TreeNode):
             elif not session['probing']:
                 # 限幅步、XY/Z 分步及精对齐每下发一次都占用同一个计数。
                 session['iterations'] += 1
-            if row['automatic']:
-                session['auto_stepping'] = True
             func = 100 if session['tool'] == 1 else 110
             target = tuple(float(v) for v in self.target)
             session.update(offset=True, last_position=target)
@@ -1028,7 +1025,7 @@ class ConfirmCalibration(TreeNode):
             self.ctx.events.emit('tooltip_offset', task_id=bb.read('task_id'), tool=session['tool'],
                                  coordinates=target, iteration=session['iterations'], automatic=row['automatic'])
             if row['automatic']:
-                self.publish('wait_plc', '自动拆步已下发，等待 PLC 到位',
+                self.publish('wait_plc', '自动移动已下发，等待 PLC 到位',
                              **{key: row[key] for key in ('pixels', 'deviation_mm', 'delta', 'target', 'cumulative', 'click')})
             else:
                 self.publish('wait_plc', '等待 PLC 到位')

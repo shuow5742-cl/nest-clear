@@ -164,7 +164,7 @@ tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把�
       probe_offset_px: 7  # 像素，距针尖回退测量宽度的位置
       max_edge_width_px: 10.0  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 6.0
   position_tolerance_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
-  tip_tolerance_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.03
+  tip_tolerance_mm: 0.04  # 用户 12-01 定对刀精度 0.04mm
   consistency_tolerance_mm: 0.05  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.01
   max_iterations: 20  # 对准移动总上限，包含自动拆步与精对齐，探测另计
   probe_step_mm: 0.2  # 首次测量雅可比的步长

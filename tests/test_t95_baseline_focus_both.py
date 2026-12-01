@@ -717,7 +717,6 @@ def test_edge_near_rejected_in_evaluate(tmp_path):
 def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     """换针对刀（100/110 + 40905=2）以基准保存的偏离中心 front 像素为目标，不隐含依赖视野中心。"""
     from nest_clear.devices.calib_cameras import CalibCamera
-    from nest_clear.tooloffset.commands import send
 
     config = load_config(ROOT / "config/nest_clear.yaml")
     for settings in config.tool_calibration.detection.values():
@@ -797,10 +796,8 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
         return confirm, status
 
     node, status = step_once()
-    assert status == Status.RUNNING, bb.read("error")
+    assert status == Status.SUCCESS, bb.read("error")
     assert not node.aligned
-    send(tmp_path, "tooltip_confirm_move")
-    assert node.on_running() == Status.SUCCESS
     assert bb.read("reply_func") == 110
     target = bb.read("reply_coordinates")["calibration2_xyz"]
     bb.write("actual", target, "test")
