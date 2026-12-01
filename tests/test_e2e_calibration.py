@@ -18,8 +18,8 @@ from sim.fake_plc import FakePLC
 ROOT = Path(__file__).resolve().parents[1]
 P0 = (10.0, 20.0, 30.0)
 VIEWS = (
-    ViewCalib("front", (320, 242), ((20, 0, 0), (0, 0, 20))),
-    ViewCalib("side", (320, 242), ((0, 20, 0), (0, 0, 20))),
+    ViewCalib("front", (320, 242), ((74, 0, 0), (0, 0, 74))),
+    ViewCalib("side", (320, 242), ((0, 74, 0), (0, 0, 74))),
 )
 
 
@@ -130,10 +130,15 @@ def test_multiple_offsets(rig):
     plc, app, _ = rig
     object.__setattr__(app.config.tool_calibration, "tip_tolerance_mm", 0.03)
     offset(app, (0.5, 0.3, 0.2))
-    records = plc.start_tool_calibration(1, P0, timeout_s=5, position_error=(0.04, 0, 0))
-    assert records[0]["func_code"] == 100
-    assert all(r["func_code"] == 100 for r in records[1:-1])
-    assert len(records) >= 3 and records[-1]["func_code"] == 111
+    plc.set_actual_xyz(P0)
+    first = plc.wait_reply(plc.request(100, tool_id=2), 5)
+    assert first["func_code"] == 100
+    x, y, z = first["calibration1_xyz"]
+    plc.set_actual_xyz((x + .04, y, z))
+    second = plc.wait_reply(plc.request(100, tool_id=2), 5)
+    assert second["func_code"] == 100
+    plc.set_actual_xyz(second["calibration1_xyz"])
+    assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 111
 
 
 @pytest.mark.parametrize("case", ["initial", "arrival", "iterations", "detect", "placeholder", "disabled"])

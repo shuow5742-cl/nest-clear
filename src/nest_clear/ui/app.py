@@ -3544,11 +3544,14 @@ class App:
         xyz = lambda value, signed=False: tooltip_vector(value, signed=signed, labels='XYZ')
         heading = (f'第 {number or len(rounds) + 1} 轮（已失败）' if phase == 'fail'
                    else f'第 {number} 轮' if number else '等待会话')
+        jacobian_text = tooltip_quality(data.get('jacobian_status'), data.get('jacobian_quality'))
+        if data.get('jacobian_rejection'):
+            jacobian_text = f"待探测（{data['jacobian_rejection']}）"
         self.tip_details.config(text=(heading + '\n') +
             f"{tooltip_deviation(data.get('deviation_mm'))}\n"
             f"Δ {xyz(data.get('delta'), True)} mm　目标 {xyz(data.get('target'))}\n"
             f"累计相对 P0：{xyz(data.get('cumulative'), True)} mm　手动点击：{'是' if data.get('click') is True else '否' if data.get('click') is False else '—'}\n"
-            f"雅可比：{tooltip_quality(data.get('jacobian_status'), data.get('jacobian_quality'))}\n"
+            f"雅可比：{jacobian_text}\n"
             f"旧补偿：{xyz(data.get('old_compensation'), True)} mm\n"
             f"新补偿：{xyz(data.get('new_compensation'), True)} mm\n"
             f"补偿差值：{xyz(data.get('compensation_difference'), True)} mm")

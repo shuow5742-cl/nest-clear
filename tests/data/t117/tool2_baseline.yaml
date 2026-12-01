@@ -1,0 +1,146 @@
+version: 1
+tool_name: tool2
+p0:
+- -10.757964452107748
+- 173.6027374267578
+- -34.32429122924805
+offset_xyz:
+- 29.922553580439597
+- -25.505345125441494
+- 0.0
+timestamp: '2026-11-30T08:32:07.784536-08:00'
+note: PLC 自动建立（双路焦点交会）
+jacobian_pending: false
+jacobian_measured_at: '2026-11-30T08:32:07.784536-08:00'
+jacobian_session: 083016_635552_tool2_task357
+detector:
+  front:
+    method: trident
+    version: trident-3
+  side:
+    method: trident
+    version: trident-3
+baseline_rule: auto_focus_intersection_v1
+focus_criteria:
+  edge_margin_px: 40.0
+  focus_max_px: 3.0
+  frames_per_view: 5
+  scan_frames_per_view: 3
+  focus_roi_px: 160
+  min_focus_contrast: 40.0
+  z_probe_mm: 0.2
+  xy_probe_mm: 0.5
+  z_center_tol_px: 15.0
+  z_center_iterations: 4
+  z_limit_mm: 8.0
+  first_half_mm: 1.5
+  first_step_mm: 0.2
+  next_half_mm: 0.4
+  next_step_mm: 0.05
+  focus_axis:
+    front: y
+    side: x
+  line_separation_mm: 0.2
+  extension_mm: 1.0
+  xy_limit_mm: 2.0
+  xy_hard_limit_mm: 3.0
+  ref_cone_guard: required
+  min_clearance_mm: 0.5
+  dual_gap_tolerance_mm: 0.15
+  scale_mode_relative_tol: 0.03
+  joint_residual_tolerance_px: 3.0
+  gross_residual_px: 15.0
+  gross_gap_diff_mm: 0.5
+  gross_gap_diff_ratio: 0.15
+  safety_margin_fallback_mm: 0.15
+  approach_mm: 0.3
+  convergence_mm: 0.02
+  max_rounds: 4
+  max_moves: 250
+  max_scan_loss: 0.3
+  retry_range_factor: 0.5
+  fit_points: 5
+  pass_ratio: 0.9
+  fallback_ratio: 0.85
+  jacobian_radius_mm: 0.3
+  confirm_tol_px: 2.0
+  final_check_tol_mm: 0.1
+  arrival_tol_mm: 0.01
+  arrival_window_s: 0.1
+  arrival_samples: 3
+  arrival_jitter_mm: 0.01
+  arrival_timeout_s: 2.0
+views:
+- name: front
+  target_uv:
+  - 997.0640029339204
+  - 542.8214111328125
+  jacobian:
+  - - -79.61723327153685
+    - -131.9555418518664
+    - -2.4858911724251733
+  - - -1.090899596517698
+    - 24.35126017393967
+    - -78.27107877279111
+  edge_width_px: 1.4643424036281179
+  focus_percent: 110.77101603497286
+  focus_peak: 158.72834455584317
+  peak_confirmed: true
+- name: side
+  target_uv:
+  - 780.6987275016638
+  - 579.9651489257812
+  jacobian:
+  - - 2.3349395501132557
+    - -42.77939687668054
+    - 2.6614843398249066
+  - - 0.16224454876148403
+    - -37.44140081366561
+    - -71.30242078481739
+  edge_width_px: 1.4347204387372923
+  focus_percent: 100.01795527259993
+  focus_peak: 158.0666187077215
+  peak_confirmed: true
+camera_settings:
+  front:
+    device: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:3:1.0-video-index0
+    format: YUYV
+    width: 1920
+    height: 1080
+    controls:
+      auto_exposure: 1
+      white_balance_auto: 0
+      exposure: 3
+      dynamic_framerate: 0
+      white_balance_temperature: 4600
+      sharpness: 0
+      backlight_compensation: 0
+      gain: 0
+      gamma: 100
+      brightness: 0
+      contrast: 32
+      saturation: 60
+      hue: 0
+      power_line_frequency: 1
+    exposure_status: 已测曝光
+  side:
+    device: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:4:1.0-video-index0
+    format: YUYV
+    width: 1920
+    height: 1080
+    controls:
+      auto_exposure: 1
+      white_balance_auto: 0
+      exposure: 3
+      dynamic_framerate: 0
+      white_balance_temperature: 4600
+      sharpness: 0
+      backlight_compensation: 0
+      gain: 0
+      gamma: 100
+      brightness: 0
+      contrast: 32
+      saturation: 60
+      hue: 0
+      power_line_frequency: 1
+    exposure_status: 已测曝光

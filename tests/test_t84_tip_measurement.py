@@ -77,8 +77,8 @@ def app_config(tmp_path):
 def seed_baseline(config, detector=None):
     path = Path(config.tool_calibration.directory) / 'tool1_baseline.yaml'
     views = [
-        ViewCalib('front', (300, 452), ((20, 0, 0), (0, 0, 20))),
-        ViewCalib('side', (300, 452), ((0, 20, 0), (0, 0, 20))),
+        ViewCalib('front', (300, 452), ((74, 0, 0), (0, 0, 74))),
+        ViewCalib('side', (300, 452), ((0, 74, 0), (0, 0, 74))),
     ]
     save_baseline(ToolTipBaseline('tool1', (0, 0, 0), views, detector=detector),
                   path, tool=1, source='test')
@@ -142,7 +142,7 @@ def test_five_frame_replies_keep_task_id(tmp_path, monkeypatch, reply, groups):
     plc = PlcWorker(Handshake(registers, contract, events=events))
     camera = CalibCameraWorker(config.tool_calibration.cameras)
     frame = scene()
-    cv2.fillPoly(frame, [np.array([[294, 535], [306, 535], [343, 599], [257, 599]], dtype=np.int32)], 25)
+    cv2.fillPoly(frame, [np.array([[294, 550], [306, 550], [343, 599], [257, 599]], dtype=np.int32)], 25)
     blank = np.full_like(frame, 255)
     reads = {'front': [], 'side': []}
 

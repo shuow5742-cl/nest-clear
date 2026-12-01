@@ -72,6 +72,8 @@ class AutoBaselineConfig:
     pass_ratio: float = 0.90
     fallback_ratio: float = 0.85
     jacobian_radius_mm: float = 0.3
+    jacobian_probe_mm: float = 0.3
+    jacobian_min_excitation_mm: float = 0.2
     confirm_tol_px: float = 2.0
     final_check_tol_mm: float = 0.10
     arrival_tol_mm: float = 0.01

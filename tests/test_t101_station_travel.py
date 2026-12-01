@@ -392,7 +392,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
         tools=((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
     )
     initialize_tools(tmp_path / "tools.yaml")
-    j = {"front": ((20.0, 0.0, 0.0), (0.0, 0.0, 20.0)), "side": ((0.0, 20.0, 0.0), (0.0, 0.0, 20.0))}
+    j = {"front": ((74.0, 0.0, 0.0), (0.0, 0.0, 74.0)), "side": ((0.0, 74.0, 0.0), (0.0, 0.0, 74.0))}
     views = [ViewCalib(n, (320.0, 242.0), jac) for n, jac in j.items()]
     save_baseline(ToolTipBaseline("tool1", STATION_ORIGIN, views, config.tools[0]), tmp_path / "tool1_baseline.yaml", tool=1, source="test")
     events = TooltipEvents(tmp_path)

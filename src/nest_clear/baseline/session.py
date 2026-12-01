@@ -309,6 +309,7 @@ def baseline_mapping(baseline: ToolTipBaseline) -> dict[str, Any]:
         "jacobian_pending": baseline.jacobian_pending,
         **({"jacobian_measured_at": baseline.jacobian_measured_at} if baseline.jacobian_measured_at else {}),
         **({"jacobian_session": baseline.jacobian_session} if baseline.jacobian_session else {}),
+        **({"jacobian_quality": dict(baseline.jacobian_quality)} if baseline.jacobian_quality else {}),
         **({"detector": baseline.detector} if baseline.detector else {}),
         **({"manual_override": True} if baseline.manual_override else {}),
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),

@@ -732,8 +732,8 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     p0 = (10.0, 20.0, 30.0)
     offcenter_front_uv = (140.0, 182.0)  # 刻意远离开中心 (320, 240)；CalibCamera 线宽 4 使剪影末端 +2px
     side_uv = (410.0, 222.0)
-    j_front = ((20.0, 0.0, 0.0), (0.0, 0.0, 20.0))
-    j_side = ((0.0, 20.0, 0.0), (0.0, 0.0, 20.0))
+    j_front = ((74.0, 0.0, 0.0), (0.0, 0.0, 74.0))
+    j_side = ((0.0, 74.0, 0.0), (0.0, 0.0, 74.0))
     baseline = ToolTipBaseline(
         "tool2",
         p0,
@@ -766,7 +766,7 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     offset = (0.25, -0.15, 0.0)
     cameras = {}
     for name, uv, jac in (("front", (140.0, 180.0), j_front), ("side", (410.0, 220.0), j_side)):
-        # 两路图像原点不同，标准尖在模组坐标中同为 P0 的 Z+9 mm。
+        # 两路图像原点不同，标准尖在两路图像内相对针尖有相同的竖向间隙。
         ref_uv = [uv[0], uv[1] + 180.0]
         cam = CalibCamera(
             name,

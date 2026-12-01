@@ -20,6 +20,7 @@ from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.summary import write_tooltip_summary
 from nest_clear.tooltip import check_quality, compute_compensation, is_aligned, solve_correction, fit_view_jacobian
 from nest_clear.tooltip.factory import baseline_detector_warning
+from nest_clear.tooltip.jacobian_quality import check_station_jacobians
 from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, display_frames
 from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_station_tip_frames
 from nest_clear.tooltip.store import load_baseline, save_tools
@@ -44,6 +45,15 @@ def save_session_record(ctx, session, result, reason=None):
 def view_settings():
     from nest_clear.baseline.session import settings
     return settings(Path(__file__).resolve().parents[3] / 'config' / 'tooltip_baseline.yaml')
+
+
+def _station_jacobian_quality(views):
+    from nest_clear.baseline.session import station_scales_um_per_px
+
+    return check_station_jacobians(
+        {view.name: view.jacobian for view in views},
+        {name: scale / 1000 for name, scale in station_scales_um_per_px(view_settings()).items()},
+    )
 
 
 def fail(reason: str, hint: str = "检查对刀基准、相机和设备位置。") -> None:
@@ -236,7 +246,19 @@ class StartCalibration(Instant):
                                  camera_settings_warning=message, reason=message, detector=baseline.detector)
         if baseline.tool_name != f"tool{tool}" or {v.name for v in baseline.views} != {"front", "side"}:
             fail(f"工具 {tool} 基准工具号或视图不匹配")
-        session['probing'] = any(v.jacobian is None for v in baseline.views)
+        has_matrices = all(v.jacobian is not None for v in baseline.views)
+        quality = _station_jacobian_quality(baseline.views) if has_matrices else None
+        session['probing'] = baseline.jacobian_pending or not has_matrices or not quality['passed']
+        if session['probing']:
+            reason = (quality or {}).get('reason') or (baseline.jacobian_quality or {}).get('reason')
+            if reason:
+                session['jacobian_rejection'] = reason
+                self.ctx.events.emit('tooltip_jacobian_rejected', task_id=bb.read('task_id'), tool=tool,
+                                     reason=reason, quality=quality or baseline.jacobian_quality)
+            baseline = replace(baseline, views=tuple(replace(view, jacobian=None) for view in baseline.views),
+                               jacobian_pending=True, jacobian_measured_at='', jacobian_session='')
+        else:
+            session['jacobian_quality'] = quality
         session['probe_samples'] = []
         session['rounds'] = []
         bb.write("tooltip_baseline", baseline, self.name)
@@ -791,7 +813,9 @@ class ConfirmCalibration(TreeNode):
                              camera_settings_warning=f'{warning}　{message}' if warning else None,
                              command_seq=reader(self.ctx).last_seq, rounds=session['rounds'],
                              jacobian_status=session.get('jacobian_status', '未测' if session['probing'] else '已存'),
-                             jacobian_quality=session.get('jacobian_quality'), **fields)
+                             jacobian_quality=session.get('jacobian_quality'),
+                             jacobian_rejection=session.get('jacobian_rejection') if session['probing'] else None,
+                             **fields)
 
     def fit_probe(self):
         bb = self._blackboard; session = bb.read('tooltip_session'); baseline = bb.read('tooltip_baseline')
@@ -813,28 +837,25 @@ class ConfirmCalibration(TreeNode):
                     raise ValueError('拟合残差或位移矩阵条件数超限')
                 rms[view.name] = float(fit.rms_px)
                 views.append(replace(view, jacobian=fit.jacobian.tolist()))
-            matrix = np.vstack([v.jacobian for v in views])
-            condition = float(np.linalg.cond(matrix))
-            if np.linalg.matrix_rank(matrix) < 3 or not math.isfinite(condition) or condition > self.ctx.config.tool_calibration.max_condition or np.linalg.norm(np.asarray(views[0 if views[0].name == 'front' else 1].jacobian)[:, 2]) < 1e-6:
-                raise ValueError('联合雅可比降秩或条件数超限')
+            quality = _station_jacobian_quality(views)
+            if not quality['passed']:
+                raise ValueError(quality['reason'])
+            if quality['condition_number'] > self.ctx.config.tool_calibration.max_condition:
+                raise ValueError('联合雅可比条件数超限')
+            quality['rms_px'] = rms
             measured = replace(baseline, views=tuple(views), jacobian_pending=False,
                                jacobian_measured_at=self.ctx.events.clock().isoformat(),
-                               jacobian_session=str(session['task_ids'][0]))
+                               jacobian_session=str(session['task_ids'][0]), jacobian_quality=quality)
             from nest_clear.baseline.session import baseline_mapping
             from nest_clear.tooloffset.store import save_mapping
             mapping = baseline_mapping(measured)
-            mapping['jacobian_pending'] = False
-            for item, view in zip(mapping['views'], measured.views):
-                item['jacobian'] = [list(row) for row in view.jacobian]
-            mapping['jacobian_measured_at'] = measured.jacobian_measured_at
-            mapping['jacobian_session'] = measured.jacobian_session
             path = Path(self.ctx.config.tool_calibration.directory) / f"tool{session['tool']}_baseline.yaml"
             stored = yaml.safe_load(path.read_text(encoding='utf-8'))
             if 'camera_settings' in stored:
                 mapping['camera_settings'] = stored['camera_settings']
             save_mapping(path, mapping, f"tool{session['tool']}_baseline")
             bb.write('tooltip_baseline', measured, self.name)
-            session.update(probing=False, probe_samples=samples, jacobian_status='本次测得', jacobian_quality={'rms_px': rms, 'condition_number': condition})
+            session.update(probing=False, probe_samples=samples, jacobian_status='本次测得', jacobian_quality=quality)
             self.ctx.events.emit('tooltip_jacobian', tool=session['tool'], quality=session['jacobian_quality'], samples=samples)
         except Exception as exc:
             fail('雅可比测量质量不合格：检查针尖识别/对焦', str(exc))

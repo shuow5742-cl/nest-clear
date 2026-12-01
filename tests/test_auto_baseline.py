@@ -114,7 +114,39 @@ def test_tilted_planes_center_z_and_converge(angle):
         assert len(search.rounds) == 2
         assert '不合格→下一轮' in search.rounds[0]['verify_reason']
     assert search.grade == 'pass'
-    assert all(np.allclose(search.jacobian[name]['matrix'], J[name]) for name in VIEWS)
+    quality = search.jacobian_quality
+    assert quality['passed']
+    assert [p['axis'] for p in quality['probes']] == list('XYZ')
+    assert all(p['requested_delta_mm'] == .3 for p in quality['probes'])
+    assert min(quality['excitation_mm'].values()) >= .2
+    for name in VIEWS:
+        relative_error = np.linalg.norm(search.jacobian[name]['matrix'] - J[name]) / np.linalg.norm(J[name])
+        assert relative_error < .05
+
+
+def test_jacobian_retries_a_missing_y_probe_and_returns_from_same_direction():
+    model = FocusPlanes(0)
+    config = replace(SIM_CONFIG, jacobian_radius_mm=.01)
+    targets = []
+
+    def sample(search, xyz):
+        missing = False
+        if search.stage == 'jacobian':
+            targets.append(xyz)
+            missing = len(targets) == 4  # First Y probe.
+        return model.sample(xyz, missing=missing)
+
+    search = drive_search(model, config=config, sample=sample)
+    quality = search.jacobian_quality
+    assert quality['passed']
+    assert [p['axis'] for p in quality['probes']] == list('XYZY')
+    assert not quality['probes'][1]['detected']
+    assert quality['probes'][-1]['requested_delta_mm'] < -.3
+    assert quality['excitation_mm']['Y'] >= .2
+    best = search.best.xyz
+    assert [targets[i] for i in (2, 5, 7, 10)] == [best] * 4
+    assert [targets[i] for i in (1, 4, 9)] == [search.approach_start(best)] * 3
+    assert targets[6][2] > best[2]
 
 
 @pytest.mark.parametrize('sign', [-1, 1])
@@ -291,11 +323,12 @@ class MemoryCamera(AsyncRequestWorker):
 
 @pytest.fixture
 def plc_loop(tmp_path, monkeypatch, request):
-    guard_mode = getattr(request, 'param', 'off')
+    options = getattr(request, 'param', 'off')
+    guard_mode, minimum = options if isinstance(options, tuple) else (options, .2)
     raw = load_config('config/nest_clear.yaml')
     automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001,
                         arrival_timeout_s=.15 if guard_mode == 'required' else .025,
-                        max_rounds=3, ref_cone_guard=guard_mode)
+                        max_rounds=3, ref_cone_guard=guard_mode, jacobian_min_excitation_mm=minimum)
     config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic, station_z_max_mm=10.0))
     registers = MemoryRegisters()
     board = WorldBoard()
@@ -484,6 +517,31 @@ def test_simulated_standard_cone_and_jacobian_return(plc_loop, limited):
         assert abs(p0[2]) < .03
     assert request(130, p0) == 130
     assert registers.writes == [40935, 40934, 40933]
+
+
+@pytest.mark.parametrize(('plc_loop', 'bad_matrix'), [(('off', 5.0), False), ('off', True)], indirect=['plc_loop'])
+def test_auto_baseline_saves_pending_and_records_the_reason(plc_loop, bad_matrix):
+    request, _, camera, batch, events, _ = plc_loop
+    if bad_matrix:
+        class BadResponse(FocusPlanes):
+            def point(self, name, xyz, center):
+                uv = super().point(name, xyz, center)
+                if name == 'front':
+                    uv[0] += 50 * xyz[1]
+                return uv
+
+        camera.model = BadResponse(15)
+    p0 = run_plc_search(plc_loop, 1)
+    session = batch.blackboard.read('auto_baseline_session')
+    assert request(130, p0) == 130
+    result = json.loads((session.directory / 'auto_result.json').read_text())
+    assert result['jacobian_pending'] and not result['jacobian']
+    reason = '串扰' if bad_matrix else '激励不足'
+    assert reason in result['jacobian_quality']['reason']
+    assert reason in events.status.data['auto_baseline']['message']
+    baseline = load_baseline(result['saved_path'])
+    assert baseline.jacobian_pending and all(v.jacobian is None for v in baseline.views)
+    assert baseline.jacobian_quality == result['jacobian_quality']
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
@@ -962,7 +1020,7 @@ def test_replay_autobase8_passes_at_round1_verify():
         if row['step'] == '40':
             break
 
-    # 第 1 轮验证（step 40）两路比值均 ≥ 0.90 且边缘宽度合格，立即判合格结束并进入雅可比 Z 探测。
+    # 第 1 轮验证（step 40）两路比值均 ≥ 0.90 且边缘宽度合格，立即进入三轴雅可比探测。
     assert search.stage == 'jacobian'
     assert len(search.rounds) == 1
     r1 = search.rounds[0]
@@ -977,21 +1035,15 @@ def test_replay_autobase8_passes_at_round1_verify():
     assert search.dof_widths['side'] > 1.0
     assert search.fine_scan_half_mm('side') >= 0.75 * search.dof_widths['side'] - 1e-9
 
-    # 补全雅可比 Z 探测与回位，验证第 1 轮直接合格后雅可比拟合也能顺利完成。
-    best_row = replay_rows[-1]
-    best_sample = to_sample(best_row)
-    assert target is not None
-    dz = target[2] - best_sample.xyz[2]
-    probe_views = {}
-    for name in VIEWS:
-        v = dict(best_sample.views[name])
-        slope = search.vertical_slopes[name]
-        v['uv'] = [v['uv'][0], v['uv'][1] + slope * dz]
-        probe_views[name] = v
-    return_target = search.step(Sample(target, probe_views))
-    assert return_target is not None
-    done_target = search.step(replace(best_sample, xyz=return_target))
-    assert done_target is None
+    # 从现场验证点续跑，仿真补全三轴采样与回位。
+    best_sample = to_sample(replay_rows[-1])
+    matrices = {'front': np.array([[-79, 3, 0], [0, 0, search.vertical_slopes['front']]]),
+                'side': np.array([[2, -74, 0], [0, 0, search.vertical_slopes['side']]])}
+    while target is not None:
+        delta = np.subtract(target, best_sample.xyz)
+        views = {name: {**view, 'uv': (view['uv'] + matrices[name] @ delta).tolist()}
+                 for name, view in best_sample.views.items()}
+        target = search.step(Sample(target, views))
     assert search.stage == 'wait_confirm'
     assert search.grade == 'pass'
     assert set(search.jacobian) == set(VIEWS)

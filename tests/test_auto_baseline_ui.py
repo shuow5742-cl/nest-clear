@@ -63,6 +63,10 @@ try:
     assert '偏低' in result_text and '已保存' in result_text
     assert '98.5%' in result_text and '94.2%' in result_text
     assert panel.result.cget('bg') == '#fef3c7'
+    state.update(jacobian=False, jacobian_pending=True, message='激励不足，换针时自动探测')
+    app.update_baseline(main, {'child_pid': 123})
+    result_text = panel.result.cget('text')
+    assert '雅可比  待定' in result_text and '激励不足' in result_text
     panel.manual.invoke()
     assert not panel.visible
     state.update(session='t97-next', outcome='failed', saved=False, message='侧面在最佳双路点清晰度只有 78%')
@@ -143,6 +147,8 @@ try:
     assert '753.40' in app.tip_readouts['front'].cget('text') and app.tip_readouts['front'].cget('fg') == HOLD_FG
     app.update_tip({'tip_readings': {'front': hit}})
     assert '已识别' in app.tip_readouts['front'].cget('text') and app.tip_readouts['front'].cget('fg') != HOLD_FG
+    app.update_tip({'jacobian_status': '未测', 'jacobian_rejection': '侧面 Y 横向响应超限'})
+    assert '待探测（侧面 Y 横向响应超限）' in app.tip_details.cget('text')
 
     # 验证收到 100+40905=3 进入准备阶段时：立即切页、显示准备提示、并在准备阶段即展示画面，失败后保留画面
     app.select_page('主页')

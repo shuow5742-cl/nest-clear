@@ -96,6 +96,7 @@ class ToolTipBaseline:
     manual_override: bool = False
     baseline_rule: str | None = None
     focus_criteria: dict[str, Any] | None = None
+    jacobian_quality: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """校验并冻结基准数据，供求解与 YAML 共用。"""
@@ -124,6 +125,8 @@ class ToolTipBaseline:
             raise _error("baseline_rule must be a string", locals())
         if self.focus_criteria is not None and not isinstance(self.focus_criteria, Mapping):
             raise _error("focus_criteria must be a mapping", locals())
+        if self.jacobian_quality is not None and not isinstance(self.jacobian_quality, Mapping):
+            raise _error("jacobian_quality must be a mapping", locals())
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,7 @@ from nest_clear.paths import live_image_file
 from nest_clear.preview.control import close_previews_for
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import detector_identity
+from nest_clear.tooltip.jacobian_quality import check_station_jacobians
 from nest_clear.tooltip.store import load_baseline, load_tools
 from .calibration import change_mode, view_settings
 from .modes import Mode
@@ -118,6 +119,10 @@ class AutoSession:
             matrices = {v.name: v.jacobian for v in baseline.views if v.jacobian is not None}
             if (baseline.tool_name == f'tool{self.tool}' and not baseline.jacobian_pending
                     and baseline.jacobian_measured_at and set(matrices) == set(VIEWS)):
+                quality = check_station_jacobians(matrices, self.mm_per_px)
+                if not quality['passed']:
+                    self.event('ref_cone_calibration', source=str(path), reason=quality['reason'])
+                    return
                 self.search.set_guard_jacobians(matrices)
                 self.event('ref_cone_calibration', source=str(path))
         except (GuardError, ValueError) as exc:
@@ -194,6 +199,10 @@ class AutoSession:
         if not message and s.z_constraints:
             bound = s.z_constraints[-1]
             message = f'Z 受{bound["reason"]}限制，允许 Z {bound["allowed_z"]:.3f} mm'
+        pending = s.jacobian_quality is not None and not s.jacobian_quality['passed']
+        if pending and phase in ('wait_confirm', 'saved'):
+            warning = f'雅可比待定（{s.jacobian_quality["reason"]}），换针时自动探测'
+            message = '；'.join(filter(None, (warning, message)))
         current = self.latest if phase == 'failed' else best or self.latest
         scans = s.scans
         curves = {name: sorted(points) for name, points in s.curves.items()}
@@ -213,6 +222,7 @@ class AutoSession:
                              abort_requested=self.abort_requested, steps=s.moves, rounds=s.round,
                              max_moves=self.cfg.max_moves, elapsed_s=round(time.monotonic()-self.started, 2),
                              p0=best.xyz if best else None, jacobian=bool(s.jacobian),
+                             jacobian_pending=pending, jacobian_quality=s.jacobian_quality,
                              views=current.views if current else {}, ratios=s.ratios(current) if current else {},
                              peaks=peaks, curves=curves, scan_axis=active_axis.upper() if active_axis else None,
                              curve_peaks=curve_peaks, tip_holds=self.holds,
@@ -227,6 +237,8 @@ class AutoSession:
                 'z_travel_mm': s.z_travel_mm, 'z_constraints': s.z_constraints, 'xy_origin': s.origin,
                 'scans': s.scans, 'rounds': s.rounds, 'steps': s.moves, 'conclusion': conclusion,
                 'failure_reason': reason, 'grade': s.grade, 'jacobian': s.jacobian,
+                'jacobian_pending': s.jacobian_quality is not None and not s.jacobian_quality['passed'],
+                'jacobian_quality': s.jacobian_quality,
                 'elapsed_s': round(time.monotonic()-self.started, 2), 'confirmation': self.confirmation,
                 'best': {'p0': best.xyz, 'views': best.views, 'ratios': s.ratios(best)} if best else None,
                 'saved_path': self.saved_path}
@@ -463,13 +475,17 @@ class AutoBaseline(DeviceSampling):
         calibration = Path(self.ctx.calibration_path or cfg.vision.calibration)
         offset = load_tools(directory / 'tools.yaml')['tools'][f'tool{tool}']['offset_xyz']
         ratios = search.ratios(search.best)
-        views = [ViewCalib(n, search.best.views[n]['uv'], search.jacobian[n]['matrix'],
+        pending = not search.jacobian
+        views = [ViewCalib(n, search.best.views[n]['uv'], search.jacobian.get(n, {}).get('matrix'),
                            edge_width_px=float(search.best.views[n]['edge']), focus_percent=100*ratios[n],
                            focus_peak=search.peaks[n]['value'], peak_confirmed=True) for n in VIEWS]
         stamp = self.ctx.events.clock().isoformat()
         baseline = ToolTipBaseline(f'tool{tool}', search.best.xyz, views, offset, stamp,
-                                   'PLC 自动建立（双路焦点交会）', False, jacobian_measured_at=stamp,
-                                   jacobian_session=session.key, detector={n: detector_identity(cfg.tool_calibration.detection[n])
+                                   'PLC 自动建立（双路焦点交会）', jacobian_pending=pending,
+                                   jacobian_measured_at='' if pending else stamp,
+                                   jacobian_session='' if pending else session.key,
+                                   jacobian_quality=search.jacobian_quality,
+                                   detector={n: detector_identity(cfg.tool_calibration.detection[n])
                                                                          for n in VIEWS},
                                    baseline_rule='auto_focus_intersection_v1', focus_criteria=asdict(session.cfg))
         path, _ = persist_baseline(baseline, tool, directory, calibration, getattr(images, 'camera_settings', None))

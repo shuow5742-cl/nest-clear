@@ -11,6 +11,7 @@ from nest_clear.baseline.focus_rules import CAMERA_AXES, is_near_edge
 from nest_clear.guard import GuardError, station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip import fit_view_jacobian
+from nest_clear.tooltip.jacobian_quality import MAX_CONDITION, check_station_jacobians
 from nest_clear.tooltip.ref_cone_gap import (
     ClearanceEvaluation,
     OnlineJacobianEstimator,
@@ -143,6 +144,7 @@ class AutoSearch:
         self.best = None
         self.grade = None
         self.jacobian = {}
+        self.jacobian_quality = None
         self.last_verify = None
         self.last_scan_event = None
         self.verifications = []
@@ -591,11 +593,13 @@ class AutoSearch:
         a, b = -dy / length, dx / length
         return {'normal': [a, b], 'constant': a * last[0] + b * last[1], 'points': [first, last]}
 
+    def approach_start(self, point):
+        diagonal = self.cfg.approach_mm / math.sqrt(2)
+        return (point[0] - diagonal, point[1] - diagonal, point[2])
+
     def approach(self, point, stage):
         self.stage = stage
-        diagonal = self.cfg.approach_mm / math.sqrt(2)
-        before = (point[0] - diagonal, point[1] - diagonal, point[2])
-        yield from self.move(before)
+        yield from self.move(self.approach_start(point))
         sample = yield from self.move(point)
         if not self.at_position(sample, point):
             raise AutoBaselineFailed('最佳点实时坐标到位超差，请检查 PLC 到位信号和模组重复定位')
@@ -732,33 +736,111 @@ class AutoSearch:
             raise AutoBaselineFailed(self.focus_failure(best))
         return best, 'low'
 
-    def fit_jacobians(self, best, probe, returned):
-        radii = [self.cfg.jacobian_radius_mm]
-        fallback_radius = max(self.cfg.jacobian_radius_mm, self.cfg.approach_mm) + 0.05
-        if fallback_radius > radii[0] + 1e-8:
-            radii.append(fallback_radius)
-        if 0.5 > radii[-1] + 1e-8:
-            radii.append(0.5)
-        last_exc = None
-        for radius in radii:
-            local = [s for s in self.samples if s.detected and math.dist(s.xyz, best.xyz) <= radius + 1e-8
-                     and abs(s.xyz[2] - best.xyz[2]) <= self.cfg.arrival_tol_mm]
-            local.append(probe)
-            fitted = {}
-            try:
-                for name in VIEWS:
-                    fit = fit_view_jacobian([
-                        (np.subtract(s.xyz, returned.xyz), np.subtract(s.views[name]['uv'], returned.views[name]['uv']))
-                        for s in local
-                    ])
-                    fitted[name] = {'matrix': fit.jacobian.tolist(), 'rms_px': fit.rms_px,
-                                    'condition': fit.condition_number, 'samples_xyz': [s.xyz for s in local]}
-            except GuardError as exc:
-                last_exc = exc
-                continue
-            self.jacobian.update(fitted)
+    def jacobian_probe_target(self, best, axis, delta):
+        if axis < 2:
+            lo, hi = self.axis_bounds(best.xyz, axis)
+            limit = self.cfg.xy_hard_limit_mm
+            lo = max(lo, self.initial[axis] - limit)
+            hi = min(hi, self.initial[axis] + limit)
+        else:
+            lo = best.xyz[2]
+            hi = min(self.travel[2][1], self.initial[2] + self.cfg.z_limit_mm)
+        value = min(hi, max(lo, best.xyz[axis] + delta))
+        # Clip the wire coordinate even when the requested float is just inside.
+        if float(np.float32(value)) > hi:
+            value = self.wire_inside(hi, lower=False)
+        elif float(np.float32(value)) < lo:
+            value = self.wire_inside(lo, lower=True)
+        return axis_point(best.xyz, axis, value)
+
+    def probe_jacobian_axis(self, best, axis, delta, samples, attempts):
+        target = self.jacobian_probe_target(best, axis, delta)
+        info = {'axis': 'XYZ'[axis], 'requested_delta_mm': delta, 'target_xyz': target}
+        attempts.append(info)
+        if (target[axis] - best.xyz[axis]) * math.copysign(1, delta) <= self.cfg.arrival_tol_mm:
+            info['reason'] = '安全范围内没有探测空间'
             return
-        raise AutoBaselineFailed('最佳点附近的样本不足以拟合雅可比，请调整针尖位置后重新建立') from last_exc
+        return_target = axis_point(best.xyz, 2, self.wire_inside(best.xyz[2], lower=True))
+        waypoints = (target, self.approach_start(return_target), return_target) if axis < 2 else (target, return_target)
+        if self.moves + len(waypoints) > self.cfg.max_moves:
+            info['reason'] = '剩余步数不足以探测并回位'
+            return
+        try:
+            for point in waypoints:
+                self.check_hard_xy(point)
+                self.check_position(point)
+                self.check_position(tuple(float(np.float32(value)) for value in point))
+        except AutoBaselineFailed as exc:
+            info['reason'] = str(exc)
+            return
+
+        previous_moves = self.moves
+        probe = yield from self.move(target)
+        info.update(actual_xyz=probe.xyz, detected=probe.detected)
+        if self.moves == previous_moves:
+            info['reason'] = '探测受相机上边缘限制'
+            return
+        if probe.detected:
+            samples.append(probe)
+        if axis < 2:
+            returned = yield from self.approach(return_target, 'jacobian')
+        else:
+            returned = yield from self.move(return_target)
+        if returned.xyz[2] < best.xyz[2] or not self.at_position(returned, best.xyz):
+            raise AutoBaselineFailed('雅可比回位超差，请检查 PLC 到位信号和模组重复定位')
+        self.require_detection(returned, '最佳点复测')
+        samples.append(returned)
+
+    def measure_baseline_jacobians(self, best):
+        samples = [best]
+        samples.extend(s for s in self.samples if s is not best and s.detected
+                       and math.dist(s.xyz, best.xyz) <= self.cfg.jacobian_radius_mm + 1e-8
+                       and abs(s.xyz[2] - best.xyz[2]) <= self.cfg.arrival_tol_mm)
+        attempts = []
+        delta = self.cfg.jacobian_probe_mm
+        minimum = self.cfg.jacobian_min_excitation_mm
+        retry = max(delta, minimum) + 2 * self.cfg.arrival_tol_mm
+        for axis in range(3):
+            yield from self.probe_jacobian_axis(best, axis, delta, samples, attempts)
+        for axis in range(3):
+            if np.ptp([s.xyz[axis] for s in samples]) < minimum:
+                yield from self.probe_jacobian_axis(best, axis, retry if axis == 2 else -retry, samples, attempts)
+                if axis < 2 and np.ptp([s.xyz[axis] for s in samples]) < minimum:
+                    yield from self.probe_jacobian_axis(best, axis, retry, samples, attempts)
+        self.fit_jacobians(samples, attempts)
+
+    def fit_jacobians(self, samples, attempts):
+        xyz = np.asarray([s.xyz for s in samples])
+        spans = np.ptp(xyz, axis=0)
+        minimum = self.cfg.jacobian_min_excitation_mm
+        quality = {
+            'passed': False, 'excitation_mm': dict(zip('XYZ', spans.tolist())),
+            'min_excitation_mm': minimum, 'probes': attempts,
+        }
+        self.jacobian_quality = quality
+        insufficient = [f'{axis} {span:.3f} mm' for axis, span in zip('XYZ', spans) if span < minimum]
+        if insufficient:
+            quality['reason'] = f'激励不足（{"、".join(insufficient)}，最低 {minimum:g} mm）'
+            return
+        x = xyz - xyz.mean(axis=0)
+        fitted = {}
+        try:
+            for name in VIEWS:
+                uv = np.asarray([s.views[name]['uv'] for s in samples])
+                fit = fit_view_jacobian(list(zip(x, uv - uv.mean(axis=0))))
+                fitted[name] = {'matrix': fit.jacobian.tolist(), 'rms_px': fit.rms_px,
+                                'condition': fit.condition_number, 'samples_xyz': xyz.tolist()}
+        except GuardError as exc:
+            quality['reason'] = f'位移拟合失败（{exc}）'
+            return
+        quality.update(check_station_jacobians({name: row['matrix'] for name, row in fitted.items()}, self.mm_per_px))
+        condition = fitted['front']['condition']
+        quality['sample_condition_number'] = condition if math.isfinite(condition) else None
+        if not math.isfinite(condition) or condition > MAX_CONDITION:
+            reason = f'位移矩阵条件数 {condition:.1f} 超过 {MAX_CONDITION:g}'
+            quality.update(passed=False, reason='；'.join(filter(None, (quality['reason'], reason))))
+        if quality['passed']:
+            self.jacobian = fitted
 
     def search(self):
         first = yield None
@@ -775,24 +857,14 @@ class AutoSearch:
         self.origin = centered.xyz
         best, grade = yield from self.search_xy(centered)
         self.stage = 'jacobian'
-        probe = yield from self.move(axis_point(best.xyz, 2, best.xyz[2] + self.cfg.z_probe_mm))
-        if probe.xyz[2] - best.xyz[2] <= self.cfg.arrival_tol_mm:
-            raise AutoBaselineFailed('Z 上限处没有足够空间测雅可比，请调整针尖起点后重试')
-        self.require_detection(probe, '雅可比探测')
-        return_target = axis_point(best.xyz, 2, self.wire_inside(best.xyz[2], lower=True))
-        returned = yield from self.move(return_target)
-        if returned.xyz[2] < best.xyz[2] or not self.at_position(returned, best.xyz):
-            raise AutoBaselineFailed('雅可比回位超差，请检查 PLC 到位信号和模组重复定位')
-        self.require_detection(returned, '最佳点复测')
+        yield from self.measure_baseline_jacobians(best)
+        returned = self.current
         threshold = self.cfg.pass_ratio if grade == 'pass' else self.cfg.fallback_ratio
         if not self.accepted(returned, threshold):
             raise AutoBaselineFailed('雅可比探测后返回最佳点时清晰度下降，请检查模组重复定位和镜头对焦')
-        self.fit_jacobians(best, probe, returned)
         if self.cfg.ref_cone_guard == 'required':
-            try:
+            if self.jacobian:
                 self.set_guard_jacobians({name: self.jacobian[name]['matrix'] for name in VIEWS})
-            except ValueError as exc:
-                raise AutoBaselineFailed(str(exc)) from exc
             self.constrain_z(returned.xyz)
         self.best, self.grade = returned, grade
         self.stage = 'wait_confirm'

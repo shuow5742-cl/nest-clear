@@ -64,6 +64,7 @@ def load_baseline(path: str | Path) -> ToolTipBaseline:
                 "jacobian_pending",
                 "jacobian_measured_at",
                 "jacobian_session",
+                "jacobian_quality",
                 "camera_settings",
                 "detector",
                 "manual_override",
@@ -113,6 +114,7 @@ def load_baseline(path: str | Path) -> ToolTipBaseline:
             raw.get("manual_override", False),
             raw.get("baseline_rule"),
             raw.get("focus_criteria"),
+            raw.get("jacobian_quality"),
         )
     except (yaml.YAMLError, GuardError, ValueError, TypeError, OSError) as exc:
         raise ToolCalSchemaError(f"{path}: {exc}") from exc
@@ -131,6 +133,7 @@ def save_baseline(baseline: ToolTipBaseline, path: str | Path) -> None:
         **({"jacobian_pending": True} if baseline.jacobian_pending else {}),
         **({"jacobian_measured_at": baseline.jacobian_measured_at} if baseline.jacobian_measured_at else {}),
         **({"jacobian_session": baseline.jacobian_session} if baseline.jacobian_session else {}),
+        **({"jacobian_quality": dict(baseline.jacobian_quality)} if baseline.jacobian_quality else {}),
         **({"detector": baseline.detector} if baseline.detector else {}),
         **({"manual_override": True} if baseline.manual_override else {}),
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),

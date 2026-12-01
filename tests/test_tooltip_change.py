@@ -1,4 +1,5 @@
 """无 TCP 的换针对刀握手：模拟相机、命令文件和 PLC 坐标。"""
+import csv
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -11,14 +12,16 @@ from nest_clear.config import load_config
 from nest_clear.devices.calib_cameras import CalibCamera
 from nest_clear.flow.calibration import ConfirmCalibration, DetectTips, StartCalibration, SaveCompensation, CalibrationFailed
 from nest_clear.flow.modes import Mode
-from nest_clear.tooltip import ToolTipBaseline, ViewCalib
+from nest_clear.tooltip import ToolTipBaseline, ViewCalib, fit_view_jacobian
+from nest_clear.tooltip.jacobian_quality import check_station_jacobians
 from nest_clear.tooltip.store import save_baseline, load_baseline, initialize_tools, load_tools
 from nest_clear.tooloffset.commands import send
 from nest_clear.workers.calib_camera import CaptureImages
 
 ROOT = Path(__file__).resolve().parents[1]
+FIELD_T117 = ROOT / 'tests/data/t117'  # 20261130_autobase9, tool 2, task 357.
 P0 = (10., 20., 30.)
-J = {'front': ((20, 0, 0), (0, 0, 20)), 'side': ((0, 20, 0), (0, 0, 20))}
+J = {'front': ((74, 0, 0), (0, 0, 74)), 'side': ((0, 74, 0), (0, 0, 74))}
 
 class Board:
     def __init__(self, **values): self.data = values
@@ -125,6 +128,53 @@ def test_existing_jacobian_no_probe_and_limit_abort(rig):
     failed = CalibrationFailed(ctx); failed._blackboard = bb; failed.perform()
     assert bb.read('reply_func') == 131
 
+
+def test_t117_old_field_fit_reproduces_unobservable_y_column():
+    baseline = load_baseline(FIELD_T117 / 'tool2_baseline.yaml')
+    with (FIELD_T117 / 'auto_trace_fit_samples.csv').open() as stream:
+        rows = list(csv.DictReader(stream))
+    xyz = np.array([[float(row[f'actual_{axis}']) for axis in 'xyz'] for row in rows])
+    assert np.ptp(xyz, axis=0) == pytest.approx([.39715513, .0033315, .20002747], abs=1e-8)
+    matrices = {}
+    for view in baseline.views:
+        uv = np.array([[float(row[f'{view.name}_{pixel}']) for pixel in 'uv'] for row in rows])
+        fit = fit_view_jacobian(list(zip(xyz - baseline.p0, uv - view.target_uv)))
+        assert fit.condition_number == pytest.approx(60.21438294)
+        assert np.allclose(fit.jacobian, view.jacobian)
+        matrices[view.name] = fit.jacobian
+    quality = check_station_jacobians(matrices, {'front': .0127, 'side': .0135})
+    assert not quality['passed']
+    assert '景深方向 Y 串扰 134.2 px/mm' in quality['reason']
+    assert '侧面 Y 横向响应 42.8 px/mm' in quality['reason']
+
+
+def test_t117_field_baseline_starts_tool_change_probe(rig):
+    ctx, root = rig
+    path = root / 'tool2_baseline.yaml'
+    original = (FIELD_T117 / path.name).read_bytes()
+    path.write_bytes(original)
+    baseline = load_baseline(path)
+    bb = Board(request_func=110, task_id=357, mode=Mode.IDLE, actual=baseline.p0)
+    start = StartCalibration(ctx)
+    start._blackboard = bb
+    start.perform()
+    session = bb.read('tooltip_session')
+    assert session['probing']
+    assert all(v.jacobian is None for v in bb.read('tooltip_baseline').views)
+    assert path.read_bytes() == original
+    rejected = next(fields for name, fields in ctx.events.rows if name == 'tooltip_jacobian_rejected')
+    assert '景深方向 Y 串扰' in rejected['reason'] == session['jacobian_rejection']
+    session['images'].append({'raw': {}, 'overlay': {}})
+    bb.write('tooltip_points', {v.name: v.target_uv for v in baseline.views}, 'test')
+    bb.write('tooltip_focus', {v.name: {'coarse': False, 'focused': True} for v in baseline.views}, 'test')
+    node = ConfirmCalibration(ctx)
+    node._blackboard = bb
+    assert node.on_start() == Status.RUNNING, bb.read('error')
+    state = next(fields for name, fields in reversed(ctx.events.rows) if name == 'tooltip_state')
+    assert state['phase'] == 'probe'
+    assert state['jacobian_rejection'] == rejected['reason']
+    assert state['target'] == pytest.approx(np.asarray(baseline.p0) + [ctx.config.tool_calibration.probe_step_mm, 0, 0])
+
 class ClickProcess:
     def join(self, timeout=None): pass
     def is_alive(self): return False
@@ -193,7 +243,7 @@ def test_two_corrections_and_position_validation(rig):
 def test_manual_click_over_limit_recalculates_to_move(rig):
     ctx,_ = rig; bb,cameras = setup(rig, offset=(-1.5,0,0))
     node = frame(ctx,bb,cameras)
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(314,242), 'side':(320,242)})
+    node.process, node.connection = ClickProcess(), ClickPipe({'front':(298,242), 'side':(320,242)})
     assert node.on_running() == Status.RUNNING
     assert not node.too_large and not node.aligned
     assert command(ctx,node,'tooltip_confirm_move') == Status.SUCCESS
@@ -233,7 +283,7 @@ def test_final_coordinate_mismatch_rejected(rig):
 def test_manual_click_still_over_limit_can_only_abort(rig):
     ctx,_ = rig; bb,cameras = setup(rig, offset=(-1.5,0,0))
     node = frame(ctx,bb,cameras)
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(290,242), 'side':(320,242)})
+    node.process, node.connection = ClickProcess(), ClickPipe({'front':(210,242), 'side':(320,242)})
     assert node.on_running() == Status.RUNNING and node.too_large
     assert command(ctx,node,'tooltip_confirm_move') == Status.RUNNING
     assert bb.read('reply_func') is None

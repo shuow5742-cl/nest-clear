@@ -332,7 +332,7 @@ import json, os, sys, time
 from pathlib import Path
 from PIL import Image
 sys.modules.update(dict.fromkeys(('cv2', 'numpy', 'yaml')))
-from nest_clear.paths import live_image_file
+from nest_clear.paths import live_image_file, main_status_file, supervisor_state_file
 from nest_clear.ui.app import App
 from nest_clear.ui.demo import write_demo
 
@@ -405,12 +405,22 @@ try:
     check_enlarge('depth', app.depth_roi_pic, '下针深度 depthcal_roi')
 
     # 2) 自动对刀基准面板两路放大
-    app.select_page('baseline')
-    app.auto_baseline_panel.update_state({'session': 's1', 'active': True, 'stage': '采样', 'steps': 1, 'max_moves': 10}, False)
+    main_path = main_status_file(root_dir)
+    original_main = main_path.read_text(encoding='utf-8')
+    main = json.loads(original_main)
+    main.update(mode='对刀基准自动建立中',
+                auto_baseline={'session': 's1', 'active': True, 'stage': '采样', 'steps': 1, 'max_moves': 10})
+    main_path.write_text(json.dumps(main), encoding='utf-8')
+    supervisor_path = supervisor_state_file(root_dir)
+    supervisor = json.loads(supervisor_path.read_text(encoding='utf-8'))
+    supervisor.update(child_pid=os.getpid(), child_state='运行')
+    supervisor_path.write_text(json.dumps(supervisor), encoding='utf-8')
+    app.refresh()
     pump(6)
     check_enlarge('baseline', app.auto_baseline_panel.pictures['front'], '自动基准 auto_baseline_front')
     check_enlarge('baseline', app.auto_baseline_panel.pictures['side'], '自动基准 auto_baseline_side')
-    app.auto_baseline_panel.hide()
+    main_path.write_text(original_main, encoding='utf-8')
+    app.refresh()
 
     # 3) 异常详情 open_image 放大
     top_img = app.open_image(extra_path)

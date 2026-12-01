@@ -130,8 +130,10 @@ class AutoBaselinePanel:
         side_ratio = ratios.get('side')
         front_txt = f'{front_ratio:.1%}' if front_ratio is not None else '—'
         side_txt = f'{side_ratio:.1%}' if side_ratio is not None else '—'
-        summary = (f'{badge}     P0  {p0}     比值  正面 {front_txt} / 侧面 {side_txt}     雅可比  '
-                   f'{"已存" if state.get("saved") else "已测" if state.get("jacobian") else "—"}'
+        jacobian = '待定' if state.get('jacobian_pending') else '—'
+        if state.get('jacobian'):
+            jacobian = '已存' if state.get('saved') else '已测'
+        summary = (f'{badge}     P0  {p0}     比值  正面 {front_txt} / 侧面 {side_txt}     雅可比  {jacobian}'
                    f'     {state.get("rounds", 0)} 轮 / {state.get("steps", 0)} 步 / {state.get("elapsed_s", 0):.1f} s')
         if message and not active:
             summary += '\n' + message
