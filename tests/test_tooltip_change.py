@@ -10,7 +10,7 @@ import pytest
 from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.config import load_config
 from nest_clear.devices.calib_cameras import CalibCamera
-from nest_clear.flow.calibration import ConfirmCalibration, DetectTips, StartCalibration, SaveCompensation, CalibrationFailed
+from nest_clear.flow.calibration import CheckPosition, ConfirmCalibration, DetectTips, StartCalibration, SaveCompensation, CalibrationFailed
 from nest_clear.flow.modes import Mode
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib, fit_view_jacobian
 from nest_clear.tooltip.jacobian_quality import check_station_jacobians
@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIELD_T117 = ROOT / 'tests/data/t117'  # 20261130_autobase9, tool 2, task 357.
 P0 = (10., 20., 30.)
 J = {'front': ((74, 0, 0), (0, 0, 74)), 'side': ((0, 74, 0), (0, 0, 74))}
+STATION_J = {name: (jac[0], (0, 0, -74)) for name, jac in J.items()}
 
 class Board:
     def __init__(self, **values): self.data = values
@@ -45,17 +46,18 @@ def rig(tmp_path):
     ctx = SimpleNamespace(config=config, events=events)
     return ctx, tmp_path
 
-def setup(rig, tool=1, pending=False, offset=(0.,0.,0.)):
+def setup(rig, tool=1, pending=False, offset=(0.,0.,0.), *, p0=P0, actual=None, jacobians=J,
+          ref_v=400, target_v=242):
     ctx, root = rig
-    views = [ViewCalib(n, (320,242), None if pending else j) for n,j in J.items()]
-    baseline = ToolTipBaseline(f'tool{tool}', P0, views, ctx.config.tools[tool-1], jacobian_pending=pending)
+    views = [ViewCalib(n, (320, target_v), None if pending else j) for n,j in jacobians.items()]
+    baseline = ToolTipBaseline(f'tool{tool}', p0, views, ctx.config.tools[tool-1], jacobian_pending=pending)
     save_baseline(baseline, root / f'tool{tool}_baseline.yaml', tool=tool, source='test')
-    bb = Board(request_func=100 if tool == 1 else 110, task_id=1, mode=Mode.IDLE, actual=P0)
+    bb = Board(request_func=100 if tool == 1 else 110, task_id=1, mode=Mode.IDLE, actual=p0 if actual is None else actual)
     start = StartCalibration(ctx); start._blackboard = bb; start.perform()
-    bb.write('mode', Mode.CALIBRATING_1 if tool == 1 else Mode.CALIBRATING_2, 'test')
+    check = CheckPosition(ctx, True); check._blackboard = bb; check.perform()
     cameras = {}
-    for name, jac in J.items():
-        c = CalibCamera(name, {'backend':'mock','target_uv':[320,240], 'p0':P0, 'jacobian':jac, 'tip_offset':offset, 'ref_tip_uv':[320,400]}, lambda: bb.read('actual'))
+    for name, jac in jacobians.items():
+        c = CalibCamera(name, {'backend':'mock','target_uv':[320,240], 'p0':p0, 'jacobian':jac, 'tip_offset':offset, 'ref_tip_uv':[320,ref_v]}, lambda: bb.read('actual'))
         c.open(); cameras[name] = c
     return bb, cameras
 
@@ -81,6 +83,106 @@ def frame(ctx, bb, cameras):
 def command(ctx, node, name):
     send(ctx.events.directory, name)
     return node.on_running()
+
+
+@pytest.mark.parametrize('tool', [1, 2])
+@pytest.mark.parametrize('pending', [False, True])
+def test_off_p0_tool_change_fits_and_saves_true_compensation(rig, tool, pending):
+    ctx, root = rig
+    # The mock rasterizes to whole pixels. A 15px probe and the measured baseline
+    # silhouette endpoint isolate the coordinate-math regression from raster bias.
+    cfg = replace(ctx.config.tool_calibration, station_z_max_mm=0.0, tip_tolerance_mm=.009,
+                  probe_step_mm=15 / 74)
+    ctx.config = replace(ctx.config, tool_calibration=cfg)
+    p0 = (-11.308, 223.739, -34.425)
+    origin = tuple(np.asarray(p0) + [.51, -.78, .53])
+    tip_offset = (.1, -.2, .3)
+    bb, cameras = setup(rig, tool, pending, tip_offset, p0=p0, actual=origin,
+                        jacobians=STATION_J, target_v=242.49581699346)
+    session = bb.read('tooltip_session')
+    assert session['station_origin'] == session['last_position'] == origin
+    base = np.asarray(ctx.config.tools[tool - 1])
+    verify = CheckPosition(ctx, False)
+    verify._blackboard = bb
+    min_gap = ctx.config.tool_offset['align']['min_gap_mm']
+    from nest_clear.tooloffset.alignment import evaluate_collision_gap
+
+    for i in range(12):
+        node = frame(ctx, bb, cameras)
+        if node.aligned:
+            assert command(ctx, node, 'tooltip_confirm_result') == Status.SUCCESS
+            break
+        actual = np.asarray(bb.read('actual'))
+        assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
+        assert bb.read('reply_func') == (100 if tool == 1 else 110)
+        target = np.asarray(bb.read('reply_coordinates')[f'calibration{tool}_xyz'])
+        step = target - actual
+        assert np.max(np.abs(step)) <= cfg.max_step_mm + 1e-9
+        if pending and i < 4:
+            displacement = np.eye(3)[i] * cfg.probe_step_mm if i < 3 else np.zeros(3)
+            assert target == pytest.approx(np.asarray(origin) + displacement)
+        if step[2] < 0:
+            assert step[:2] == pytest.approx([0, 0])
+            if node.stage == '对准':
+                assert actual[:2] == pytest.approx((np.asarray(p0) - tip_offset)[:2], abs=.02)
+        pred, _ = evaluate_collision_gap(bb.read('tooltip_points'), bb.read('tooltip_ref_points'),
+                                         STATION_J, step)
+        assert pred.conservative_gap_mm >= min_gap
+        assert session['last_clearance']['conservative_gap_mm'] >= min_gap
+        assert session['rounds'][-1]['cumulative'] == pytest.approx(target - p0)
+        bb.write('actual', tuple(target), 'test')
+        verify.perform()
+    else:
+        pytest.fail('换针对刀未收敛')
+
+    assert bb.read('reply_func') == (111 if tool == 1 else 121)
+    finish = SaveCompensation(ctx)
+    finish._blackboard = bb
+    finish.perform()
+    assert bb.read('reply_func') == 130
+    assert session['delta'] == pytest.approx(-np.asarray(tip_offset), abs=.01)
+    expected = base - tip_offset
+    assert ctx.config.tools[tool - 1] == pytest.approx(expected, abs=.01)
+    assert load_tools(root/'tools.yaml')['tools'][f'tool{tool}']['offset_xyz'] == pytest.approx(expected, abs=.01)
+
+
+def test_downward_collision_allows_xy_but_replies_131_before_unsafe_z(rig):
+    ctx, _ = rig
+    p0 = (-11.308, 223.739, -34.425)
+    origin = tuple(np.asarray(p0) + [.3, -.3, .55])
+    bb, cameras = setup(rig, p0=p0, actual=origin, jacobians=STATION_J, ref_v=314)
+    node = frame(ctx, bb, cameras)
+    assert command(ctx, node, 'tooltip_confirm_move') == Status.SUCCESS
+    target = bb.read('reply_coordinates')['calibration1_xyz']
+    assert target[2] == origin[2]
+    assert bb.read('tooltip_session')['last_clearance']['conservative_gap_mm'] >= ctx.config.tool_offset['align']['min_gap_mm']
+    bb.write('actual', target, 'test')
+    bb.write('reply_coordinates', {}, 'test')
+    assert capture(ctx, bb, cameras) == Status.SUCCESS
+    node = ConfirmCalibration(ctx)
+    node._blackboard = bb
+    assert node.on_start() == Status.FAILURE
+    assert '标准尖间隙不足' in bb.read('error')
+    failed = CalibrationFailed(ctx)
+    failed._blackboard = bb
+    failed.perform()
+    assert bb.read('reply_func') == 131
+    assert bb.read('reply_coordinates') == {}
+
+
+def test_130_rechecks_clearance_for_actual_drift(rig):
+    ctx, _ = rig
+    p0 = (-11.308, 223.739, -34.425)
+    bb, cameras = setup(rig, p0=p0, jacobians=STATION_J, ref_v=323)
+    node = frame(ctx, bb, cameras)
+    assert node.aligned
+    assert command(ctx, node, 'tooltip_confirm_result') == Status.SUCCESS
+    bb.write('actual', (*p0[:2], p0[2] - .09), 'test')
+    finish = SaveCompensation(ctx)
+    finish._blackboard = bb
+    assert finish.on_start() == Status.FAILURE
+    assert '标准尖间隙不足' in bb.read('error')
+
 
 @pytest.mark.parametrize('tool', [1,2])
 def test_pending_probe_confirm_align_and_save(rig, tool):
@@ -118,7 +220,7 @@ def test_pending_probe_confirm_align_and_save(rig, tool):
     assert np.max(np.abs(expected - (np.asarray((1,2,3) if tool == 1 else (4,5,6)) + [.2,.2,0]))) < .1
 
 def test_existing_jacobian_no_probe_and_limit_abort(rig):
-    ctx,_ = rig; bb,cameras = setup(rig, offset=(-1.5,0,0))
+    ctx,_ = rig; bb,cameras = setup(rig, offset=(-2.2,0,0))
     node = frame(ctx,bb,cameras)
     assert node.too_large and not bb.read('tooltip_session')['probing']
     assert command(ctx,node,'tooltip_confirm_move') == Status.RUNNING
@@ -158,6 +260,7 @@ def test_t117_field_baseline_starts_tool_change_probe(rig):
     start = StartCalibration(ctx)
     start._blackboard = bb
     start.perform()
+    check = CheckPosition(ctx, True); check._blackboard = bb; check.perform()
     session = bb.read('tooltip_session')
     assert session['probing']
     assert all(v.jacobian is None for v in bb.read('tooltip_baseline').views)
@@ -166,6 +269,7 @@ def test_t117_field_baseline_starts_tool_change_probe(rig):
     assert '景深方向 Y 串扰' in rejected['reason'] == session['jacobian_rejection']
     session['images'].append({'raw': {}, 'overlay': {}})
     bb.write('tooltip_points', {v.name: v.target_uv for v in baseline.views}, 'test')
+    bb.write('tooltip_ref_points', {v.name: (v.target_uv[0], v.target_uv[1] + 160) for v in baseline.views}, 'test')
     bb.write('tooltip_focus', {v.name: {'coarse': False, 'focused': True} for v in baseline.views}, 'test')
     node = ConfirmCalibration(ctx)
     node._blackboard = bb
@@ -187,7 +291,7 @@ class ClickPipe:
     def close(self): pass
 
 def test_click_recalculates_and_changes_decision(rig):
-    ctx,_ = rig; bb,cameras = setup(rig, offset=(-1.5,0,0))
+    ctx,_ = rig; bb,cameras = setup(rig, offset=(-2.2,0,0))
     node = frame(ctx,bb,cameras)
     assert node.too_large
     node.process, node.connection = ClickProcess(), ClickPipe({'front':(320,242), 'side':(320,242)})
@@ -241,7 +345,7 @@ def test_two_corrections_and_position_validation(rig):
     assert bb.read('tooltip_session')['iterations'] == 2
 
 def test_manual_click_over_limit_recalculates_to_move(rig):
-    ctx,_ = rig; bb,cameras = setup(rig, offset=(-1.5,0,0))
+    ctx,_ = rig; bb,cameras = setup(rig, offset=(-2.2,0,0))
     node = frame(ctx,bb,cameras)
     node.process, node.connection = ClickProcess(), ClickPipe({'front':(298,242), 'side':(320,242)})
     assert node.on_running() == Status.RUNNING
@@ -281,9 +385,9 @@ def test_final_coordinate_mismatch_rejected(rig):
     assert (root/'tools.yaml').read_bytes() == before
 
 def test_manual_click_still_over_limit_can_only_abort(rig):
-    ctx,_ = rig; bb,cameras = setup(rig, offset=(-1.5,0,0))
+    ctx,_ = rig; bb,cameras = setup(rig, offset=(-2.2,0,0))
     node = frame(ctx,bb,cameras)
-    node.process, node.connection = ClickProcess(), ClickPipe({'front':(210,242), 'side':(320,242)})
+    node.process, node.connection = ClickProcess(), ClickPipe({'front':(110,242), 'side':(320,242)})
     assert node.on_running() == Status.RUNNING and node.too_large
     assert command(ctx,node,'tooltip_confirm_move') == Status.RUNNING
     assert bb.read('reply_func') is None

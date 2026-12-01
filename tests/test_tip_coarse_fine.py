@@ -61,11 +61,13 @@ def test_defocus_hold_and_clear_alignment(monkeypatch):
     config = load_config('config/nest_clear.yaml', require_tools=False)
     events = Events()
     node = PrepareCalibrationReply(SimpleNamespace(config=config, events=events))
-    session = {'tool': 1, 'iterations': 0, 'offset': False, 'ended': False}
+    session = {'tool': 1, 'iterations': 0, 'offset': False, 'ended': False, 'station_origin': (0, 0, 0)}
     focus = {'front': {'focused': False, 'edge_width_px': 12, 'width_px': 16, 'coarse': False, 'max_edge_width_px': 6.0},
              'side': {'focused': True, 'edge_width_px': 2, 'width_px': 16, 'coarse': False, 'max_edge_width_px': 6.0}}
     board = Board(tooltip_session=session, tooltip_result=SimpleNamespace(delta_xyz=np.zeros(3)),
-                  tooltip_focus=focus, actual=(0, 0, 0), task_id=1)
+                  tooltip_focus=focus, actual=(0, 0, 0), task_id=1,
+                  tooltip_points={'front': (320, 240), 'side': (320, 240)},
+                  tooltip_ref_points={'front': (320, 400), 'side': (320, 400)})
     node._blackboard = board
     node.perform()
     assert board.read('reply_func') == 100

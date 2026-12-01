@@ -760,7 +760,10 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
     start = StartCalibration(ctx)
     start._blackboard = bb
     start.perform()
-    bb.write("mode", Mode.CALIBRATING_2, "test")
+    from nest_clear.flow.calibration import CheckPosition
+    check = CheckPosition(ctx, True)
+    check._blackboard = bb
+    check.perform()
 
     # 模拟新工具装夹偏移 (+0.25, -0.15, 0) mm
     offset = (0.25, -0.15, 0.0)

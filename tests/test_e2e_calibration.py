@@ -149,7 +149,7 @@ def test_failures_recover_to_idle(rig, case):
     actual = P0
     error = (0, 0, 0)
     if case == "initial":
-        actual = (11, 20, 30)
+        object.__setattr__(app.config.tool_calibration, "station_z_max_mm", 0.0)
     elif case == "arrival":
         error = (0.2, 0, 0)
     elif case == "iterations":
@@ -213,8 +213,9 @@ def test_finish_saves_compensation(rig, tool, monkeypatch):
     pick = next(r for r in records if r["func_code"] == 3)
     expected1 = expected if tool == 1 else (1, 2, 3)
     expected2 = expected if tool == 2 else (0, 0, 0)
-    assert pick["pick1_xyz"] == pytest.approx([1 + expected1[0], expected1[1], expected1[2]])
-    assert pick["pick2_xyz"] == pytest.approx([1 + expected2[0], expected2[1], expected2[2]])
+    depth = app.config.pick_depth_z
+    assert pick["pick1_xyz"] == pytest.approx([1 + expected1[0], expected1[1], depth + expected1[2]])
+    assert pick["pick2_xyz"] == pytest.approx([1 + expected2[0], expected2[1], depth + expected2[2]])
     assert {plc.contract["pick1_x"].address, plc.contract["pick2_x"].address} <= {address for address, _ in plc.writes}
 
 
@@ -233,13 +234,38 @@ def test_finish_inconsistent_and_unfinished(rig):
 
 def test_finish_without_offset_and_realtime_check(rig):
     plc, app, _ = rig
-    records = plc.start_tool_calibration(1, P0, timeout_s=5, finish=True, final_error=(0.02, 0, 0))
+    actual = (P0[0] + .51, *P0[1:])
+    offset(app, (.51, 0, 0))
+    records = plc.start_tool_calibration(1, actual, timeout_s=5, finish=True, final_error=(0.02, 0, 0))
+    assert [r['func_code'] for r in records] == [111, 130]
     assert records[-1]["func_code"] == 130
-    plc.set_actual_xyz(P0)
+    plc.set_actual_xyz(actual)
     assert plc.wait_reply(plc.request(100, tool_id=2), 5)["func_code"] == 111
     plc.set_calibration_final(1, P0)
     plc.set_actual_xyz((11, 20, 30))
     assert plc.wait_reply(plc.request(130, tool_id=2), 5)["func_code"] == 131
+
+
+def test_t118_task_98_field_arrival_replay(rig):
+    plc, app, path = rig
+    # 20261130_change1 / 194547_9038, tooltip_arrival (task 98, 100, 40905=2).
+    p0 = (-11.307598749796549, 223.73861694335938, -34.425254821777344)
+    actual = (-10.795762538909912, 222.96011352539062, -33.89090347290039)
+    views = tuple(replace(view, jacobian=(tuple(view.jacobian[0]), (0, 0, -74))) for view in VIEWS)
+    save_baseline(ToolTipBaseline('tool1', p0, views, app.config.tools[0]),
+                  path / 'tool1_baseline.yaml', tool=1, source='test')
+    for view in views:
+        app.calib_camera.cameras[view.name].config.update(p0=p0, jacobian=view.jacobian)
+    plc.set_actual_xyz(actual)
+    plc.task_id = 97
+    first = plc.wait_reply(plc.request(100, tool_id=2), 5)
+    assert first['func_code'] == 100
+    assert first['calibration1_xyz'][2] == pytest.approx(actual[2])
+    rows = [json.loads(line) for line in next((path / 'runs').glob('*/*/events.jsonl')).read_text().splitlines()]
+    arrival = next(row for row in rows if row['event'] == 'tooltip_arrival' and row['task_id'] == 98)
+    assert arrival['actual'] == pytest.approx(actual)
+    assert arrival['target'] is None and arrival['stable'] and not arrival['timed_out']
+    assert not any(row['event'] == 'tooltip_failed' for row in rows)
 
 
 def test_finish_save_failure(rig, monkeypatch):
@@ -250,7 +276,7 @@ def test_finish_save_failure(rig, monkeypatch):
         raise OSError("injected save failure")
     monkeypatch.setattr("nest_clear.flow.calibration.save_tools", broken)
     records = plc.start_tool_calibration(1, P0, timeout_s=5, finish=True)
-    assert records[-1]["func_code"] == 131
+    assert records[-1]["func_code"] == 999
     assert app.config.tools == old and (path / "tools.yaml").read_bytes() == before
 
 

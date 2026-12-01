@@ -61,20 +61,21 @@ def fail(reason: str, hint: str = "检查对刀基准、相机和设备位置。
     raise GuardError("TOOLTIP-FAILED", reason, "对刀", hint)
 
 
-def _session_station_travel(ctx: FlowContext, bb: object, session: dict) -> tuple[tuple[float, float], ...]:
+def _session_station_travel(ctx: FlowContext, session: dict) -> tuple[tuple[float, float], ...]:
     """构造换针对刀会话的对刀站允许范围：以首个请求实际坐标为中心 XY±3、Z≤0。"""
-    origin = session.get("station_origin")
-    if origin is None:
-        actual = bb.read("actual", None)
-        if actual is not None and len(actual) == 3:
-            origin = tuple(float(v) for v in actual)
-            session["station_origin"] = origin
-    if origin is None:
-        baseline = bb.read("tooltip_baseline", None)
-        if baseline is not None:
-            origin = tuple(float(v) for v in baseline.p0)
     cfg = ctx.config.tool_calibration
-    return station_travel(origin, xy_half=cfg.station_xy_half_mm, z_max=cfg.station_z_max_mm)
+    return station_travel(session["station_origin"], xy_half=cfg.station_xy_half_mm, z_max=cfg.station_z_max_mm)
+
+
+def _correction_step(delta, cfg):
+    """Z 下行前先消除超差的 XY；每轮执行后重新采图求解。"""
+    step = np.clip(delta, -cfg.max_step_mm, cfg.max_step_mm)
+    if step[2] < 0:
+        if np.any(np.abs(delta[:2]) > cfg.tip_tolerance_mm):
+            step[2] = 0
+        else:
+            step[:2] = 0
+    return step
 
 
 def change_mode(bb: object, ctx: FlowContext, target: Mode, name: str) -> None:
@@ -112,7 +113,7 @@ class SaveCompensation(Instant):
         baseline = bb.read("tooltip_baseline")
         actual = bb.read("actual")
         settle = bb.read("actual_settle", None)
-        expected = session["last_position"] if session["offset"] else baseline.p0
+        expected = session["aligned_position"]
         cfg = self.ctx.config.tool_calibration
         tol = float(getattr(cfg, "final_check_tol_mm", DEFAULT_FINAL_CHECK_TOL_MM))
         try:
@@ -129,6 +130,11 @@ class SaveCompensation(Instant):
                 f"各轴差 {diff_text} mm，允差 {tol:g} mm（{format_settle_diagnostic(settle)}）"
             )
         final = tuple(float(v) for v in actual)
+        guard_position(final, _session_station_travel(self.ctx, session), "换针对刀130核对")
+        _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"),
+                                 tuple(a - b for a, b in zip(final, expected)), observation_xyz=expected)
+        # 同一基准像素对应同一工具尖空间点，新针所需的模组位移 Δ = P_final − P0。
+        # 挑取坐标使用目标 + 工具补偿，故持久化的绝对补偿 = 基准补偿 + Δ。
         result = compute_compensation(baseline, final)
         new = tuple(float(x) for x in result.offset_xyz)
         delta = [float(x) for x in result.delta_xyz]
@@ -173,13 +179,7 @@ def _record_tooltip_arrival(bb: object, res: object) -> None:
 
 
 def _tooltip_130_target(bb: object):
-    session = bb.read("tooltip_session", None)
-    baseline = bb.read("tooltip_baseline", None)
-    if not session:
-        return None
-    if session.get("offset") and session.get("last_position") is not None:
-        return session["last_position"]
-    return baseline.p0 if baseline is not None else None
+    return (bb.read("tooltip_session", None) or {}).get("aligned_position")
 
 
 def finish_branch(ctx: FlowContext) -> TreeNode:
@@ -219,6 +219,7 @@ class StartCalibration(Instant):
                              start_token=self.ctx.events.clock().isoformat(), tool=tool, plc_tool_id=bb.read('plc_tool_id'),
                              phase='starting', message='检查基准和到位')
         session = {"tool": tool, "iterations": 0, "offset": False, "last_position": None,
+                   "aligned_position": None,
                    "ended": False, "start_time": self.ctx.events.clock().isoformat(),
                    "task_ids": [bb.read("task_id")], "images": [], "delta": None,
                    "old_compensation": list(self.ctx.config.tools[tool - 1]), "new_compensation": None,
@@ -262,8 +263,9 @@ class StartCalibration(Instant):
         session['probe_samples'] = []
         session['rounds'] = []
         bb.write("tooltip_baseline", baseline, self.name)
-        session["last_position"] = baseline.p0
+        bb.write("tooltip_guard_jacobian_cache", None, self.name)
         bb.write("tooltip_session", session, self.name)
+        self.ctx.events.emit("tooltip_target", target_uv={view.name: view.target_uv for view in baseline.views})
 
 
 class RecordTask(Instant):
@@ -303,7 +305,7 @@ class ArchiveTips(Instant):
 
 
 class CheckPosition(Instant):
-    """逐轴核对初始位置或上次偏移位置。"""
+    """记录稳定的首轮坐标，或核对上次下发位置。"""
     def __init__(self, ctx: FlowContext, start: bool) -> None:
         """绑定对刀配置和事件记录器。"""
         super().__init__(name="检查对刀实时位置")
@@ -316,20 +318,26 @@ class CheckPosition(Instant):
         if not session or (not self.start and session["ended"]):
             fail("对刀会话不存在或已经结束")
         actual = bb.read("actual")
-        expected = session["last_position"]
-        tol = self.ctx.config.tool_calibration.position_tolerance_mm
-        ok = len(actual) == 3 and all(math.isfinite(a) and abs(a - b) <= tol for a, b in zip(actual, expected))
-        self.ctx.events.emit("tooltip_position_check", task_id=bb.read("task_id"), tool=session["tool"],
-                             actual=actual, expected=expected, tolerance_mm=tol, ok=ok)
-        if not ok:
-            fail(f"对刀位置超差：实际 {format_pose(actual)}，期望 {format_pose(expected)}，公差 {tol} mm")
-        if self.start and session.get("station_origin") is None:
-            session["station_origin"] = tuple(float(v) for v in actual)
-        guard_position(
-            actual,
-            _session_station_travel(self.ctx, bb, session),
-            f"对刀实时位置 Task_ID={bb.read('task_id')} 工具 {session['tool']}",
-        )
+        expected = None if self.start else session["last_position"]
+        tol = None if self.start else self.ctx.config.tool_calibration.position_tolerance_mm
+        ok = False
+        try:
+            if self.start:
+                settle = bb.read("actual_settle", None)
+                if settle is not None and not settle["stable"]:
+                    fail(f"对刀起点实时坐标未稳定（{format_settle_diagnostic(settle)}）")
+                session["station_origin"] = session["last_position"] = tuple(float(v) for v in actual)
+            elif not check_final_position(actual, expected, tol)[0]:
+                fail(f"对刀位置超差：实际 {format_pose(actual)}，期望 {format_pose(expected)}，公差 {tol} mm")
+            guard_position(
+                actual,
+                _session_station_travel(self.ctx, session),
+                f"对刀实时位置 Task_ID={bb.read('task_id')} 工具 {session['tool']}",
+            )
+            ok = True
+        finally:
+            self.ctx.events.emit("tooltip_position_check", task_id=bb.read("task_id"), tool=session["tool"],
+                                 actual=actual, expected=expected, tolerance_mm=tol, ok=ok)
         if self.start:
             target = Mode.CALIBRATING_1 if session["tool"] == 1 else Mode.CALIBRATING_2
             change_mode(bb, self.ctx, target, self.name)
@@ -362,6 +370,7 @@ class CaptureTipFrames(CallWorker):
 
     def on_start(self):
         self._blackboard.write('error', None, self.name)
+        self._blackboard.write('error_type', None, self.name)
         self._blackboard.write('error_diagnostic', None, self.name)
         status = super().on_start()
         if status == Status.FAILURE:
@@ -375,14 +384,19 @@ class CaptureTipFrames(CallWorker):
         return status
 
 
-def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
-    """换针对刀前复核标定尖，检查当前与移动后的保守竖直间隙并仅拦明显识别错误。"""
+def _require_tooltip_reference(bb):
     ref_error = bb.read("tooltip_ref_error", None)
     if ref_error:
         fail(f"对刀标定尖不可识别：{ref_error}", "检查标定尖是否进入对刀相机视野及背光均匀性。")
     ref_points = bb.read("tooltip_ref_points", None)
-    if not ref_points:
-        return
+    if not ref_points or any(ref_points.get(view) is None for view in ("front", "side")):
+        fail("对刀标定尖不可识别：缺少双路标定尖坐标")
+    return ref_points
+
+
+def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0), *, observation_xyz=None):
+    """换针对刀前复核标定尖，检查当前与移动后的保守竖直间隙并仅拦明显识别错误。"""
+    ref_points = _require_tooltip_reference(bb)
     baseline = bb.read("tooltip_baseline", None)
     jacobians = {view.name: view.jacobian for view in baseline.views} if baseline is not None else {}
     align_cfg = ctx.config.tool_offset.get("align", {})
@@ -398,7 +412,7 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
     scale_margin_ratio = float(align_cfg.get("scale_mode_relative_tol", AlignConfig.scale_mode_relative_tol))
 
     live_session = bb.read("tooltip_session", None)
-    actual = bb.read("actual", None)
+    actual = observation_xyz if observation_xyz is not None else bb.read("actual", None)
     if (
         isinstance(live_session, dict)
         and all(jacobians.get(v) is not None for v in ("front", "side"))
@@ -435,12 +449,15 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0)):
     except (ValueError, np.linalg.LinAlgError) as exc:
         fail(str(exc), "检查两路标定尖视野及识别状态。")
 
-    worst_eval = cur_eval if cur_eval.conservative_gap_mm <= pred_eval.conservative_gap_mm else pred_eval
+    # PLC 的 Z− 是下行。即使相机模型的 Z 符号相反，仍按至少相同的间隙缩减量约束下行。
+    down_gap = cur_eval.conservative_gap_mm + min(0.0, float(move_xyz[2]))
+    gap = min(down_gap, pred_eval.conservative_gap_mm)
+    worst_eval = cur_eval if down_gap <= pred_eval.conservative_gap_mm else pred_eval
     if isinstance(live_session, dict):
-        live_session["last_clearance"] = worst_eval.to_dict()
-    gap = float(worst_eval.conservative_gap_mm)
+        live_session["last_clearance"] = {**worst_eval.to_dict(), "conservative_gap_mm": gap}
     if gap < min_gap:
-        if isinstance(live_session, dict):
+        # 保留当前实测间隙已不足的 999；拒绝尚未执行的危险目标属于业务失败。
+        if isinstance(live_session, dict) and observation_xyz is None and cur_eval.conservative_gap_mm < min_gap:
             live_session["measurement_exception"] = True
         fail(
             f"标准尖间隙不足（保守竖直间隙 {gap:.3f} mm < {min_gap:g} mm，余量 {worst_eval.uncertainty_margin_mm:.3f} mm）",
@@ -521,7 +538,7 @@ class DetectTips(Instant):
                 points[view], targets[view], paths["raw"].get(view), focus=focus,
                 um_per_px=visual['main_um_per_px' if view == 'front' else 'aux_um_per_px'],
                 radius_mm=visual['main_tol_mm'], threshold=cfg.detection[view]['threshold'],
-                hold=holds.get(view)) if archive else None
+                hold=holds.get(view), ref_point=(ref_points or {}).get(view)) if archive else None
         bb.write("tooltip_points", points, self.name)
         if reason:
             self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=False,
@@ -556,6 +573,7 @@ class SolveTips(Instant):
         if any(points[v] is None for v in points):
             self.ctx.events.emit("tooltip_reliability", task_id=bb.read("task_id"), reliable=False, reasons=reasons)
             fail("；".join(reasons), "检查背光与曝光，以及针尖是否在画面内。")
+        # J Δxyz = target_uv − measured_uv；解是从本轮实际位置出发的位移。
         result = solve_correction(points, baseline, primary_view="front")
         estimates = result.axis_estimates["z"]
         if "front" not in estimates:
@@ -727,7 +745,7 @@ class PrepareCalibrationReply(Instant):
                 fail("针尖在对准位置仍不清晰，镜头焦点与基准位置不一致", "检查对焦/针尖是否在景深内。")
         if aligned and focused:
             _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"), (0.0, 0.0, 0.0))
-            session["ended"] = True
+            session.update(ended=True, aligned_position=tuple(bb.read("actual")))
             func = 111 if tool == 1 else 121
             coordinates = {}
             self.ctx.events.emit("tooltip_aligned", task_id=bb.read("task_id"), tool=tool,
@@ -735,9 +753,14 @@ class PrepareCalibrationReply(Instant):
         else:
             if session["iterations"] >= self.ctx.config.tool_calibration.max_iterations:
                 fail(f"对刀偏移超过最大次数 {session['iterations']}")
-            xyz = tuple(float(a + d) for a, d in zip(bb.read("actual"), result.delta_xyz))
-            guard_position(xyz, _session_station_travel(self.ctx, bb, session), f"对刀 Task_ID={bb.read('task_id')} 工具 {tool}")
-            _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"), result.delta_xyz)
+            actual = bb.read("actual")
+            travel = _session_station_travel(self.ctx, session)
+            where = f"对刀 Task_ID={bb.read('task_id')} 工具 {tool}"
+            guard_position(tuple(np.asarray(actual) + result.delta_xyz), travel, where)
+            delta = _correction_step(result.delta_xyz, self.ctx.config.tool_calibration)
+            xyz = tuple(float(a + d) for a, d in zip(actual, delta))
+            guard_position(xyz, travel, where)
+            _check_tooltip_collision(self.ctx, bb, bb.read("tooltip_points"), delta)
             func = 100 if tool == 1 else 110
             coordinates = {f"calibration{tool}_xyz": xyz}
             session.update(iterations=session["iterations"] + 1, offset=True, last_position=xyz)
@@ -776,7 +799,9 @@ class CalibrationFailed(Instant):
         bb.write("tooltip_session", None, self.name)
         bb.write("tooltip_baseline", None, self.name)
         bb.write("reply_diagnostic", bb.read("error_diagnostic", None) or diagnostic(reason, code="TOOLTIP-FAILED", where="换针对刀", hint="检查对刀基准、相机和设备位置。"), self.name)
-        bb.write("reply_func", 999 if session and session.get("measurement_exception") else 131, self.name)
+        error_type = bb.read("error_type", None)
+        unexpected = (session and session.get("measurement_exception")) or error_type not in (None, "GuardError")
+        bb.write("reply_func", 999 if unexpected else 131, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
 
@@ -802,6 +827,8 @@ class ConfirmCalibration(TreeNode):
             return self.prepare()
         except Exception as exc:
             self._blackboard.write('error', str(exc), self.name)
+            self._blackboard.write('error_type', type(exc).__name__, self.name)
+            self._blackboard.write('error_diagnostic', diagnostic(exc, where=self.name), self.name)
             return Status.FAILURE
 
     def publish(self, phase, message, **fields):
@@ -857,7 +884,7 @@ class ConfirmCalibration(TreeNode):
             bb.write('tooltip_baseline', measured, self.name)
             session.update(probing=False, probe_samples=samples, jacobian_status='本次测得', jacobian_quality=quality)
             self.ctx.events.emit('tooltip_jacobian', tool=session['tool'], quality=session['jacobian_quality'], samples=samples)
-        except Exception as exc:
+        except (GuardError, ValueError, np.linalg.LinAlgError) as exc:
             fail('雅可比测量质量不合格：检查针尖识别/对焦', str(exc))
 
     def prepare(self):
@@ -867,6 +894,7 @@ class ConfirmCalibration(TreeNode):
             if not session['probing']:
                 solve = SolveTips(self.ctx); solve._blackboard = bb; solve.perform()
             fail('相机无法识别针尖：检查针尖识别/对焦')
+        _require_tooltip_reference(bb)
         if session['probing']:
             focus = bb.read('tooltip_focus')
             if any(focus[v]['coarse'] or not focus[v]['focused'] for v in ('front', 'side')):
@@ -876,12 +904,27 @@ class ConfirmCalibration(TreeNode):
         if session['probing'] and len(session['probe_samples']) == 4:
             self.fit_probe()
         baseline = bb.read('tooltip_baseline'); actual = np.asarray(bb.read('actual'), dtype=float)
+        travel = _session_station_travel(self.ctx, session)
+        where = f"对刀工具 {session['tool']}"
+        self.take_probe_sample = session['probing']
         if session['probing']:
-            index = len(session['probe_samples']); p0 = np.asarray(baseline.p0)
-            target = p0.copy()
-            if index < 3: target[index] += cfg.probe_step_mm
-            delta = target - actual; aligned = False
-            message = f'探测中 第{index + 1}/4步：' + (f'探测移动 +{cfg.probe_step_mm:g}mm {"XYZ"[index]}，用于测量相机像素与模组移动关系' if index < 3 else '返回 P0')
+            index = len(session['probe_samples'])
+            target = np.array(session['station_origin'])
+            if index < 3:
+                target[index] += cfg.probe_step_mm
+            delta = target - actual
+            if delta[2] < 0 and np.any(delta[:2]):
+                if np.any(np.abs(delta[:2]) > cfg.tip_tolerance_mm):
+                    target[2] = actual[2]
+                    self.take_probe_sample = False
+                else:
+                    target[:2] = actual[:2]
+                delta = target - actual
+            aligned = False
+            too_large = bool(np.any(np.abs(delta) > cfg.max_step_mm + 1e-9))
+            message = f'探测中 第{index + 1}/4步：' + (
+                '先恢复探测目标 XY' if not self.take_probe_sample else
+                f'探测移动 +{cfg.probe_step_mm:g}mm {"XYZ"[index]}' if index < 3 else '返回会话起点')
             stage = '探测'
         else:
             solve = SolveTips(self.ctx); solve._blackboard = bb
@@ -891,17 +934,26 @@ class ConfirmCalibration(TreeNode):
                 self.aligned = False; self.too_large = True
                 self.publish('limit', str(exc) + '，请手动点击或放弃')
                 return Status.RUNNING
-            result = bb.read('tooltip_result'); delta = np.asarray(result.delta_xyz)
+            result = bb.read('tooltip_result')
             aligned = is_aligned(result, cfg.tip_tolerance_mm)
+            goal = actual + result.delta_xyz
+            too_large = bool(not aligned and np.any(np.abs(goal - baseline.p0) > cfg.max_total_mm + 1e-9))
+            if not aligned and not too_large:
+                guard_position(tuple(goal), travel, where)
+            if aligned:
+                delta = np.zeros(3)
+            elif too_large:
+                delta = result.delta_xyz
+            else:
+                delta = _correction_step(result.delta_xyz, cfg)
             target = actual + delta
             message = '已在范围内，请确认' if aligned else '等待确认移动'
             stage = '对准'
             if not aligned and session['iterations'] >= cfg.max_iterations:
                 fail(f"对刀偏移超过最大次数 {session['iterations']}")
-        too_large = bool(np.any(np.abs(delta) > cfg.max_step_mm + 1e-9) or np.any(np.abs(target - baseline.p0) > cfg.max_total_mm + 1e-9))
         if not aligned and not too_large:
-            guard_position(tuple(target), _session_station_travel(self.ctx, bb, session), f"对刀工具 {session['tool']}")
-        _check_tooltip_collision(self.ctx, bb, points, (0.0, 0.0, 0.0) if (aligned or too_large) else tuple(float(v) for v in delta))
+            guard_position(tuple(target), travel, where)
+        _check_tooltip_collision(self.ctx, bb, points, (0.0, 0.0, 0.0) if too_large else delta)
         if too_large:
             message = '修正量过大，疑似识别错误，请手动点击或放弃'
         self.aligned, self.too_large, self.target, self.delta, self.stage = aligned, too_large, target, delta, stage
@@ -947,7 +999,8 @@ class ConfirmCalibration(TreeNode):
                         paths['overlay'][view.name] = archive.calibration(bb.read('tooltip_images')[view.name], session['tool'], bb.read('task_id'), paths['iteration'], view.name,
                                             points[view.name], view.target_uv, paths['raw'].get(view.name), focus=focus,
                                             um_per_px=visual['main_um_per_px' if view.name == 'front' else 'aux_um_per_px'], radius_mm=visual['main_tol_mm'], manual=True,
-                                            threshold=self.ctx.config.tool_calibration.detection[view.name]['threshold'])
+                                            threshold=self.ctx.config.tool_calibration.detection[view.name]['threshold'],
+                                            ref_point=(bb.read('tooltip_ref_points') or {}).get(view.name))
                 self.manual = True
                 return self.prepare()
             from .tool_offset import reader
@@ -966,6 +1019,8 @@ class ConfirmCalibration(TreeNode):
                 parent, child = mp.get_context('spawn').Pipe(False); self.connection = parent
                 self.process = mp.get_context('spawn').Process(target=_click_process, args=(child, bb.read('tooltip_images'), bb.read('tooltip_points'), session['tool']))
                 self.process.start(); child.close(); self.publish('clicking', '请依次点选两台相机的针尖'); return Status.RUNNING
+            # 确认只发布已通过当前及目标间隙检查的坐标。
+            _check_tooltip_collision(self.ctx, bb, bb.read('tooltip_points'), self.delta)
             now = self.ctx.events.clock().isoformat()
             row = dict(session.pop('pending'), iteration=len(session['rounds']) + 1, confirmed_at=now)
             if self.aligned:
@@ -974,12 +1029,15 @@ class ConfirmCalibration(TreeNode):
             save_session_record(self.ctx, session, '进行中')
             self.ctx.events.emit('tooltip_confirmed', task_id=bb.read('task_id'), tool=session['tool'], **row)
             if self.aligned:
-                session['ended'] = True; func = 111 if session['tool'] == 1 else 121; coords = {}
+                session.update(ended=True, aligned_position=tuple(bb.read('actual')))
+                func = 111 if session['tool'] == 1 else 121; coords = {}
                 self.ctx.events.emit('tooltip_aligned', task_id=bb.read('task_id'), tool=session['tool'], iterations=session['iterations'])
                 self.publish('wait130', '等待 PLC 130')
             else:
-                if session['probing']: session['probe_samples'].append(self.sample)
-                else: session['iterations'] += 1
+                if self.take_probe_sample:
+                    session['probe_samples'].append(self.sample)
+                elif not session['probing']:
+                    session['iterations'] += 1
                 func = 100 if session['tool'] == 1 else 110
                 target = tuple(float(v) for v in self.target)
                 session.update(offset=True, last_position=target)
@@ -989,7 +1047,10 @@ class ConfirmCalibration(TreeNode):
             bb.write('reply_func', func, self.name); bb.write('reply_coordinates', coords, self.name); bb.write('reply_tool', session['tool'], self.name)
             return Status.SUCCESS
         except Exception as exc:
-            bb.write('error', str(exc), self.name); return Status.FAILURE
+            bb.write('error', str(exc), self.name)
+            bb.write('error_type', type(exc).__name__, self.name)
+            bb.write('error_diagnostic', diagnostic(exc, where=self.name), self.name)
+            return Status.FAILURE
 
     def on_halted(self):
         if self.process is not None:
@@ -1012,7 +1073,7 @@ def calibration_branch(ctx: FlowContext, start: bool) -> TreeNode:
             name="读取对刀实时坐标",
             event_name="tooltip_arrival",
             where="换针对刀到位监督",
-            target_fn=lambda bb: (bb.read("tooltip_session", None) or {}).get("last_position"),
+            target_fn=None if start else lambda bb: (bb.read("tooltip_session", None) or {}).get("last_position"),
             tol_fn=lambda bb: ctx.config.tool_calibration.position_tolerance_mm,
             on_settled=_record_tooltip_arrival,
         ),

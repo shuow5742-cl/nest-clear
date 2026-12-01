@@ -3518,11 +3518,16 @@ class App:
             raw = (data.get('tip_readings') or {}).get(name)
             reading = hold['values'] if hold else raw or {}
             uv, edge = reading.get('tip_uv'), reading.get('edge_width_px')
+            target = (data.get('target_uv') or {}).get(name)
             label = HOLD_TEXT if hold else '已识别' if uv else '未识别' if raw else '等待针尖'
             if uv:
                 label += f'　({uv[0]:.2f}, {uv[1]:.2f}) px'
             if edge is not None:
                 label += f'　边缘 {edge:.2f} px'
+            if target:
+                label += f'　基准 ({target[0]:.2f}, {target[1]:.2f}) px'
+                if uv and not hold:
+                    label += f'　像素误差 ({target[0] - uv[0]:+.2f}, {target[1] - uv[1]:+.2f}) px'
             self.tip_readouts[name].config(text=label, fg=HOLD_FG if hold else INK if uv or not raw else COLORS['red'])
         key = json.dumps([data, self.tip_pending, getattr(self, 'tip_command_message', '')], ensure_ascii=False, default=str)
         if key == self.cache.get('tip'): return

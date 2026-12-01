@@ -402,6 +402,10 @@ try:
     check_enlarge('baseline', app.baseline_views['side']['picture'], '对刀基准 baseline_side')
     check_enlarge('toolcal', app.tip_pictures['front'], '换针对刀 calib_front_latest')
     check_enlarge('toolcal', app.tip_pictures['side'], '换针对刀 calib_side_latest')
+    app.update_tip({'phase': 'confirm_move', 'target_uv': {'front': [320, 242], 'side': [310, 230]},
+                    'tip_readings': {'front': {'tip_uv': [323, 240]}, 'side': {'tip_uv': [308, 233]}}})
+    assert '像素误差 (-3.00, +2.00) px' in app.tip_readouts['front'].cget('text')
+    assert '像素误差 (+2.00, -3.00) px' in app.tip_readouts['side'].cget('text')
     check_enlarge('depth', app.depth_roi_pic, '下针深度 depthcal_roi')
 
     # 2) 自动对刀基准面板两路放大

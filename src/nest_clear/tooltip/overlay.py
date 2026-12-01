@@ -9,7 +9,8 @@ from nest_clear.baseline.tip_display_image import held_marker
 from nest_clear.display import format_number
 
 
-def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manual=False, threshold=127, hold=None):
+def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manual=False, threshold=127, hold=None,
+                   ref_point=None):
     """绘制两相机共用的标注，偏差采用未取整的原始像素。"""
     image = np.asarray(image)
     rendered = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
@@ -20,13 +21,16 @@ def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manua
     t = tuple(round(float(v)) for v in target)
     radius = max(1, round(radius_mm * 1000 / um_per_px))
     cv2.circle(rendered, t, radius, (0, 160, 0), 1)
-    cv2.drawMarker(rendered, t, (180, 0, 180), cv2.MARKER_CROSS, 12, 1)
+    if ref_point is not None:
+        ref = tuple(round(float(v)) for v in ref_point)
+        cv2.drawMarker(rendered, ref, (230, 128, 0), cv2.MARKER_DIAMOND, 14, 2)
     labels = []
     if hold:
         held_marker(rendered, hold['values']['tip_uv'], labels)
     elif point is not None:
         p = tuple(round(float(v)) for v in point)
         cv2.circle(rendered, p, 3, (210, 0, 180) if manual else (0, 140, 255), -1)
+    cv2.drawMarker(rendered, t, (0, 160, 0), cv2.MARKER_CROSS, 12, 1)
     # 放大基准局部，确保小于数像素的范围圈仍可检查。
     height, width = rendered.shape[:2]
     inset = min(150, max(80, width // 4), height // 2)
@@ -45,19 +49,24 @@ def render_tooltip(image, target, point, *, um_per_px=15.2, radius_mm=.05, manua
     if hold:
         point = hold['values']['tip_uv']
         du, dv = ((float(point[i]) - float(target[i])) * um_per_px / 1000 for i in (0, 1))
-        lines = [('对刀基准点 · 基准范围圈', (95, 0, 110)),
+        lines = [('对刀基准点 · 基准范围圈', (0, 110, 0)),
                  (f'横向 {format_number(du, signed=True)} mm  竖向 {format_number(dv, signed=True)} mm', (112, 112, 112)),
                  ('状态：暂未识别', (112, 112, 112))]
     elif point is None:
-        lines = [('对刀基准点 · 基准范围圈', (95,0,110)), ('状态：未识别针尖', (180,35,24))]
+        lines = [('对刀基准点 · 基准范围圈', (0,110,0)), ('状态：未识别针尖', (180,35,24))]
     else:
         du, dv = ((float(point[i])-float(target[i])) * um_per_px / 1000 for i in (0, 1))
         inside = math.hypot(du, dv) <= radius_mm
         color = (20,130,65) if inside else (180,35,24)
-        lines = [('对刀基准点 · 基准范围圈', (95,0,110)),
+        lines = [('对刀基准点 · 基准范围圈', (0,110,0)),
                  (f'横向 {format_number(du, signed=True)} mm  竖向 {format_number(dv, signed=True)} mm', color),
                  ('状态：在圈内' if inside else '状态：超出范围圈', color),
                  ('紫色：人工点选' if manual else '橙色：自动识别', (130,0,140) if manual else (155,85,0))]
+    if point is not None:
+        du, dv = (float(target[i]) - float(point[i]) for i in (0, 1))
+        lines.append((f'像素误差  u {du:+.2f}  v {dv:+.2f} px', (112,112,112) if hold else (35,35,35)))
+    if ref_point is not None:
+        lines.append(('蓝色菱形：标定尖', (0,90,175)))
     for i, (text, color) in enumerate(lines):
         draw.text((8, 8 + i*(size+4)), text, font=font, fill=color, stroke_width=1, stroke_fill=(255,255,255))
     for (x, y), text, _, _, _ in labels:

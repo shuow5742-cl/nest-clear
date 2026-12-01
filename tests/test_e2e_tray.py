@@ -128,8 +128,9 @@ def test_full_tray_and_wrap(running, monkeypatch):
     assert np.any((overlay[:, :, 1] > 180) & (overlay[:, :, 0] < 100) & (overlay[:, :, 2] < 100))
     assert sum(row["func_code"] == 3 for row in records) == 1
     pick = next(row for row in records if row["func_code"] == 3)
-    assert pick["pick1_xyz"] == pytest.approx([41., 2., 3.])
-    assert pick["pick2_xyz"] == pytest.approx([44., 5., 6.])
+    depth = app.config.pick_depth_z
+    assert pick["pick1_xyz"] == pytest.approx([41., 2., depth + 3.])
+    assert pick["pick2_xyz"] == pytest.approx([44., 5., depth + 6.])
     writes = [address for address, _ in plc.writes]
     i = writes.index(plc.contract["pick1_x"].address)
     assert writes[i:i + 4] == [plc.contract[name].address for name in ("pick1_x", "pick2_x", "reply_func", "result_id")]

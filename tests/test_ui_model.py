@@ -179,10 +179,12 @@ def test_tooltip_overlay_marks_baseline_even_when_detection_fails_and_manual_is_
     raw = np.full((480,640), 245, np.uint8)
     missing = render_tooltip(raw, (320,240), None)
     assert not np.array_equal(missing[240,320], [245,245,245])
-    manual = render_tooltip(raw, (320,240), (400,300), manual=True)
+    manual = render_tooltip(raw, (320,240), (400,300), manual=True, ref_point=(400, 400))
     auto = render_tooltip(raw, (320,240), (400,300), manual=False)
     # OpenCV BGR：紫色有高蓝和红，橙色以红绿为主。
     assert manual[300,400,0] > 150 and auto[300,400,0] < 30
+    assert manual[240, 320].tolist() == [0, 160, 0]
+    assert np.any(np.all(manual[393:408, 393:408] == [230, 128, 0], axis=2))
 
 
 def test_tooltip_overlay_displays_no_negative_zero(monkeypatch):
