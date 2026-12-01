@@ -275,13 +275,18 @@ class FakePLC(AsyncRequestWorker):
         self.actual = tuple(start_xyz)
         self.replies = {}
         self.diagnostic = None
+        self.transient = iter(())
+
+    def jitter_on_arrival(self):
+        x, y, z = self.actual
+        self.transient = iter(((x, y, z + .3), (x, y, z - .06), (x, y, z + .06)))
 
     def execute(self, payload):
         op = payload["operation"]
         if op == "request":
             return self.request
         if op == "actual":
-            return self.actual
+            return next(self.transient, self.actual)
         if op == "reply":
             self.replies[payload["task_id"]] = (payload["func"], payload["coordinates"])
             self.diagnostic = payload["diagnostic"]
@@ -602,7 +607,8 @@ def test_cone_focus_tracks_each_frame_and_reuses_last_center_on_miss(tmp_path, m
     assert [roi[0] for roi in rois] == [30, 40, 60, 60]
 
 
-def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch):
+@pytest.mark.parametrize('unstable_final', [False, True])
+def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch, unstable_final):
     from nest_clear.flow import tool_offset
 
     writes = []
@@ -625,6 +631,7 @@ def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch):
         monkeypatch.setattr(rig.worker, "_track_cone_tip", miss_first_scan_point)
 
         # 阶段 1：90 识别后直接粗扫，再细扫 → 91
+        rig.plc.jitter_on_arrival()
         reply_func, coords = rig.request(90, 1)
         assert reply_func == 90
         live_curve = live_image_file(rig.events.directory, 'tooloffset_cone_curve')
@@ -654,7 +661,11 @@ def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch):
         # 阶段 2：100+40905=1 测姿（含 Z-2 探测）+ XY 对准 + Z 逼近 → 111
         rig.plc.actual = (130.0, 70.0, -21.5)  # 初始间隙 3.9mm，满足测姿 Z-2 后仍 > 1.0mm
         for _ in range(60):
+            rig.plc.jitter_on_arrival()
             reply_func, coords = rig.request(100, 1)
+            arrival = rig.batch.blackboard.read("tooloffset_session")["arrivals"][-1]
+            assert arrival["actual"] == pytest.approx(rig.plc.actual)
+            assert arrival["sample_count"] >= 9
             if reply_func == 111:
                 break
             assert reply_func == 100
@@ -664,13 +675,22 @@ def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch):
         assert not np.array_equal(cv2.imread(str(live_curve)), empty_curve)
 
         # 阶段 3：130 核对 → 130
+        rig.plc.jitter_on_arrival()
+        if unstable_final:
+            from itertools import cycle
+            x, y, z = rig.plc.actual
+            rig.plc.transient = cycle(((x, y, z - .06), (x, y, z + .06)))
         reply_func, _ = rig.request(130, 1)
-        assert reply_func == 130
+        assert reply_func == (99 if unstable_final else 130)
         assert rig.batch.blackboard.read("mode") == Mode.IDLE
 
         # 验证结果文件完整且生产文件未被修改
         assert (rig.cal_dir / "tools.yaml").read_text(encoding="utf-8") == tools_before
         assert not (rig.cal_dir / "tool_offset.yaml").exists()
+        if unstable_final:
+            assert not (sdir / "result.json").exists()
+            assert rig.plc.diagnostic["reason_code"] == "TOOLOFFSET-SETTLE"
+            return
 
         conedepth_dirs = list((rig.events.run_directory / "conedepth").iterdir())
         assert len(conedepth_dirs) == 1
@@ -691,6 +711,7 @@ def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch):
         result = json.loads((sdir / "result.json").read_text(encoding="utf-8"))
         assert result["tool"] == 1
         assert result["production_written"] is False
+        assert result["plc_final_xyz_mm"] == pytest.approx(rig.plc.actual)
         assert abs(result["z_cone_cam_mm"] - (-18.35)) <= 0.03
         assert abs(result["z_touch_mm"] - (-25.40)) <= 0.01
         assert len(result["stops"]) == 3
@@ -730,38 +751,28 @@ def test_e2e_cone_depth_90_peak_at_boundary_fails_99(tmp_path):
         rig.clock.shutdown()
 
 
-def test_e2e_cone_depth_100_errors_reply_131(tmp_path):
-    # 未识别工具尖/标定尖 → 131
-    rig = _make_e2e_rig(tmp_path / "detect", z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), cone_enabled=True, fail_detect_tool=True)
+@pytest.mark.parametrize("failure", ["detect", "z_limit", "unstable"])
+def test_e2e_cone_depth_100_errors_reply_131(tmp_path, failure):
+    from itertools import cycle
+
+    rig = _make_e2e_rig(tmp_path, fail_detect_tool=failure == "detect")
     try:
         rf, coords = rig.request(90, 1)
-        rig.plc.actual = tuple(coords["scan_xyz"])
         while rf == 90:
+            rig.plc.actual = tuple(coords["scan_xyz"])
             rf, coords = rig.request(90, 1)
-            if rf == 90:
-                rig.plc.actual = tuple(coords["scan_xyz"])
         assert rf == 91
-        rig.plc.actual = (130.0, 70.0, -23.0)
-        rf, _ = rig.request(100, 1)
-        assert rf == 131
+        rig.plc.actual = (130.0, 70.0, -43.0 if failure == "z_limit" else -23.0)
+        if failure == "unstable":
+            x, y, z = rig.plc.actual
+            rig.plc.transient = cycle(((x, y, z - .06), (x, y, z + .06)))
+        rf, coords = rig.request(100, 1)
+        assert (rf, coords) == (131, {"pc_tool_id": 1})
+        if failure == "unstable":
+            assert rig.plc.diagnostic["reason_code"] == "TOOLOFFSET-SETTLE"
+            assert not list(rig.events.run_directory.rglob("approach.json"))
     finally:
         rig.clock.shutdown()
-
-    # Z 越界 [-42, 0] → 131
-    rig2 = _make_e2e_rig(tmp_path / "zlimit", z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), cone_enabled=True)
-    try:
-        rf, coords = rig2.request(90, 1)
-        rig2.plc.actual = tuple(coords["scan_xyz"])
-        while rf == 90:
-            rf, coords = rig2.request(90, 1)
-            if rf == 90:
-                rig2.plc.actual = tuple(coords["scan_xyz"])
-        assert rf == 91
-        rig2.plc.actual = (130.0, 70.0, -43.0)
-        rf, _ = rig2.request(100, 1)
-        assert rf == 131
-    finally:
-        rig2.clock.shutdown()
 
 
 def test_mode_off_keeps_normal_triangulate_phase(tmp_path):

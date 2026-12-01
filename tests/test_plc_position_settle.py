@@ -236,7 +236,7 @@ def test_check_arrival_jitter_then_settle_and_unstable_timeout():
     assert ev["sample_count"] >= 4
     assert ev["max_range_mm"] <= 0.02
 
-    # 2b. 一直不稳 -> 超时记录 arrival_warning 并继续
+    # 2b. 一直不稳 -> 超时记录 arrival_warning，禁止向下游发布坐标
     clock2 = _FakeClock()
     io2 = _JitterIO(clock2, target, amp_mm=0.05, always_unstable=True)
     events2 = _Events()
@@ -244,7 +244,8 @@ def test_check_arrival_jitter_then_settle_and_unstable_timeout():
     node2 = CheckArrival(WorldBoard(), cfg, events2, clock=clock2)
     node2.set_blackboard(bb2)
 
-    assert _tick_node(node2, io2.execute, clock2) == Status.SUCCESS
+    assert _tick_node(node2, io2.execute, clock2) == Status.FAILURE
+    assert bb2.read("actual") is None
     assert bb2.read("arrival_ok") is False
     ev_name2, ev2 = events2.records[-1]
     assert ev_name2 == "arrival_warning"
@@ -290,7 +291,7 @@ def test_settle_position_node_handles_jitter_and_timeout_for_camcal_and_tooltip(
     assert events.records[-1][1]["sample_count"] >= 4
     assert events.records[-1][1]["max_range_mm"] <= 0.02
 
-    # 3b. 一直不稳 -> 超时记录并继续交由下游业务节点判定
+    # 3b. 一直不稳 -> 超时记录，禁止向下游发布坐标
     clock2 = _FakeClock()
     io2 = _JitterIO(clock2, target, amp_mm=0.05, always_unstable=True)
     events2 = _Events()
@@ -307,7 +308,8 @@ def test_settle_position_node_handles_jitter_and_timeout_for_camcal_and_tooltip(
     )
     node2.set_blackboard(bb2)
 
-    assert _tick_node(node2, io2.execute, clock2) == Status.SUCCESS
+    assert _tick_node(node2, io2.execute, clock2) == Status.FAILURE
+    assert bb2.read("actual") is None
     assert events2.records[-1][0] == "tooltip_arrival"
     assert events2.records[-1][1]["timed_out"] is True
     assert events2.records[-1][1]["stable"] is False
@@ -460,7 +462,7 @@ def test_t116_final_check_uses_realtime_with_tolerance():
 
 
 def test_t116_settler_median_on_timeout():
-    """一直抖动超时时，130 用最后窗口中位数继续核对，并标记 timed_out。"""
+    """一直抖动超时时，诊断保留最后窗口中位数并标记 timed_out。"""
     from nest_clear.comm.position import PositionSettler
     t = [0.0]
     s = PositionSettler(interval_s=0.05, samples=4, jitter_mm=0.02, timeout_s=0.5,

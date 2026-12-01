@@ -90,9 +90,20 @@ def setup_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert plc.writes == [], f"工具发送了客户端写入：{plc.writes}"
 
 
-def test_full_workflow_jacobians_and_p0(setup_tool) -> None:
+def test_full_workflow_jacobians_and_p0(setup_tool, monkeypatch) -> None:
     """完整采样拟合两个真值矩阵，验证 P0 和原图位姿归档。"""
     plc, config, calibration, runs, run = setup_tool
+    from nest_clear.comm import PLCClient
+    read_actual = PLCClient.read_real32_block
+    reads = []
+
+    def jitter_first_capture(client, address, count):
+        reads.append(address)
+        if len(reads) <= 3:
+            return [1.2 if len(reads) % 2 else .8, 2, 3]
+        return read_actual(client, address, count)
+
+    monkeypatch.setattr(PLCClient, 'read_real32_block', jitter_first_capture)
     assert run(extra=["--no-reset"]) == 0
     baseline = load_baseline(calibration / "tool1_baseline.yaml")
     assert baseline.p0 == pytest.approx([1, 2, 3])
@@ -101,11 +112,27 @@ def test_full_workflow_jacobians_and_p0(setup_tool) -> None:
     directory = next(runs.glob("*/tooltip_sessions/*"))
     session = json.loads((directory / "session.json").read_text(encoding="utf-8"))
     assert len(session["frames"]) == 7
+    assert session["frames"][0]["xyz"] == pytest.approx([1, 2, 3])
+    assert session["frames"][0]["settle"]["sample_count"] >= 7
+    assert reads == [40911] * sum(sample["settle"]["sample_count"] for sample in session["frames"])
     for sample in session["frames"]:
         for name, filenames in sample["frame_images"].items():
             assert len(filenames) == 5
             assert sample["images"][name] == filenames[0]
             assert all((directory / filename).is_file() for filename in filenames)
+
+
+def test_unstable_capture_refuses_to_save_baseline(setup_tool, monkeypatch, capsys):
+    from itertools import cycle
+    from nest_clear.comm import PLCClient
+    _, _, calibration, runs, run = setup_tool
+    original = (calibration / "tool1_baseline.yaml").read_bytes()
+    samples = cycle(([.8, 2, 3], [1.2, 2, 3]))
+    monkeypatch.setattr(PLCClient, 'read_real32_block', lambda *args: next(samples))
+    assert run(extra=["--no-reset"]) == 1
+    assert "实时坐标稳定等待超时" in capsys.readouterr().out
+    assert not list(runs.rglob("session.json"))
+    assert (calibration / "tool1_baseline.yaml").read_bytes() == original
 
 
 def test_front_center_warning_does_not_block(setup_tool, capsys) -> None:

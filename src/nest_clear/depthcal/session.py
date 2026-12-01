@@ -397,7 +397,8 @@ class Session:
         self.arrival_summary = self._build_arrival_summary()
         if self.result is not None and self.result.get('label') == self.label:
             self.result['arrival'] = self._build_point_arrival(self.point_arrivals)
-        self.actual = actual_t
+        if stable:
+            self.actual = actual_t
         return entry
 
     def _target_module_xy(self, label):

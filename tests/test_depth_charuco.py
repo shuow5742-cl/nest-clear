@@ -328,7 +328,7 @@ def test_charuco_e2e_tcp_160_to_161_and_out_of_travel_retest(tmp_path):
         'frames_per_step': 1,
         'fine_steps_target': 14,
         'settle_window_s': 0.0001,
-        'arrival_timeout_s': 0.05,
+        'arrival_timeout_s': 0.25,
     }
     cfg = replace(
         cfg,
@@ -619,7 +619,7 @@ def test_charuco_e2e_tcp_160_to_161_normal_5_points(tmp_path):
         'frames_per_step': 1,
         'fine_steps_target': 14,
         'settle_window_s': 0.0001,
-        'arrival_timeout_s': 0.05,
+        'arrival_timeout_s': 0.25,
     }
     cfg = replace(
         cfg,

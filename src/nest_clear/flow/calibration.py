@@ -228,11 +228,10 @@ def _record_tooltip_arrival(bb: object, res: object) -> None:
 class SettleTooltipPosition(SettlePosition):
     """Keep sampling on jitter timeout so the next image has a stable PLC pose."""
 
-    def _finish(self, res):
-        status = super()._finish(res)
+    def _on_unstable(self, res):
         bb = self._blackboard
-        if res.stable or not bb.read("tooltip_session", None):
-            return status
+        if not bb.read("tooltip_session", None):
+            return super()._on_unstable(res)
         _note_tooltip_quality(self, bb, [f'实时坐标尚未稳定，继续采样（{format_settle_diagnostic(res.to_record())}）'])
         return self.on_start()
 

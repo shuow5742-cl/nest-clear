@@ -112,6 +112,11 @@ def _capture(
     xyz = list(xyz_tuple)
     if events is not None:
         events.emit("baseline_arrival", tool=tool, index=index, actual=xyz, **settle.to_record())
+    if not settle.stable:
+        raise _fail("PLC 实时坐标稳定等待超时", "请等模组停稳后重新采集。")
+    for camera in cameras.cameras.values():
+        if camera.backend == "mock":
+            camera.position = lambda: xyz_tuple
     captured = cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT})
     detections, report = measure_baseline_frames(captured, app)
     points = {}
@@ -246,17 +251,13 @@ def main(argv: list[str] | None = None) -> int:
             contract = load_contract(args.contract)
             client = PLCClient(app.plc.ip, app.plc.port, app.plc.timeout_s, contract)
             address = contract["actual_x"].address
-            def position() -> list[float]:
-                """只读实时坐标，让模拟相机跟随平台而不控制 PLC。"""
-                return client.read_real32_block(address, 3)
-
             camera_configs = {}
             for name, overrides in config["cameras"].items():
                 camera_config = app.tool_calibration.cameras[name]
                 if overrides.get("backend", camera_config["backend"]) != camera_config["backend"]:
                     camera_config = {}
                 camera_configs[name] = {**camera_config, **overrides}
-            cameras = CalibCameraWorker(camera_configs, position, timeout_s=app.capture_timeout_s, events=events)
+            cameras = CalibCameraWorker(camera_configs, timeout_s=app.capture_timeout_s, events=events)
             now = datetime.now().astimezone()
             directory = daily_file(app.record_directory, "tooltip_sessions", now.date()) / now.strftime(
                 "%H%M%S_%f"

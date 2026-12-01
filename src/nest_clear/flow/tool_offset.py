@@ -789,7 +789,7 @@ class ToolOffset(DeviceSampling):
                     ctx.events.emit('tooloffset_arrival', **entry)
                 if actual is False and (res is None or not res.stable):
                     if is_cone:
-                        s['cone_warnings'].append('对刀拍照前模组坐标未完全停稳，按中位坐标继续')
+                        return self.fail_cone_tool('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查')
                     else:
                         return self.fail('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
                 actual = res.xyz if res is not None else actual
@@ -907,6 +907,11 @@ class ToolOffset(DeviceSampling):
                 }
                 s.setdefault('arrivals', []).append(entry)
                 ctx.events.emit('tooloffset_arrival', **entry)
+                if not res.stable:
+                    return self.fail(
+                        f'130 实时坐标未稳定（{format_settle_diagnostic(res)}）',
+                        code='TOOLOFFSET-SETTLE', where='130 最终坐标核对',
+                    )
                 return self._handle_verify_130(res)
 
             raise ValueError(f'未知工具偏移阶段 {self.stage}')

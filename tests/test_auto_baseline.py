@@ -327,7 +327,7 @@ def plc_loop(tmp_path, monkeypatch, request):
     guard_mode, minimum = options if isinstance(options, tuple) else (options, .2)
     raw = load_config('config/nest_clear.yaml')
     automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001,
-                        arrival_timeout_s=.15 if guard_mode == 'required' else .025,
+                        arrival_timeout_s=.25,
                         max_rounds=3, ref_cone_guard=guard_mode, jacobian_min_excitation_mm=minimum)
     config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic, station_z_max_mm=10.0))
     registers = MemoryRegisters()
@@ -459,6 +459,15 @@ def test_arrival_timeout_uses_window_and_abort_or_exception_answers(plc_loop):
     assert request(100, session.search.target) == 131
     camera.error = RuntimeError('仿真采图异常')
     assert request(100, START) == 999
+    assert batch.blackboard.read('mode') == Mode.IDLE
+
+
+def test_unstable_arrival_never_starts_auto_baseline_capture(plc_loop):
+    request, registers, camera, batch, _, _ = plc_loop
+    x, y, z = START
+    registers.actual_reads = [(x, y, z - .05), (x, y, z + .05)] * 100
+    assert request(100, START) == 131
+    assert not camera.frame_counts
     assert batch.blackboard.read('mode') == Mode.IDLE
 
 
@@ -636,12 +645,13 @@ def test_dual_gap_tolerance_defaults_and_legacy_config():
     assert AutoBaselineConfig.parse({'joint_residual_tolerance_px': 2}).joint_residual_tolerance_px == 2
 
 
-def test_xy_guard_uses_first_plc_read_even_when_window_moves(plc_loop):
-    request, registers, _, batch, events, _ = plc_loop
-    registers.actual_reads = [(START[0] - 3.1, *START[1:]), START, START, START]
-    assert request(100, START) == 131
-    assert registers.writes == [40935, 40934, 40933]
-    assert '±3' in events.status.data['auto_baseline']['message']
+def test_xy_guard_uses_stable_plc_pose_as_search_origin(plc_loop):
+    request, registers, _, batch, _, _ = plc_loop
+    x, y, z = START
+    registers.actual_reads = [(x - 3.1, y, z), (x + .05, y, z), (x - .05, y, z)]
+    assert request(100, START) == 100
+    search = batch.blackboard.read('auto_baseline_session').search
+    assert search.initial == pytest.approx(START)
 
 
 def test_xy_hard_guard_is_per_axis_and_runs_after_search_offset():
@@ -731,7 +741,7 @@ def test_real_capture_last_or_middle_dropout_continues_while_2_of_5_fails_with_c
         tmp_path, failed_indices, expected_reply):
     """使用真实 FocusCapture + RefConeDetector：4/5（含末帧或中间帧失败）继续，2/5 拦 131 且写明成功帧数。"""
     raw = load_config('config/nest_clear.yaml')
-    automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001, arrival_timeout_s=.15,
+    automatic = replace(raw.tool_calibration.auto_baseline, arrival_window_s=.0001, arrival_timeout_s=.25,
                         max_rounds=3, ref_cone_guard='required')
     config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic,
                                                                  station_z_max_mm=10.0))
