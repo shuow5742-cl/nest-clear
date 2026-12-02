@@ -1918,7 +1918,7 @@ class App:
         self.pickacc_message.config(text=getattr(self, 'pickacc_command_message', '') or ('上一条命令处理中' if self.pickacc_pending else data.get('message')) or '等待 PLC 请求', fg=COLORS['red'] if getattr(self, 'pickacc_command_message', '') else COLORS['blue'] if phase=='z_step' else INK)
         self.pickacc_start.config(state='normal' if phase=='select' and tool in (1, 2) and not self.pickacc_pending else 'disabled')
         self.pickacc_calculate.config(state='normal' if phase=='tool_in_place' and not self.pickacc_pending else 'disabled')
-        v3 = data.get('sheet') in ('v3', 'v4')
+        v3 = data.get('sheet') in ('v3', 'v4', 'v5')
         if v3:
             self.pickacc_record_z.grid_remove()
         else:
@@ -2064,7 +2064,7 @@ class App:
             nodes=entry.get('z_nodes') or []; zs=[n['z'] for n in nodes if isinstance(n.get('z'),(int,float))]
             rng=f"{min(zs):.3f}~{max(zs):.3f} mm" if zs else '—'
             return f"Z 表 {len(nodes)} 节点 ({rng}, Z_ref={entry.get('z_ref',0.0):.3f})"
-        verification = '' if candidate.get('sheet') in ('v3', 'v4') else f"\n验证：{len(valid)} 点通过，最大 {max(valid,default=0):.3f} mm"
+        verification = '' if candidate.get('sheet') in ('v3', 'v4', 'v5') else f"\n验证：{len(valid)} 点通过，最大 {max(valid,default=0):.3f} mm"
         tk.Label(top,text=f"旧 XY：{pickacc_type(old.get('type'))} {prior or str(len(old.get('nodes',[])))+' 节点'}\n新 XY：{pickacc_type(candidate.get('type'))} {current or str(len(candidate.get('nodes',[])))+' 节点'}\n均值差：{delta}\n旧 Z：{z_desc(old)}\n新 Z：{z_desc(candidate)}{verification}",justify='left',font=self.theme.body,padx=25,pady=15).pack()
         row=tk.Frame(top); row.pack(); ttk.Button(row,text='覆盖保存',command=lambda:self.pickacc_command('pickacc_confirm',{'accept':True})).pack(side='left',padx=15,pady=10); ttk.Button(row,text='不保存',command=lambda:self.pickacc_command('pickacc_confirm',{'accept':False})).pack(side='left',padx=15,pady=10)
         top.protocol('WM_DELETE_WINDOW',lambda:self.pickacc_command('pickacc_confirm',{'accept':False}))

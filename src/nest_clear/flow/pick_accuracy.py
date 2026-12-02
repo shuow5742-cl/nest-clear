@@ -92,7 +92,7 @@ class PickAccuracy(ToolOffset):
         s=self._blackboard.read('pickaccuracy_session',None); e=s.get('engine') if s else None
         fields={'phase':phase,'message':message,'tool':s.get('tool') if s else self._blackboard.read('plc_tool_id'),
                 'plc_tool_id':self._blackboard.read('plc_tool_id'),'command_seq':reader(self.ctx).last_seq,
-                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v4'),
+                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v5'),
                 'z_jitter_mm':getattr(self,'z_jitter_mm',None)}
         if s: fields['existing']=existing(self.ctx,s['path'],s['hash'])
         if e:
@@ -226,7 +226,8 @@ class PickAccuracy(ToolOffset):
                 if prior and (prior.get('camera_calibration_sha256')!=s['hash'] or prior.get('tool_offset_xy')!=list(ctx.config.tools[0][:2]) or not current_offset_hash or prior.get('tool_offset_result_sha256')!=current_offset_hash): prior=None
                 cfg={**ctx.config.tool_offset,**ctx.config.pick_accuracy}
                 engine = Session(ctx.calibration,s['start'],s['travel'],cfg,tool,ctx.config.tools,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior)
-                s.update(engine=engine, sheet=engine.cfg['sheet'], phase='wait155')
+                detect_sheet = 'v4' if engine.cfg['sheet'] == 'v5' else engine.cfg['sheet']
+                s.update(engine=engine, sheet=detect_sheet, phase='wait155')
                 self.publish('moving','相机移动至起始位置'); return self.set_reply(150,{'scan_xyz':s['start']})
             if self.stage=='settle_z':
                 e=s['engine']

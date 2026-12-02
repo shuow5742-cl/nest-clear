@@ -7,13 +7,13 @@ from nest_clear.guard import GuardError
 from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.geometry import pixel_to_module
-from .layout import V3_ROUNDS, V4_ROUNDS, v3_nominal_targets, v4_nominal_targets
+from .layout import V3_ROUNDS, V4_ROUNDS, V5_ROUNDS, v3_nominal_targets, v4_nominal_targets, v5_nominal_targets
 from .store import evaluate
 
 DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
-                sheet='v4', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
+                sheet='v5', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
                 z_flat_tol_mm=.1, z_settle_samples=6, z_settle_window_s=.5,
@@ -24,11 +24,16 @@ class Session(OffsetSession):
     def __init__(self, calibration, start, travel, config, tool, offsets, fine_half, board_thickness_mm=0., prior=None):
         super().__init__(calibration, start, travel, config, 'center', tool, board_thickness_mm)
         self.cfg = {**self.cfg, **DEFAULTS, **config}
-        self.is_v4 = self.cfg['sheet'] == 'v4'
-        self.is_v3 = self.cfg['sheet'] in ('v3', 'v4')
-        self.rounds = V4_ROUNDS if self.is_v4 else V3_ROUNDS
+        self.is_v5 = self.cfg['sheet'] == 'v5'
+        self.is_v4 = self.cfg['sheet'] in ('v4', 'v5')
+        self.is_v3 = self.cfg['sheet'] in ('v3', 'v4', 'v5')
+        self.rounds = V5_ROUNDS if self.is_v5 else V4_ROUNDS if self.is_v4 else V3_ROUNDS
         if self.is_v3:
-            self.nominal = v4_nominal_targets() if self.is_v4 else v3_nominal_targets(self.cfg['sheet_long_axis'])
+            self.nominal = (
+                v5_nominal_targets() if self.is_v5
+                else v4_nominal_targets() if self.is_v4
+                else v3_nominal_targets(self.cfg['sheet_long_axis'])
+            )
             self.cal = film_calibration(calibration, self.cfg['paper_thickness_mm'], board_thickness_mm)
         self.round_number = 0
         self.z_result = {}

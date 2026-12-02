@@ -47,7 +47,7 @@ def test_station_travel_helper_and_config_defaults(tmp_path: Path) -> None:
     cfg = load_config(ROOT / "config/nest_clear.yaml", require_tools=False)
     assert cfg.tool_calibration.station_xy_half_mm == 3.0
     assert cfg.tool_calibration.station_z_max_mm == 0.0
-    assert cfg.travel == ((75.65, 170.0), (-39.2, 221.0), (-13.0, 0.0))
+    assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
 
     bounds = station_travel(STATION_ORIGIN)
     assert bounds == ((-30.0, -24.0), (197.0, 203.0), (-math.inf, 0.0))

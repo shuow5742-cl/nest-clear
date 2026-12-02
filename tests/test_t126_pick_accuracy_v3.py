@@ -36,7 +36,7 @@ def make_session(**config):
 
 def test_layout_and_v2_configuration(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
-    assert cfg.pick_accuracy['sheet'] == 'v4'
+    assert cfg.pick_accuracy['sheet'] == 'v5'
     assert cfg.pick_accuracy['sheet_long_axis'] == 'y'
     assert cfg.pick_accuracy['use_for_pick_z'] is False
     assert cfg.pick_accuracy['calib_tool_z_mm'] == -5.
@@ -53,10 +53,10 @@ def test_layout_and_v2_configuration(tmp_path):
     np.testing.assert_array_equal(list(vertical.values()), np.column_stack((-grid[..., 1].ravel(), grid[..., 0].ravel())))
     source = Path('config/nest_clear.yaml')
     legacy_cfg = tmp_path / 'legacy.yaml'
-    legacy_cfg.write_text(source.read_text().replace('sheet: v4', 'sheet: v2'), encoding='utf-8')
+    legacy_cfg.write_text(source.read_text().replace('sheet: v5', 'sheet: v2'), encoding='utf-8')
     v2 = make_session(**load_config(legacy_cfg).pick_accuracy)
     assert not v2.is_v3 and list(v2.nominal) == list(range(32))
-    legacy_cfg.write_text(source.read_text().replace('sheet: v4', 'sheet: v3').replace('sheet_long_axis: y', 'sheet_long_axis: x'), encoding='utf-8')
+    legacy_cfg.write_text(source.read_text().replace('sheet: v5', 'sheet: v3').replace('sheet_long_axis: y', 'sheet_long_axis: x'), encoding='utf-8')
     horizontal = make_session(**load_config(legacy_cfg).pick_accuracy)
     np.testing.assert_array_equal(list(horizontal.nominal.values()), list(nominal.values()))
     legacy_cfg.write_text(source.read_text().replace('sheet_long_axis: y', 'sheet_long_axis: z'), encoding='utf-8')
