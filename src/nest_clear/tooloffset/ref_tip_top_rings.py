@@ -1,13 +1,141 @@
 """主相机同心车削纹椭圆拟合与半径外推亚像素标定锥尖检测器。"""
+from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
+import threading
 from time import perf_counter
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.optimize import least_squares
+
+_BLAS_LOCK = threading.Lock()
+_BLAS_DEPTH = 0
+_BLAS_SAVED: list[tuple[object, int]] = []
+_BLAS_HANDLES: list[tuple[object, object]] | None = None
+
+
+def _discover_openblas_handles() -> list[tuple[object, object]]:
+    """查找进程已加载的 OpenBLAS 动态库线程控制接口（仅 Linux /proc/self/maps）。"""
+    handles: list[tuple[object, object]] = []
+    maps_path = Path("/proc/self/maps")
+    if not maps_path.is_file():
+        return handles
+    libs: set[str] = set()
+    try:
+        for line in maps_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "openblas" in line.lower() and ".so" in line:
+                parts = line.strip().split()
+                if parts and os.path.exists(parts[-1]):
+                    libs.add(parts[-1])
+    except OSError:
+        return handles
+    symbol_pairs = (
+        ("openblas_get_num_threads", "openblas_set_num_threads"),
+        ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+        ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
+    )
+    for lib_path in sorted(libs):
+        try:
+            lib = ctypes.CDLL(lib_path)
+        except OSError:
+            continue
+        for get_name, set_name in symbol_pairs:
+            get_fn = getattr(lib, get_name, None)
+            set_fn = getattr(lib, set_name, None)
+            if get_fn is not None and set_fn is not None:
+                get_fn.restype = ctypes.c_int
+                set_fn.argtypes = [ctypes.c_int]
+                handles.append((get_fn, set_fn))
+    return handles
+
+
+def set_openblas_single_thread() -> None:
+    """将当前进程内已加载的 OpenBLAS 设为单线程，避免小矩阵 SVD 线程唤醒开销。"""
+    global _BLAS_HANDLES
+    with _BLAS_LOCK:
+        if _BLAS_HANDLES is None:
+            _BLAS_HANDLES = _discover_openblas_handles()
+        for _, set_fn in _BLAS_HANDLES:
+            set_fn(1)
+
+
+@contextmanager
+def _single_thread_blas():
+    """在同心纹小矩阵 SVD 期间临时将 OpenBLAS 设为单线程，退出后恢复原线程数。"""
+    global _BLAS_DEPTH, _BLAS_HANDLES, _BLAS_SAVED
+    with _BLAS_LOCK:
+        if _BLAS_HANDLES is None:
+            _BLAS_HANDLES = _discover_openblas_handles()
+        if _BLAS_DEPTH == 0:
+            _BLAS_SAVED = []
+            for get_fn, set_fn in _BLAS_HANDLES:
+                prev = int(get_fn())
+                if prev != 1:
+                    set_fn(1)
+                    _BLAS_SAVED.append((set_fn, prev))
+        _BLAS_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS_DEPTH -= 1
+            if _BLAS_DEPTH == 0 and _BLAS_SAVED:
+                for set_fn, prev in _BLAS_SAVED:
+                    set_fn(prev)
+                _BLAS_SAVED = []
+
+
+def _extract_ring_points_vectorized(
+    polar: np.ndarray,
+    polar_sm: np.ndarray,
+    rs: np.ndarray,
+    ct: np.ndarray,
+    st: np.ndarray,
+    pk: int,
+    half_b: int,
+    sign: float,
+    tx: float,
+    ty: float,
+    bx: float,
+    by: float,
+    e1: float,
+    e2: float,
+    r_base: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """向量化提取单圈峰值对应的亚像素二维点集，与逐角度循环结果逐位一致。"""
+    lo = max(0, int(pk) - half_b)
+    hi = min(len(rs), int(pk) + half_b + 1)
+    seg_mat = sign * polar[lo:hi, :]
+    seg_len = seg_mat.shape[0]
+    valid_a = polar_sm[pk, :] >= 20.0
+    j = np.argmax(seg_mat, axis=0)
+    cols = np.arange(len(ct))
+    peak_val = seg_mat[j, cols]
+    keep = valid_a & (j > 0) & (j < seg_len - 1) & (peak_val > 0.06)
+    if not np.any(keep):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty
+    k_cols = cols[keep]
+    kj = j[keep]
+    s_prev = seg_mat[kj - 1, k_cols]
+    s_mid = seg_mat[kj, k_cols]
+    s_next = seg_mat[kj + 1, k_cols]
+    denom = 2.0 * (s_prev - 2.0 * s_mid + s_next)
+    nonzero = np.abs(denom) > 1e-6
+    safe_denom = np.where(nonzero, denom, np.float32(1.0))
+    dr = np.where(nonzero, np.clip((s_prev - s_next) / safe_denom, np.float32(-0.5), np.float32(0.5)), np.float32(0.0))
+    r_sub = rs[lo + kj].astype(np.float64) + dr.astype(np.float64) * 0.5
+    s_sub = r_sub / r_base
+    c_k = ct[k_cols].astype(np.float64)
+    s_k = st[k_cols].astype(np.float64)
+    px_pt = (1.0 - s_sub) * tx + s_sub * bx + r_sub * ((1.0 - e1) * c_k - e2 * s_k)
+    py_pt = (1.0 - s_sub) * ty + s_sub * by + r_sub * (-e2 * c_k + (1.0 + e1) * s_k)
+    return px_pt, py_pt
 
 
 @dataclass(frozen=True)
@@ -320,8 +448,9 @@ def _joint_align_cone(
         polar_sm = cv2.remap(smooth, mx, my, cv2.INTER_LINEAR)
         prof = np.median(polar, axis=1)
 
-        all_pts: list[tuple[float, float]] = []
-        ring_ids: list[int] = []
+        all_px: list[np.ndarray] = []
+        all_py: list[np.ndarray] = []
+        ring_ids: list[np.ndarray] = []
         r_inits: list[float] = []
         rid = 0
         min_pts = max(30, cfg.min_ring_points)
@@ -329,31 +458,20 @@ def _joint_align_cone(
             ps = sign * prof
             pks = np.where((ps[1:-1] > ps[:-2]) & (ps[1:-1] > ps[2:]) & (ps[1:-1] > 0.08))[0] + 1
             for pk in pks:
-                lo = max(0, int(pk) - half_b)
-                hi = min(len(rs), int(pk) + half_b + 1)
-                pts_k: list[tuple[float, float]] = []
-                for a_i in range(len(ths)):
-                    if polar_sm[pk, a_i] < 20.0:
-                        continue
-                    seg = sign * polar[lo:hi, a_i]
-                    j = int(np.argmax(seg))
-                    if 0 < j < len(seg) - 1 and seg[j] > 0.06:
-                        denom = 2.0 * (seg[j - 1] - 2.0 * seg[j] + seg[j + 1])
-                        dr = float(np.clip((seg[j - 1] - seg[j + 1]) / denom, -0.5, 0.5)) if abs(denom) > 1e-6 else 0.0
-                        r_sub = float(rs[lo + j]) + dr * 0.5
-                        s_sub = r_sub / r_base
-                        px_pt = (1.0 - s_sub) * tx + s_sub * bx + r_sub * ((1.0 - e1) * float(ct[a_i]) - e2 * float(st[a_i]))
-                        py_pt = (1.0 - s_sub) * ty + s_sub * by + r_sub * (-e2 * float(ct[a_i]) + (1.0 + e1) * float(st[a_i]))
-                        pts_k.append((px_pt, py_pt))
-                if len(pts_k) >= min_pts:
-                    all_pts.extend(pts_k)
-                    ring_ids.extend([rid] * len(pts_k))
+                px_pt, py_pt = _extract_ring_points_vectorized(
+                    polar, polar_sm, rs, ct, st, int(pk), half_b, sign,
+                    tx, ty, bx, by, e1, e2, r_base,
+                )
+                if len(px_pt) >= min_pts:
+                    all_px.append(px_pt)
+                    all_py.append(py_pt)
+                    ring_ids.append(np.full(len(px_pt), rid, dtype=np.int32))
                     r_inits.append(float(rs[pk]))
                     rid += 1
         if len(r_inits) < 3:
             break
-        pts_arr = np.asarray(all_pts, dtype=np.float64)
-        rids = np.asarray(ring_ids, dtype=np.int32)
+        pts_arr = np.column_stack((np.concatenate(all_px), np.concatenate(all_py)))
+        rids = np.concatenate(ring_ids)
         p0 = np.array([tx, ty, (bx - tx) / r_base, (by - ty) / r_base, e1, e2, *r_inits], dtype=np.float64)
 
         def resid(p: np.ndarray) -> np.ndarray:
@@ -421,26 +539,14 @@ def _fit_individual_rings_and_extrapolate(
         ps = float(polarity) * prof
         pks = np.where((ps[1:-1] > ps[:-2]) & (ps[1:-1] > ps[2:]) & (ps[1:-1] > 0.08))[0] + 1
         for pk in pks:
-            lo = max(0, int(pk) - half_b)
-            hi = min(len(rs), int(pk) + half_b + 1)
-            pts_2d: list[tuple[float, float]] = []
-            for a_i in range(len(ths)):
-                if polar_sm[pk, a_i] < 20.0:
-                    continue
-                seg = float(polarity) * polar[lo:hi, a_i]
-                j = int(np.argmax(seg))
-                if 0 < j < len(seg) - 1 and seg[j] > 0.06:
-                    denom = 2.0 * (seg[j - 1] - 2.0 * seg[j] + seg[j + 1])
-                    dr = float(np.clip((seg[j - 1] - seg[j + 1]) / denom, -0.5, 0.5)) if abs(denom) > 1e-6 else 0.0
-                    r_sub = float(rs[lo + j]) + dr * 0.5
-                    s_sub = r_sub / r_base
-                    px_pt = (1.0 - s_sub) * tx + s_sub * bx + r_sub * ((1.0 - e1) * float(ct[a_i]) - e2 * float(st[a_i]))
-                    py_pt = (1.0 - s_sub) * ty + s_sub * by + r_sub * (-e2 * float(ct[a_i]) + (1.0 + e1) * float(st[a_i]))
-                    pts_2d.append((px_pt, py_pt))
-            if len(pts_2d) < cfg.min_ring_points:
+            px_pt, py_pt = _extract_ring_points_vectorized(
+                polar, polar_sm, rs, ct, st, int(pk), half_b, float(polarity),
+                tx, ty, bx, by, e1, e2, r_base,
+            )
+            if len(px_pt) < cfg.min_ring_points:
                 continue
 
-            pts_arr = np.asarray(pts_2d, dtype=np.float32)
+            pts_arr = np.column_stack((px_pt, py_pt)).astype(np.float32)
             (cx, cy), (ew, eh), ang = cv2.fitEllipse(pts_arr)
             for _ in range(3):
                 res = _ellipse_radial_residuals(pts_arr, cx, cy, ew, eh, ang)
@@ -532,23 +638,27 @@ class RefTipTopRingsDetector:
         roi: tuple[int, int, int, int] | None = None,
     ) -> RefTipTopRingsResult:
         """从彩色或灰度主相机图像中自动定位标定锥并用同心纹外推锥尖亚像素位置。"""
+        with _single_thread_blas():
+            return self._detect_impl(image, roi=roi)
+
+    def _detect_impl(
+        self,
+        image: np.ndarray,
+        roi: tuple[int, int, int, int] | None = None,
+    ) -> RefTipTopRingsResult:
         started = perf_counter()
 
         def done(**kw) -> RefTipTopRingsResult:
             return RefTipTopRingsResult(elapsed_ms=(perf_counter() - started) * 1000.0, **kw)
 
         arr = np.asarray(image)
-        if arr.ndim == 3:
-            gray_full = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
-        elif arr.ndim == 2:
-            gray_full = arr
-        else:
+        if arr.ndim not in (2, 3):
             raise ValueError("需要二维灰度图或三通道 BGR 图像")
-        if gray_full.dtype != np.uint8 or not gray_full.size:
+        if arr.dtype != np.uint8 or not arr.size:
             raise ValueError("需要非空 uint8 图像")
 
         cfg = self.config
-        h_full, w_full = gray_full.shape
+        h_full, w_full = arr.shape[:2]
         rx0, ry0, rx1, ry1 = (0, 0, w_full, h_full) if roi is None else roi
         rx0 = max(0, int(rx0))
         ry0 = max(0, int(ry0))
@@ -557,7 +667,29 @@ class RefTipTopRingsDetector:
         if rx1 - rx0 < 48 or ry1 - ry0 < 48:
             return done(diagnostic="搜索 ROI 尺寸过小")
 
-        sub_gray = gray_full[ry0:ry1, rx0:rx1]
+        # 仅对覆盖 ROI 及候选扩边的区域做 BGR->GRAY，避免局部跟踪时转换全图（像素逐位一致）。
+        margin = max(200, 2 * cfg.crop_half_px)
+        gx0 = max(0, rx0 - margin)
+        gy0 = max(0, ry0 - margin)
+        gx1 = min(w_full, rx1 + margin)
+        gy1 = min(h_full, ry1 + margin)
+        if arr.ndim == 3:
+            if (gx1 - gx0) * (gy1 - gy0) < int(0.75 * w_full * h_full):
+                gray_region = cv2.cvtColor(arr[gy0:gy1, gx0:gx1], cv2.COLOR_BGR2GRAY)
+            else:
+                gx0, gy0, gx1, gy1 = 0, 0, w_full, h_full
+                gray_region = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+        else:
+            gx0, gy0, gx1, gy1 = 0, 0, w_full, h_full
+            gray_region = arr
+
+        def _gray_slice(x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+            if x0 >= gx0 and y0 >= gy0 and x1 <= gx1 and y1 <= gy1:
+                return gray_region[y0 - gy0:y1 - gy0, x0 - gx0:x1 - gx0]
+            sub = arr[y0:y1, x0:x1]
+            return cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY) if sub.ndim == 3 else sub
+
+        sub_gray = _gray_slice(rx0, ry0, rx1, ry1)
         sh, sw = sub_gray.shape
 
         def _collect_and_fit(centers_list: list[tuple[float, float]]) -> RefTipTopRingsResult | None:
@@ -578,7 +710,7 @@ class RefTipTopRingsDetector:
             cones = []
             for cx0, cy0, cx1, cy1 in crop_candidates:
                 crop = arr[cy0:cy1, cx0:cx1]
-                g = gray_full[cy0:cy1, cx0:cx1].astype(np.float32)
+                g = _gray_slice(cx0, cy0, cx1, cy1).astype(np.float32)
                 if crop.ndim == 3:
                     rw = float(np.clip(cfg.red_weight, 0.0, 1.0))
                     luma = (1.0 - rw) * g + rw * crop[:, :, 2].astype(np.float32)
@@ -629,7 +761,7 @@ class RefTipTopRingsDetector:
             py0 = max(0, (ry0 - 200) // 4 * 4)
             px1 = min(w_full, rx1 + 200)
             py1 = min(h_full, ry1 + 200)
-            pad_gray = gray_full[py0:py1, px0:px1]
+            pad_gray = _gray_slice(px0, py0, px1, py1)
             coarse_centers = [
                 (px0 + x - rx0, py0 + y - ry0)
                 for x, y in _coarse_cone_candidates(pad_gray)

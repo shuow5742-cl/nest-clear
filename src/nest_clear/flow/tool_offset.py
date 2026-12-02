@@ -124,9 +124,19 @@ def _restore_exposure_sync(ctx, session):
 
 
 def finish(ctx, bb, outcome, reason=None):
-    """结束工具偏移会话、写 session_record.json 并恢复空闲模式。"""
+    """结束工具偏移会话、等待后台图像落盘、写 session_record.json 并恢复空闲模式。"""
+    flush_io = getattr(ctx.events, 'flush_tooloffset_io', None)
+    io_stats = None
+    if callable(flush_io):
+        try:
+            io_stats = flush_io()
+        except Exception:
+            logging.getLogger(__name__).exception('等待工具偏移后台图像落盘出错')
     session = bb.read('tooloffset_session', None)
     if session:
+        if isinstance(io_stats, dict) and (io_stats.get('dropped') or io_stats.get('failed') or io_stats.get('pending')):
+            logging.getLogger(__name__).warning('工具偏移异步写盘统计：%s', io_stats)
+            ctx.events.emit('tooloffset_io_warning', outcome=outcome, **io_stats)
         _restore_exposure_sync(ctx, session)
         record = _write_session_record(ctx, session, outcome, reason)
         ctx.events.emit('tooloffset_' + outcome, **record)
@@ -280,6 +290,15 @@ class ToolOffset(DeviceSampling):
 
     def _finish_triangulation_91(self):
         bb, ctx = self._blackboard, self.ctx
+        flush_io = getattr(ctx.events, 'flush_tooloffset_io', None)
+        if callable(flush_io):
+            try:
+                io_stats = flush_io()
+                if isinstance(io_stats, dict) and (io_stats.get('dropped') or io_stats.get('failed') or io_stats.get('pending')):
+                    logging.getLogger(__name__).warning('工具偏移 90 阶段异步写盘统计：%s', io_stats)
+                    ctx.events.emit('tooloffset_io_warning', outcome='triangulation_91', **io_stats)
+            except Exception:
+                logging.getLogger(__name__).exception('等待 90 阶段后台图像落盘出错')
         s = bb.read('tooloffset_session')
         if s.get('cone_depth_mode'):
             z_cam = s.get('z_cone_cam')
