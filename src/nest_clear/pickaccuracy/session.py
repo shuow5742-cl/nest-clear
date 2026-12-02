@@ -6,7 +6,13 @@ import numpy as np
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.geometry import pixel_to_module
-from .layout import V3_ROUNDS, V4_ROUNDS, v3_nominal_targets, v4_nominal_targets
+from .layout import (
+    V3_ROUNDS,
+    V4_OBLIQUE_EDGE_MARGIN_PX,
+    V4_ROUNDS,
+    v3_nominal_targets,
+    v4_nominal_targets,
+)
 from .store import evaluate
 
 DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
@@ -42,6 +48,13 @@ class Session(OffsetSession):
         self.available = None
         self.retested = set(); self.failure = None; self.decision = {}; self.warnings = []
         self.attempt_count = 0
+
+    def _in_image(self, uv):
+        if self.is_v4:
+            w, h = self.image_size
+            margin = V4_OBLIQUE_EDGE_MARGIN_PX
+            return margin <= uv[0] <= w - margin and margin <= uv[1] <= h - margin
+        return super()._in_image(uv)
 
     def _queue(self, indices, stage):
         self.queue += [(i, stage, None) for i in indices]
@@ -144,7 +157,11 @@ class Session(OffsetSession):
             self.predicted = {i:matrix @ p + trans for i,p in self.nominal.items()}
             return self._move_next()
         target = targets.get(self.current)
-        if target is None: return self._fail(f'无法识别目标 T{self.current:02d}')
+        if target is None:
+            if self.is_v4 and self.camera_clamped:
+                self.skipped.append({'target': f'T{self.current:02d}', 'stage': self.plan[0], 'reason': '斜视未识别到目标'})
+                return self._move_next()
+            return self._fail(f'无法识别目标 T{self.current:02d}')
         if target.cross_error_mm > 2*self.cfg['ring_cross_tol_mm']: return self._fail('目标识别质量差')
         point = np.asarray(pixel_to_module(*target.ring_uv, pose, self.cal)[:2])
         expected = self.expected_uv if self.expected_uv is not None else (self.cal.K[0,2], self.cal.K[1,2])
@@ -155,14 +172,22 @@ class Session(OffsetSession):
             corrected = self._clamp_pose(raw)
             if np.allclose(corrected, pose, atol=1e-9, rtol=0):
                 self.camera_clamped = True
-                if not self._in_image(target.ring_uv): return self._fail('目标超出画面中央 80% 范围')
+                if not self._in_image(target.ring_uv):
+                    if self.is_v4:
+                        self.skipped.append({'target': f'T{self.current:02d}', 'stage': self.plan[0], 'reason': '相机不可达（斜视超出画面边缘余量）'})
+                        return self._move_next()
+                    return self._fail('目标超出画面中央 80% 范围')
             elif self.retries >= 2:
                 return self._fail('目标对中重试超限')
             else:
                 self.retries += 1; self.target_pose = corrected
                 self.camera_clamped = self.camera_clamped or not np.allclose(corrected, raw, atol=1e-9, rtol=0)
                 return 'continue'
-        if self.camera_clamped and not self._in_image(target.ring_uv): return self._fail('目标超出画面中央 80% 范围')
+        if self.camera_clamped and not self._in_image(target.ring_uv):
+            if self.is_v4:
+                self.skipped.append({'target': f'T{self.current:02d}', 'stage': self.plan[0], 'reason': '相机不可达（斜视超出画面边缘余量）'})
+                return self._move_next()
+            return self._fail('目标超出画面中央 80% 范围')
         self.target_uv = list(target.ring_uv)
         self.measured[self.current] = point
         self.phase = 'tool'
