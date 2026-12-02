@@ -1125,3 +1125,25 @@ def depthcal_subplot_layout(labels, width, height):
         y0 = top_pad + pad + r * (cell_h + pad)
         boxes.append((label, (x0, y0, x0 + cell_w, y0 + cell_h)))
     return boxes
+
+
+def cone_mode_block_reason(supervisor, main, busy=False):
+    """返回禁止切换标定尖下针标定模式的具体原因；允许切换时返回 None。"""
+    from nest_clear.cone_depth_mode import may_change_mode
+
+    if busy:
+        return '标定尖下针标定会话进行中（从 PLC 发 90 开始到 130 汇总结束）。请等本次结束，或先点【放弃本次标定】后再切换。'
+    main_dict = main if isinstance(main, dict) else {}
+    if may_change_mode(supervisor, main_dict, busy):
+        return None
+    if not isinstance(supervisor, dict) or not supervisor.get('pid'):
+        return '主程序未运行或状态未就绪，请等待父程序启动完成后再切换。'
+    if supervisor.get('child_pid'):
+        mode = main_dict.get('mode')
+        if mode:
+            return f'主程序当前状态：{mode}，空闲后才能切换。'
+        return '主程序状态未就绪，空闲后才能切换。'
+    child_state = supervisor.get('child_state')
+    if child_state in ('启动中', '运行', '就绪'):
+        return f'主程序当前状态：{child_state}，空闲后才能切换。'
+    return '主程序状态未就绪，空闲后才能切换。'

@@ -34,7 +34,7 @@ from .model import (EventTail, camcal_progress, command_timeout_message, decode_
                     depthcal_curve_dof, depthcal_latest_dof_text, depthcal_dof_summary_text,
                     depthcal_point_arrival_text, depthcal_arrival_summary_text, depthcal_exposure_display,
                     depthcal_skip_summary_text, depthcal_surface_text, depthcal_board_fit_text,
-                    depthcal_point_position)
+                    depthcal_point_position, cone_mode_block_reason)
 
 COLORS = {'green': '#168448', 'yellow': '#916300', 'red': '#b42318',
           'gray': '#85909f', 'blue': '#2563eb'}
@@ -3169,23 +3169,28 @@ class App:
         self.refresh()
 
     def toggle_cone_depth_mode(self):
-        from nest_clear.cone_depth_mode import may_change_mode, mode_lock, read_mode, session_active, write_mode
-        from nest_clear.record.events import EventRecorder
         try:
+            from nest_clear.cone_depth_mode import mode_lock, read_mode, session_active, write_mode
+            from nest_clear.record.events import EventRecorder
             with mode_lock(self.directory):
                 supervisor = read_json(supervisor_state_file(self.directory))
                 main = read_json(main_status_file(self.directory))
                 busy = session_active(self.directory, supervisor.get('child_pid'))
-                if not may_change_mode(supervisor, main, busy):
-                    messagebox.showwarning('无法切换', '请等待当前标定或任务结束后再切换。', parent=self.root)
-                    return
-                previous = read_mode(self.directory)
-                write_mode(self.directory, not previous)
+                reason = cone_mode_block_reason(supervisor, main, busy)
+                if reason is None:
+                    previous = read_mode(self.directory)
+                    write_mode(self.directory, not previous)
+            if reason is not None:
+                messagebox.showwarning('无法切换', reason, parent=self.root)
+                return
             EventRecorder(self.directory, process='ui').emit(
                 'cone_depth_mode_change', previous_enabled=previous, enabled=not previous,
             )
         except (OSError, ValueError) as exc:
             messagebox.showerror('切换失败', str(exc), parent=self.root)
+        except Exception as exc:
+            logger.exception('切换标定尖下针标定模式失败')
+            messagebox.showerror('切换失败', f'{type(exc).__name__}: {exc}', parent=self.root)
         self.refresh()
 
     def refresh(self):
@@ -3230,7 +3235,6 @@ class App:
             reason = '主程序状态未就绪或正在运行，空闲后可切换'
         self.film_reason.config(text=reason)
         from nest_clear.cone_depth_mode import (
-            may_change_mode as may_change_cone_mode,
             read_mode as read_cone_mode,
             session_active as cone_session_active,
         )
@@ -3250,20 +3254,22 @@ class App:
             if getattr(self, 'offset_cone_banner', None) is not None:
                 self.offset_cone_banner.grid_remove()
         cone_busy = cone_session_active(self.directory, supervisor.get('child_pid'))
-        cone_allowed = may_change_cone_mode(supervisor, main, cone_busy) and not cone_busy
+        cone_reason = cone_mode_block_reason(supervisor, main, cone_busy)
+        cone_allowed = cone_reason is None
         if getattr(self, 'cone_depth_button', None) is not None:
+            cone_label = '标定尖下针标定模式：' + ('开' if cone_enabled else '关')
+            if not cone_allowed:
+                cone_label += '（暂不可切换）'
             self.cone_depth_button.config(
-                text='标定尖下针标定模式：' + ('开' if cone_enabled else '关'),
-                fg='#b45309' if cone_enabled else '#222222',
-                disabledforeground='#b45309' if cone_enabled else '#777777',
-                state='normal' if cone_allowed else 'disabled',
+                text=cone_label,
+                fg=('#b45309' if cone_enabled else '#222222') if cone_allowed else '#777777',
+                state='normal',
             )
         if getattr(self, 'cone_depth_reason', None) is not None:
             if cone_allowed:
                 self.cone_depth_reason.config(text='')
                 self.cone_depth_reason.grid_remove()
             else:
-                cone_reason = '工具偏移/标定尖会话进行中，结束后可切换' if cone_busy else '主程序空闲后可切换标定尖下针标定模式'
                 self.cone_depth_reason.config(text=cone_reason)
                 self.cone_depth_reason.grid()
         page, self.last_mode, self.last_depth_session = next_auto_page(
