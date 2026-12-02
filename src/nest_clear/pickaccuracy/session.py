@@ -7,33 +7,45 @@ from nest_clear.guard import GuardError
 from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.geometry import pixel_to_module
-from .layout import V3_ROUNDS, V4_ROUNDS, V5_ROUNDS, v3_nominal_targets, v4_nominal_targets, v5_nominal_targets
+from .layout import (
+    V3_ROUNDS, V4_ROUNDS, V5_ROUNDS, V6_ROUNDS,
+    v3_nominal_targets, v4_nominal_targets, v5_nominal_targets, v6_nominal_targets,
+)
 from .store import evaluate
 
 DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
-                sheet='v5', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
+                sheet='v6', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
                 z_flat_tol_mm=.1, z_settle_samples=6, z_settle_window_s=.5,
                 z_jitter_tol_mm=.02)
+
+_TRAY_LAYOUTS = {
+    'v4': (v4_nominal_targets, V4_ROUNDS),
+    'v5': (v5_nominal_targets, V5_ROUNDS),
+    'v6': (v6_nominal_targets, V6_ROUNDS),
+}
+_OTHER_TRAY_LAYOUT = {'v5': v6_nominal_targets, 'v6': v5_nominal_targets}
+_REGISTRATION_SCALE_TOL = .03
+_TRAY_REGISTRATION_RESIDUAL_MM = 1.0
 
 
 class Session(OffsetSession):
     def __init__(self, calibration, start, travel, config, tool, offsets, fine_half, board_thickness_mm=0., prior=None):
         super().__init__(calibration, start, travel, config, 'center', tool, board_thickness_mm)
         self.cfg = {**self.cfg, **DEFAULTS, **config}
-        self.is_v5 = self.cfg['sheet'] == 'v5'
-        self.is_v4 = self.cfg['sheet'] in ('v4', 'v5')
-        self.is_v3 = self.cfg['sheet'] in ('v3', 'v4', 'v5')
-        self.rounds = V5_ROUNDS if self.is_v5 else V4_ROUNDS if self.is_v4 else V3_ROUNDS
+        sheet = self.cfg['sheet']
+        self.is_v4 = sheet in _TRAY_LAYOUTS
+        self.is_v3 = sheet == 'v3' or self.is_v4
+        self.rounds = V3_ROUNDS
+        if self.is_v4:
+            nominal_targets_for_sheet, self.rounds = _TRAY_LAYOUTS[sheet]
+            self.nominal = nominal_targets_for_sheet()
+        elif self.is_v3:
+            self.nominal = v3_nominal_targets(self.cfg['sheet_long_axis'])
         if self.is_v3:
-            self.nominal = (
-                v5_nominal_targets() if self.is_v5
-                else v4_nominal_targets() if self.is_v4
-                else v3_nominal_targets(self.cfg['sheet_long_axis'])
-            )
             self.cal = film_calibration(calibration, self.cfg['paper_thickness_mm'], board_thickness_mm)
         self.round_number = 0
         self.z_result = {}
@@ -144,14 +156,31 @@ class Session(OffsetSession):
             return evaluate({'type':'table','nodes':nodes}, pos)
         return evaluate(self.candidate, pos)
 
+    @staticmethod
+    def _tray_fit_matches(nominal, measured, matrix, trans, scale):
+        residuals = np.linalg.norm(nominal @ matrix.T + trans - measured, axis=1)
+        return abs(scale - 1) <= _REGISTRATION_SCALE_TOL and residuals.max() <= _TRAY_REGISTRATION_RESIDUAL_MM
+
     def image(self, targets, pose, image_size):
         self.image_size = image_size
         targets = {t.index:t for t in targets}
         if self.phase == 'overview':
             points = {i:pixel_to_module(*t.ring_uv, pose, self.cal)[:2] for i,t in targets.items() if i in self.nominal}
             if len(points) < 2: return self._fail('未找到标定卡')
-            matrix, trans, scale = fit_similarity([self.nominal[i] for i in points], list(points.values()))
-            if abs(scale-1) > .03: return self._fail('标定卡尺寸不符')
+            nominal = np.array([self.nominal[i] for i in points])
+            measured = np.array(list(points.values()))
+            matrix, trans, scale = fit_similarity(nominal, measured)
+            other_layout = _OTHER_TRAY_LAYOUT.get(self.cfg['sheet'])
+            if other_layout is not None:
+                if not self._tray_fit_matches(nominal, measured, matrix, trans, scale):
+                    return self._fail(f'纸型不符：配置为 {self.cfg["sheet"].upper()}，请核对标定纸和打印比例')
+                # 两版同一排的间距完全相同。仅当另一版的几何拟合不通过时才接受配准。
+                other = other_layout()
+                other_nominal = np.array([other[i] for i in points])
+                if self._tray_fit_matches(other_nominal, measured, *fit_similarity(other_nominal, measured)):
+                    return self._fail('无法确认纸型：请检查总览是否清楚拍到 V5/V6 标定纸的多排靶点')
+            elif abs(scale - 1) > _REGISTRATION_SCALE_TOL:
+                return self._fail('标定卡尺寸不符')
             self.predicted = {i:matrix @ p + trans for i,p in self.nominal.items()}
             return self._move_next()
         target = targets.get(self.current)

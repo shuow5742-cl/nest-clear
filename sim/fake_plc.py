@@ -158,6 +158,13 @@ class FakePLC:
             time.sleep(0.01)
         raise TimeoutError(f"等待任务 {task_id} 应答超时")
 
+    def move_to_pick_accuracy_target(self, reply: dict[str, Any]) -> None:
+        """根据 155 应答模拟所选工具到位，随后可请求 156。"""
+        tool = reply.get("pc_pickacc_tool_id")
+        if reply["func_code"] != 155 or tool not in (1, 2):
+            raise ValueError("挑取精度标定应答功能码或工具号无效")
+        self.set_actual_xyz(reply[f"pick{tool}_xyz"])
+
     def start_tool_calibration(
         self, tool: int, actual_xyz: Sequence[float], timeout_s: float = 3,
         position_error: Sequence[float] = (0, 0, 0), *, finish: bool = False,

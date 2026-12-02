@@ -42,7 +42,7 @@ def move_to_sample(rig, task):
         task += 1
         code, coords = rig.request(task, 155)
         if code == 155:
-            return task, coords['calibration1_xyz']
+            return task, coords['pick1_xyz']
         assert code == 150
         rig.plc.actual = coords['scan_xyz']
 

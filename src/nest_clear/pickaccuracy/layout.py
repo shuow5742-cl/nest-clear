@@ -1,4 +1,4 @@
-"""V3/V4/V5 标定纸坐标与逐轮测点。"""
+"""V3–V6 标定纸坐标与逐轮测点。"""
 import numpy as np
 
 V3_COLUMNS = 12
@@ -130,8 +130,16 @@ V5_SPACING_V_MM = 23.5       # 4 排等间距（取整到 0.5 mm），X+ 余量 
 V5_PAPER_US = (31.5, 50.5, 69.5, 88.5, 107.5, 126.5, 145.5, 164.5, 183.5, 202.5, 221.5)
 V5_PAPER_VS = (101.5, 78.0, 54.5, 31.0)  # r=0..3 按模组 X 由小到大（对应纸面 v 由大到小）
 V5_DATE = '2026-12-01'
+# V5/V6 靶卡十字半长与右上角 ArUco 边长。文字和圆环均在两者的包围框内。
+TRAY_TARGET_CROSS_HALF_MM = 5.0
+TRAY_TARGET_MARKER_MM = 4.0
 # V5 与 V4 同样为 4 排 × 11 列索引（index = r * 11 + c，0..43），5 → 9 → 15 → 28 → 44 结构相同，直接复用。
 V5_ROUNDS = V4_ROUNDS
+
+# V6 保留 V5 的纸张、C1、列坐标和编号，移动四排以给相机和双工具留行程余量。
+V6_PAPER_VS = (80.0, 60.0, 40.0, 20.0)
+V6_DATE = '2026-12-02'
+V6_ROUNDS = V4_ROUNDS
 
 
 def v5_module_to_paper(x_mm, y_mm):
@@ -146,9 +154,18 @@ def v5_paper_to_module(u_mm, v_mm):
 
 def v5_paper_targets():
     """V5 44 个靶点在纸面 (u, v) 坐标系中的名义坐标（mm，原点在 C1）。"""
+    return _tray_paper_targets(V5_PAPER_VS)
+
+
+def v6_paper_targets():
+    """V6 44 个靶点的纸面坐标（mm，原点在 C1）。"""
+    return _tray_paper_targets(V6_PAPER_VS)
+
+
+def _tray_paper_targets(rows_v):
     return {
-        r * V5_ROWS_Y + c: np.array([V5_PAPER_US[c], V5_PAPER_VS[r]], dtype=float)
-        for r in range(V5_COLS_X) for c in range(V5_ROWS_Y)
+        r * V5_ROWS_Y + c: np.array([u, v], dtype=float)
+        for r, v in enumerate(rows_v) for c, u in enumerate(V5_PAPER_US)
     }
 
 
@@ -159,9 +176,18 @@ def v5_nominal_targets():
     X=56.28/79.78/103.28/126.78），每排按模组 Y 由小到大分 11 列（c=0..10，
     u=31.5+19.0*c，Y=-5.17+19.0*c），编号 index = r * 11 + c（0..43）。
     """
+    return _tray_nominal_targets(v5_paper_targets())
+
+
+def v6_nominal_targets():
+    """V6 44 个靶点的模组坐标（mm，X=77.78/97.78/117.78/137.78）。"""
+    return _tray_nominal_targets(v6_paper_targets())
+
+
+def _tray_nominal_targets(paper):
     return {
-        i: np.array([round(V5_C1_XY_MM[0] - float(v), 6), round(V5_C1_XY_MM[1] + float(u), 6)], dtype=float)
-        for i, (u, v) in v5_paper_targets().items()
+        i: np.round(v5_paper_to_module(u, v), 6)
+        for i, (u, v) in paper.items()
     }
 
 
@@ -173,6 +199,23 @@ def v5_reachability_report(
     fine_half=4.0,
 ):
     """用 Session._reachable 逐点核算 V5 44 点的相机、工具1、工具2 可达性与视野内检查角点可达性。"""
+    return _tray_reachability_report('v5', v5_nominal_targets(), v5_paper_targets(),
+                                     travel, tool_offsets_xy, calibration, start, fine_half)
+
+
+def v6_reachability_report(
+    travel=V5_GLOBAL_TRAVEL,
+    tool_offsets_xy=V5_TOOL_OFFSETS_XY,
+    calibration=None,
+    start=(92.651, 88.445, -3.0),
+    fine_half=4.0,
+):
+    """用 Session._reachable 核算 V6 的可达性及相机与双工具的行程余量。"""
+    return _tray_reachability_report('v6', v6_nominal_targets(), v6_paper_targets(),
+                                     travel, tool_offsets_xy, calibration, start, fine_half)
+
+
+def _tray_reachability_report(sheet, nominal, paper, travel, tool_offsets_xy, calibration, start, fine_half):
     from nest_clear.vision.geometry import Calibration
     from .session import Session
 
@@ -185,17 +228,18 @@ def v5_reachability_report(
             -105.0,
         )
     offsets = tuple((float(o[0]), float(o[1]), 0.0) for o in tool_offsets_xy)
-    nominal = v5_nominal_targets()
-    paper = v5_paper_targets()
-
     def _make_session(tool):
-        sess = Session(calibration, start, travel, {'sheet': 'v5'}, tool, offsets, fine_half)
+        sess = Session(calibration, start, travel, {'sheet': sheet}, tool, offsets, fine_half)
         sess.image_size = (4000, 3000)
         sess.predicted = {i: p.copy() for i, p in nominal.items()}
         return sess
 
     s1, s2 = _make_session(1), _make_session(2)
     principal = (float(s1.cal.K[0, 2]), float(s1.cal.K[1, 2]))
+
+    def margins(xyz):
+        return tuple(float(min(value - lo, hi - value)) for value, (lo, hi) in zip(xyz, travel))
+
     points = []
     for i in range(V5_COLS_X * V5_ROWS_Y):
         r, c = divmod(i, V5_ROWS_Y)
@@ -203,8 +247,10 @@ def v5_reachability_report(
         x, y = nominal[i]
         cam_pose = s1._pose_for((x, y), principal)
         cam_ok = bool(s1._within(cam_pose) and s1._in_image(s1._project((x, y), cam_pose)))
-        t1_only = bool(s1._within((x + offsets[0][0], y + offsets[0][1], s1.cfg['calib_tool_z_mm'])))
-        t2_only = bool(s2._within((x + offsets[1][0], y + offsets[1][1], s2.cfg['calib_tool_z_mm'])))
+        tool1_pose = (x + offsets[0][0], y + offsets[0][1], s1.cfg['calib_tool_z_mm'])
+        tool2_pose = (x + offsets[1][0], y + offsets[1][1], s2.cfg['calib_tool_z_mm'])
+        t1_only = bool(s1._within(tool1_pose))
+        t2_only = bool(s2._within(tool2_pose))
         t1_ok = s1._reachable(i, 'round5', record=False) is not None
         t2_ok = s2._reachable(i, 'round5', record=False) is not None
         points.append({
@@ -221,6 +267,9 @@ def v5_reachability_report(
             'tool2_only_reachable': t2_only,
             'tool1_reachable': t1_ok,
             'tool2_reachable': t2_ok,
+            'camera_margin_xyz_mm': margins(cam_pose),
+            'tool1_margin_xyz_mm': margins(tool1_pose),
+            'tool2_margin_xyz_mm': margins(tool2_pose),
         })
 
     infield = {}

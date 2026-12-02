@@ -35,7 +35,7 @@ def has_calibrated_z(result):
 
 
 def uses_v3_z(result):
-    return isinstance(result, dict) and (result.get('sheet') in ('v3', 'v4', 'v5') or result.get('z_type') == 'plane')
+    return isinstance(result, dict) and (result.get('sheet') in ('v3', 'v4', 'v5', 'v6') or result.get('z_type') == 'plane')
 
 
 def pick_z_entry(result, use_for_pick_z=False):

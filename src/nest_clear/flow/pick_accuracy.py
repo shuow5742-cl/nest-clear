@@ -137,7 +137,7 @@ class PickAccuracy(ToolOffset):
         s=self._blackboard.read('pickaccuracy_session',None); e=s.get('engine') if s else None
         fields={'phase':phase,'message':message,'tool':s.get('tool') if s else self._blackboard.read('pickacc_tool_id'),
                 'pickacc_tool_id':self._blackboard.read('pickacc_tool_id'),'command_seq':reader(self.ctx).last_seq,
-                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v5'),
+                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v6'),
                 'z_jitter_mm':getattr(self,'z_jitter_mm',None)}
         if s: fields['existing']=existing(self.ctx,s['path'],s['hash'])
         if e:
@@ -224,8 +224,7 @@ class PickAccuracy(ToolOffset):
                     prior = None
                 cfg={**ctx.config.tool_offset,**ctx.config.pick_accuracy}
                 engine = Session(ctx.calibration,s['start'],s['travel'],cfg,tool,offsets,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior)
-                detect_sheet = 'v4' if engine.cfg['sheet'] == 'v5' else engine.cfg['sheet']
-                s.update(engine=engine, sheet=detect_sheet, phase='wait155', tool_offset_digest=offset_digest(ctx, tool))
+                s.update(engine=engine, sheet=engine.cfg['sheet'], phase='wait155', tool_offset_digest=offset_digest(ctx, tool))
                 self.publish('moving','相机移动至起始位置'); return self.set_reply(150,{'scan_xyz':s['start']})
             if s is None: raise ValueError('无挑取精度会话')
             s['requests'].append({'task_id':bb.read('task_id'),'func':func})
@@ -263,7 +262,7 @@ class PickAccuracy(ToolOffset):
             except Exception as exc:
                 e.skipped.append({'target':f'T{e.current:02d}', 'stage':e.plan[0], 'reason':f'识别后工具坐标不可达：{exc}'})
                 return self.process_result(e._move_next())
-            e.sent=xyz; s['phase']='wait156'; self.publish('wait_tool','请等待工具前往'); return self.set_reply(155,{f'calibration{s["tool"]}_xyz':xyz})
+            e.sent=xyz; s['phase']='wait156'; self.publish('wait_tool','请等待工具前往'); return self.set_reply(155,{f'pick{s["tool"]}_xyz':xyz})
         if result=='confirm':
             self.stage='confirm'
             self.publish('confirm','等待确认覆盖',candidate=e.result()); return Status.RUNNING

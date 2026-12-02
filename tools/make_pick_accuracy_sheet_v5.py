@@ -13,6 +13,8 @@ from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 
 from nest_clear.pickaccuracy.layout import (
+    TRAY_TARGET_CROSS_HALF_MM,
+    TRAY_TARGET_MARKER_MM,
     V5_DATE,
     V5_PAPER_LENGTH_MM,
     V5_PAPER_OFFSET_MM,
@@ -47,6 +49,8 @@ COLOR_MUTED = HexColor('#475467')
 COLOR_CUT = black
 
 CJK_RE = re.compile(r'[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]')
+TARGET_CARD_MIN_MM = -TRAY_TARGET_CROSS_HALF_MM
+TARGET_CARD_MAX_MM = TRAY_TARGET_CROSS_HALF_MM + TRAY_TARGET_MARKER_MM
 
 
 def line(pdf, x1, y1, x2, y2, width_mm, color=black, dash=None):
@@ -82,9 +86,9 @@ def ruler(pdf, x, y, vertical=False):
     pdf.restoreState()
 
 
-def draw_target_zone_and_axes(pdf):
+def draw_target_zone_and_axes(pdf, target_zone=V5_TARGET_ZONE_UV):
     """在 255x125 纸面内绘制目标区框（距内腔边 15/25/25/25，即距纸边 14/24/24/24）、C1 标记与 +X/+Y 箭头（无中文、无模组推算框）。"""
-    u_min, u_max, v_min, v_max = V5_TARGET_ZONE_UV
+    u_min, u_max, v_min, v_max = target_zone
 
     # 目标区框（u: 25..232, v: 25..112）
     pdf.saveState()
@@ -114,10 +118,13 @@ def draw_target_zone_and_axes(pdf):
         f'(tray corner, {V5_PAPER_OFFSET_MM:.0f} mm outside paper edge)',
     )
     pdf.setFont('Helvetica', 1.8 * mm)
+    zone_label = f'TARGET ZONE: u {u_min:.0f}..{u_max:.0f} mm, v {v_min:.0f}..{v_max:.0f} mm'
+    if target_zone == V5_TARGET_ZONE_UV:
+        zone_label += ' (tray X- 15, X+ 25, Y- 25, Y+ 25 / paper 14, 24, 24, 24)'
     pdf.drawString(
         (ORIGIN_X0 + u_min) * mm,
         (ORIGIN_Y0 + v_max + 2.0) * mm,
-        f'TARGET ZONE: u {u_min:.0f}..{u_max:.0f} mm, v {v_min:.0f}..{v_max:.0f} mm (tray X- 15, X+ 25, Y- 25, Y+ 25 / paper 14, 24, 24, 24)',
+        zone_label,
     )
     pdf.restoreState()
 
@@ -147,23 +154,24 @@ def draw_targets(pdf, paper_targets):
         pdf.setFillColor(black)
         pdf.setLineWidth(0.3 * mm)
         pdf.circle(x * mm, y * mm, 1.85 * mm, stroke=1, fill=0)
-        line(pdf, x - 5.0, y, x + 5.0, y, 0.1)
-        line(pdf, x, y - 5.0, x, y + 5.0, 0.1)
+        half = TRAY_TARGET_CROSS_HALF_MM
+        line(pdf, x - half, y, x + half, y, 0.1)
+        line(pdf, x, y - half, x, y + half, 0.1)
         marker = cv2.aruco.generateImageMarker(dictionary, index, 6)
-        cell = 4.0 / 6.0
+        cell = TRAY_TARGET_MARKER_MM / 6
         ink = pdf.beginPath()
         for row, col in np.argwhere(marker == 0):
-            ink.rect((x + 5.0 + col * cell) * mm, (y + 9.0 - (row + 1) * cell) * mm, cell * mm, cell * mm)
+            ink.rect((x + half + col * cell) * mm, (y + TARGET_CARD_MAX_MM - (row + 1) * cell) * mm, cell * mm, cell * mm)
         pdf.drawPath(ink, stroke=0, fill=1)
         # 标号置于十字左下象限内（[-5.0, -1.5] x [-4.7, -3.2]），完整留在靶卡范围内且远离圆环与十字
         pdf.setFont('Helvetica', 1.8 * mm)
-        pdf.drawString((x - 5.0) * mm, (y - 4.7) * mm, f'T{index:02d}')
+        pdf.drawString((x - half) * mm, (y - 4.7) * mm, f'T{index:02d}')
         pdf.restoreState()
 
 
-def draw(path, paper_targets):
+def draw(path, paper_targets, *, sheet='v5', date=V5_DATE, target_zone=V5_TARGET_ZONE_UV):
     pdf = canvas.Canvas(str(path), pagesize=(PAGE_W * mm, PAGE_H * mm), pageCompression=1)
-    pdf.setTitle(f'Pick Accuracy Calibration Sheet V5 255x125 44 Targets {V5_DATE}')
+    pdf.setTitle(f'Pick Accuracy Calibration Sheet {sheet.upper()} 255x125 44 Targets {date}')
 
     # 裁切框外顶部英文信息（整份 PDF 不含任何中文）
     pdf.saveState()
@@ -172,20 +180,23 @@ def draw(path, paper_targets):
     pdf.drawCentredString(
         (PAGE_W / 2) * mm,
         196.0 * mm,
-        f'Pick Accuracy Calibration Sheet V5 - 44 Targets ({CUT_W:.1f} x {CUT_H:.1f} mm, Square Corners)',
+        f'Pick Accuracy Calibration Sheet {sheet.upper()} - 44 Targets ({CUT_W:.1f} x {CUT_H:.1f} mm, Square Corners)',
     )
     pdf.setFont('Helvetica', 2.1 * mm)
     pdf.setFillColor(COLOR_MUTED)
     pdf.drawCentredString(
         (PAGE_W / 2) * mm,
         188.5 * mm,
-        f'Print 100% Actual Size (No Scaling) | Verify 100 mm Rulers | Cut along 0.1 mm Outer Frame | Date: {V5_DATE}',
+        f'Print 100% Actual Size (No Scaling) | Verify 100 mm Rulers | Cut along 0.1 mm Outer Frame | Date: {date}',
     )
     pdf.restoreState()
 
     # 裁切区内内容
-    draw_target_zone_and_axes(pdf)
+    draw_target_zone_and_axes(pdf, target_zone)
     draw_targets(pdf, paper_targets)
+    if sheet == 'v6':
+        pdf.setFont('Helvetica-Bold', 5 * mm)
+        pdf.drawCentredString((PAGE_W / 2) * mm, (ORIGIN_Y0 + 6) * mm, f'{sheet.upper()}   {date}')
 
     # 标定纸外缘裁切线（255x125 mm，相对内腔每边内缩 1 mm，直角无倒角，0.1 mm 线宽）
     pdf.saveState()
@@ -262,19 +273,19 @@ def measure_cut_frame_mm(image):
     return xs_mm[0], ys_mm[0], xs_mm[1] - xs_mm[0], ys_mm[1] - ys_mm[0]
 
 
-def verify(pdf, preview, paper_targets):
+def verify(pdf, preview, paper_targets, *, sheet='v5', nominal_targets=v5_nominal_targets, target_zone=V5_TARGET_ZONE_UV):
     # 1. 目标区余量（>= 1 mm）与纸边余量（>= 2 mm）几何自检
-    u_min, u_max, v_min, v_max = V5_TARGET_ZONE_UV
+    u_min, u_max, v_min, v_max = target_zone
     paper_u_min, paper_u_max = V5_PAPER_OFFSET_MM, V5_PAPER_OFFSET_MM + V5_PAPER_LENGTH_MM
     paper_v_min, paper_v_max = V5_PAPER_OFFSET_MM, V5_PAPER_OFFSET_MM + V5_PAPER_WIDTH_MM
     min_margin = float('inf')
     min_paper_margin = float('inf')
     for idx, (u, v) in paper_targets.items():
         margins = (
-            (float(u) - 5.0) - u_min,
-            u_max - (float(u) + 9.0),
-            (float(v) - 5.0) - v_min,
-            v_max - (float(v) + 9.0),
+            (float(u) + TARGET_CARD_MIN_MM) - u_min,
+            u_max - (float(u) + TARGET_CARD_MAX_MM),
+            (float(v) + TARGET_CARD_MIN_MM) - v_min,
+            v_max - (float(v) + TARGET_CARD_MAX_MM),
         )
         m = min(margins)
         if m < 1.0 - 1e-9:
@@ -282,10 +293,10 @@ def verify(pdf, preview, paper_targets):
         min_margin = min(min_margin, m)
 
         paper_margins = (
-            (float(u) - 5.0) - paper_u_min,
-            paper_u_max - (float(u) + 9.0),
-            (float(v) - 5.0) - paper_v_min,
-            paper_v_max - (float(v) + 9.0),
+            (float(u) + TARGET_CARD_MIN_MM) - paper_u_min,
+            paper_u_max - (float(u) + TARGET_CARD_MAX_MM),
+            (float(v) + TARGET_CARD_MIN_MM) - paper_v_min,
+            paper_v_max - (float(v) + TARGET_CARD_MAX_MM),
         )
         pm = min(paper_margins)
         if pm < 2.0 - 1e-9:
@@ -308,18 +319,18 @@ def verify(pdf, preview, paper_targets):
     if abs(cut_w_meas - V5_PAPER_LENGTH_MM) >= 0.05 or abs(cut_h_meas - V5_PAPER_WIDTH_MM) >= 0.05:
         raise ValueError(f'裁切外框尺寸偏差过大：{cut_w_meas:.4f} x {cut_h_meas:.4f} mm')
 
-    targets = detect(image, sheet='v4')
+    targets = detect(image, sheet=sheet)
     ids = sorted(t.index for t in targets)
     expected_ids = sorted(paper_targets)
     if ids != expected_ids:
         raise ValueError(f'识别 {len(ids)}/{len(expected_ids)}，缺少 ID {sorted(set(expected_ids) - set(ids))}')
 
-    # 4. 靶心反算模组坐标与 v5_nominal_targets 一致（< 0.05 mm），且相对裁切框左下角位置 = (u-1, v-1)
+    # 4. 靶心反算模组坐标与名义坐标一致（< 0.05 mm），且相对裁切框左下角位置 = (u-1, v-1)
     measured_px = np.array([t.ring_uv for t in targets])
     page_x = (measured_px[:, 0] + 0.5) * (25.4 / DPI)
     page_y = PAGE_H - (measured_px[:, 1] + 0.5) * (25.4 / DPI)
     uv = np.column_stack((page_x - ORIGIN_X0, page_y - ORIGIN_Y0))
-    nominal_mod = v5_nominal_targets()
+    nominal_mod = nominal_targets()
     mod_measured = np.array([v5_paper_to_module(u, v) for u, v in uv])
     mod_expected = np.array([nominal_mod[t.index] for t in targets])
     errors = np.linalg.norm(mod_measured - mod_expected, axis=1)
@@ -354,21 +365,25 @@ def verify(pdf, preview, paper_targets):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def generate(description, name, paper_targets, *, sheet, date, nominal_targets, target_zone):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--output-dir', type=Path, default=Path.home() / '文档' / 'CNN')
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    paper_targets = v5_paper_targets()
     with tempfile.TemporaryDirectory(dir=args.output_dir) as scratch:
-        pdf = Path(scratch) / f'{NAME}.pdf'
-        preview = Path(scratch) / f'{NAME}_preview.png'
-        draw(pdf, paper_targets)
-        verify(pdf, preview, paper_targets)
+        pdf = Path(scratch) / f'{name}.pdf'
+        preview = Path(scratch) / f'{name}_preview.png'
+        draw(pdf, paper_targets, sheet=sheet, date=date, target_zone=target_zone)
+        verify(pdf, preview, paper_targets, sheet=sheet, nominal_targets=nominal_targets, target_zone=target_zone)
         for artifact in (pdf, preview):
             path = args.output_dir / artifact.name
             artifact.replace(path)
             print(path)
+
+
+def main():
+    generate(__doc__, NAME, v5_paper_targets(), sheet='v5', date=V5_DATE,
+             nominal_targets=v5_nominal_targets, target_zone=V5_TARGET_ZONE_UV)
 
 
 if __name__ == '__main__':

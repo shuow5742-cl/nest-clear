@@ -65,18 +65,18 @@ def make_v4_session(travel=V4_GLOBAL_TRAVEL, offsets=FIELD_OFFSETS, tool=1, **co
 
 def test_v4_default_config_and_backward_compatibility(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
-    assert cfg.pick_accuracy['sheet'] == 'v5'
+    assert cfg.pick_accuracy['sheet'] == 'v6'
     assert cfg.pick_accuracy['use_for_pick_z'] is True
     assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
 
     source = Path('config/nest_clear.yaml').read_text(encoding='utf-8')
-    for sheet in ('v2', 'v3', 'v4', 'v5'):
+    for sheet in ('v2', 'v3', 'v4', 'v5', 'v6'):
         p = tmp_path / f'{sheet}.yaml'
-        p.write_text(source.replace('sheet: v5', f'sheet: {sheet}'), encoding='utf-8')
+        p.write_text(source.replace('sheet: v6', f'sheet: {sheet}'), encoding='utf-8')
         assert load_config(p).pick_accuracy['sheet'] == sheet
 
     bad = tmp_path / 'bad.yaml'
-    bad.write_text(source.replace('sheet: v5', 'sheet: v99'), encoding='utf-8')
+    bad.write_text(source.replace('sheet: v6', 'sheet: v99'), encoding='utf-8')
     with pytest.raises(GuardError, match='pick_accuracy.sheet'):
         load_config(bad)
 

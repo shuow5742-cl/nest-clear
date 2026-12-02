@@ -96,17 +96,19 @@ def test_tool_reply_write_order_and_skip_unused_echoes():
         client = PLCClient(plc.host, plc.port, 1, plc.contract)
         hand = Handshake(client, plc.contract)
         try:
-            for tool, addr_name in ((1, "calibration1_x"), (2, "calibration2_x")):
+            for tool, addr_name in ((1, "pick1_x"), (2, "pick2_x")):
                 task = plc.request(155, tool_id=7, pickacc_tool_id=tool)
                 assert hand.read_request() == (task, 155, 7, tool)
                 plc.writes.clear()
-                hand.write_reply(task, 155, {f"calibration{tool}_xyz": [10., 20., -10.],
+                hand.write_reply(task, 155, {f"pick{tool}_xyz": [10., 20., -5.],
                                              "pc_tool_id": 7, "pc_pickacc_tool_id": tool})
                 assert [a for a, _ in plc.writes] == [plc.contract[n].address for n in
                                                       (addr_name, "pc_tool_id", "pc_pickacc_tool_id", "reply_func", "result_id")]
                 reply = plc.wait_reply(task, 5)
                 assert reply["func_code"] == 155 and reply["pc_tool_id"] == 7
                 assert reply["pc_pickacc_tool_id"] == tool
+                plc.move_to_pick_accuracy_target(reply)
+                assert client.read_real32_block(plc.contract["actual_x"].address, 3) == [10., 20., -5.]
 
             task = plc.request(100, tool_id=9)
             assert hand.read_request() == (task, 100, 9, None)

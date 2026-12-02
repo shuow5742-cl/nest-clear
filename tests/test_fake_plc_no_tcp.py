@@ -45,3 +45,20 @@ def test_drive_tray_injected_error() -> None:
     records = fake.drive_tray(injected_func=123)
     assert requests == [123]
     assert records[0]["func_code"] == 999
+
+
+@pytest.mark.parametrize("tool", [1, 2])
+def test_move_to_pick_accuracy_target(tool):
+    fake = FakePLC()
+    arrivals = []
+    fake.set_actual_xyz = arrivals.append
+    fake.move_to_pick_accuracy_target({
+        "func_code": 155,
+        "pc_tool_id": 7,
+        "pc_pickacc_tool_id": tool,
+        "pick1_xyz": (100., 30., -5.),
+        "pick2_xyz": (110., 40., -5.),
+        "calibration1_xyz": (120., 50., -10.),
+        "calibration2_xyz": (130., 60., -10.),
+    })
+    assert arrivals == [(100., 30., -5.) if tool == 1 else (110., 40., -5.)]

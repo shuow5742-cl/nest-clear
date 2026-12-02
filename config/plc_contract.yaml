@@ -153,29 +153,29 @@ registers:
   address: 40960
   type: REAL32
   direction: PC→PLC
-  description: 一号工具生产挑取坐标X
+  description: 一号工具挑取坐标X（生产挑取与 155 挑取精度标定）
 - name: pick1_y
   address: 40962
   type: REAL32
   direction: PC→PLC
-  description: 一号工具生产挑取坐标Y
+  description: 一号工具挑取坐标Y（生产挑取与 155 挑取精度标定）
 - name: pick1_z
   address: 40964
   type: REAL32
   direction: PC→PLC
-  description: 一号工具生产挑取坐标Z
+  description: 一号工具挑取坐标Z（生产挑取与 155 挑取精度标定）
 - name: pick2_x
   address: 40966
   type: REAL32
   direction: PC→PLC
-  description: 二号工具生产挑取坐标X
+  description: 二号工具挑取坐标X（生产挑取与 155 挑取精度标定）
 - name: pick2_y
   address: 40968
   type: REAL32
   direction: PC→PLC
-  description: 二号工具生产挑取坐标Y
+  description: 二号工具挑取坐标Y（生产挑取与 155 挑取精度标定）
 - name: pick2_z
   address: 40970
   type: REAL32
   direction: PC→PLC
-  description: 二号工具生产挑取坐标Z
+  description: 二号工具挑取坐标Z（生产挑取与 155 挑取精度标定）

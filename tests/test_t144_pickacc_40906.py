@@ -203,6 +203,38 @@ def test_banner_is_neutral_and_hidden_during_pick_calibration():
                                           'use_for_pick_z': True}) == ''
 
 
+@pytest.mark.parametrize('rig', ['v6'], indirect=True)
+@pytest.mark.parametrize('tool,address', [(1, 40960), (2, 40966)])
+def test_v6_155_writes_only_selected_pick_xyz(rig, registers, tool, address):
+    rig.camera.angle = 0.
+    rig.camera.scale = 1.
+    preserved = {a: 1234 for a in range(40948, 40972) if not address <= a < address + 6}
+    registers.words.update(preserved)
+    registers.request(1, 150, 7, tool)
+    rig.until(lambda: registers.words.get(40933) == 1 and not rig.events.request_pending)
+    assert registers.words[40934] == 150
+    rig.plc.actual = registers.xyz(40942)
+    for task in range(2, 8):
+        registers.writes.clear()
+        registers.reads.clear()
+        registers.request(task, 155, 7, tool)
+        rig.until(lambda: registers.words.get(40933) == task and not rig.events.request_pending)
+        if registers.words[40934] == 155:
+            break
+        assert registers.words[40934] == 150, rig.events.status.data['pickacc']
+        rig.plc.actual = registers.xyz(40942)
+    else:
+        pytest.fail('未收到 155 应答')
+    assert registers.writes == [address, 40935, 40936, 40934, 40933]
+    assert set(range(address, address + 6)) <= set(registers.reads)
+    assert (registers.words[40935], registers.words[40936]) == (7, tool)
+    assert {a: registers.words[a] for a in preserved} == preserved
+    engine = rig.batch.blackboard.read('pickaccuracy_session')['engine']
+    x, y = engine.measured[engine.current]
+    dx, dy = engine.offsets[tool - 1][:2]
+    assert registers.xyz(address) == pytest.approx((x + dx, y + dy, -5.))
+
+
 @pytest.mark.parametrize('rig', ['v4'], indirect=True)
 @pytest.mark.parametrize('accept', [True, False])
 def test_first_tool_v4_cycle_without_existing_compensation(rig, registers, accept):
@@ -238,7 +270,7 @@ def test_first_tool_v4_cycle_without_existing_compensation(rig, registers, accep
                 break
             assert code == 150, state
             rig.plc.actual = registers.xyz(40942)
-        x, y, z = registers.xyz(40948)
+        x, y, z = registers.xyz(40960)
         assert z == -5.0
         rig.plc.actual = (x + 0.02, y - 0.01, -8.0)
         task += 1

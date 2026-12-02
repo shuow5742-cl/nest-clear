@@ -86,10 +86,10 @@ def test_plc_normal_cycle(rig, accept):
         if code==150:
             rig.plc.actual=coords['scan_xyz']; continue
         assert code==155, (code,rig.events.status.data['pickacc'])
-        assert list(coords) == ['calibration1_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+        assert list(coords) == ['pick1_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
         assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 1
-        assert coords['calibration1_xyz'][2] == -10
-        xyz=coords['calibration1_xyz']; rig.plc.actual=(xyz[0]+.08,xyz[1]-.05,xyz[2])
+        assert coords['pick1_xyz'][2] == -10
+        xyz=coords['pick1_xyz']; rig.plc.actual=(xyz[0]+.08,xyz[1]-.05,xyz[2])
         e=rig.batch.blackboard.read('pickaccuracy_session')['engine']
         if e.plan[0]=='verify': rig.plc.actual=xyz
         task+=1; rig.plc.request=(task,156,1)
@@ -148,9 +148,9 @@ def test_discard_and_abort(rig):
     code,coords=rig.request(3,155,2); assert code==150
     rig.plc.actual=coords['scan_xyz']
     code, coords = rig.request(4, 155, 2)
-    assert code == 155 and list(coords) == ['calibration2_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+    assert code == 155 and list(coords) == ['pick2_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
     assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 2
-    assert coords['calibration2_xyz'][2] == -10
+    assert coords['pick2_xyz'][2] == -10
     rig.plc.request=(5,156,2); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='tool_in_place')
     send(rig.root,'pickacc_discard'); rig.until(lambda:5 in rig.plc.replies)
     assert rig.plc.replies[5][0]==156
@@ -200,13 +200,13 @@ def test_selected_register_writes():
             from nest_clear.comm.codec import encode_real32
             for i, word in enumerate(sum((encode_real32(x) for x in v), [])): self.words[a+i]=word
     io=IO(); h=Handshake(io,load_contract('config/plc_contract.yaml'),write_readback=False)
-    for tool,address in ((1,40948),(2,40954)):
-        io.words.clear(); io.writes.clear(); h.write_reply(1,155,{f'calibration{tool}_xyz':(100,30,-10), 'pc_tool_id':tool})
+    for tool,address in ((1,40960),(2,40966)):
+        io.words.clear(); io.writes.clear(); h.write_reply(1,155,{f'pick{tool}_xyz':(100,30,-5), 'pc_tool_id':tool})
         assert io.writes == [address, 40935, 40934, 40933]
         assert io.words[40935] == tool and io.words[40934] == 155 and io.words[40933] == 1
         assert all(a in io.words for a in range(address, address+6))
-        other = 40954 if tool == 1 else 40948
-        assert not any(a in io.words for a in range(40960, 40972))
+        other = 40966 if tool == 1 else 40960
+        assert not any(a in io.words for a in range(40948, 40960))
         assert all(a not in io.words for a in range(other, other+6))
 
 
@@ -242,9 +242,9 @@ def test_plc_table_simple_and_constant(rig, scenario):
         code,coords=rig.plc.replies[task]
         if code==150: rig.plc.actual=coords['scan_xyz']; continue
         assert code==155, (code,rig.events.status.data['pickacc'])
-        assert list(coords) == [f'calibration{tool}_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+        assert list(coords) == [f'pick{tool}_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
         assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == tool
-        e=rig.batch.blackboard.read('pickaccuracy_session')['engine']; target=e.measured[e.current]; xyz=coords[f'calibration{tool}_xyz']
+        e=rig.batch.blackboard.read('pickaccuracy_session')['engine']; target=e.measured[e.current]; xyz=coords[f'pick{tool}_xyz']
         error=np.array((.08,-.05) if scenario=='constant' else gradient(*target))
         if scenario=='simple': error+=np.array([.02,-.01])
         applied=np.asarray(xyz[:2])-target-np.asarray(rig.cfg.tools[tool-1][:2])
@@ -570,15 +570,15 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     rig.until(lambda: 1 in rig.plc.replies)
     assert rig.plc.replies[1] == (150, {'scan_xyz': (130., 70., -5.), 'pc_tool_id': 2, 'pc_pickacc_tool_id': 2})
 
-    # 到位扫描并拿到第一个 155（工具2 写 calibration2_xyz）
+    # 到位扫描并拿到第一个 155（工具2 写 pick2_xyz）
     code, coords = rig.request(2, 155, 2)
     assert code == 150
     rig.plc.actual = coords['scan_xyz']
     code, coords = rig.request(3, 155, 2)
-    assert code == 155 and list(coords) == ['calibration2_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+    assert code == 155 and list(coords) == ['pick2_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
     assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 2
 
-    xyz = coords['calibration2_xyz']
+    xyz = coords['pick2_xyz']
     rig.plc.actual = (xyz[0] + .05, xyz[1] - .03, xyz[2])
     rig.plc.request = (4, 156, 2)
     rig.until(lambda: rig.events.status.data['pickacc'].get('phase') == 'tool_in_place')
@@ -610,7 +610,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     # 下一轮正常记录 6 次均值 Z（不加减任何量）
     code, coords = rig.request(5, 150, 2); assert code == 150; rig.plc.actual = coords['scan_xyz']
     code, coords = rig.request(6, 155, 2); assert code == 155
-    xyz = coords['calibration2_xyz']
+    xyz = coords['pick2_xyz']
     rig.plc.actual = (xyz[0] + .05, xyz[1] - .03, xyz[2])
     rig.plc.request = (7, 156, 2)
     rig.until(lambda: rig.events.status.data['pickacc'].get('phase') == 'tool_in_place')
@@ -625,7 +625,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     send(rig.root, 'abort')
     rig.until(lambda: rig.batch.blackboard.read('pickaccuracy_session') is None)
 
-    # 寄存器级 150/155/156 与 40935/40948/40954 校验
+    # 寄存器级 150/155/156 与 40935/40960/40966 校验
     class IO:
         def __init__(self): self.words = {}; self.writes = []
         def write_u16(self, a, v): self.writes.append(a); self.words[a] = v
@@ -636,9 +636,9 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     io = IO(); h = Handshake(io, load_contract('config/plc_contract.yaml'), write_readback=False)
     for task_id, func, payload, expected_addrs in (
         (10, 150, {'scan_xyz': (130., 70., -5.), 'pc_tool_id': 1}, [40942, 40935, 40934, 40933]),
-        (11, 155, {'calibration1_xyz': (100., 30., -10.), 'pc_tool_id': 1}, [40948, 40935, 40934, 40933]),
+        (11, 155, {'pick1_xyz': (100., 30., -5.), 'pc_tool_id': 1}, [40960, 40935, 40934, 40933]),
         (12, 156, {'pc_tool_id': 1}, [40935, 40934, 40933]),
-        (13, 155, {'calibration2_xyz': (110., 40., -10.), 'pc_tool_id': 2}, [40954, 40935, 40934, 40933]),
+        (13, 155, {'pick2_xyz': (110., 40., -5.), 'pc_tool_id': 2}, [40966, 40935, 40934, 40933]),
     ):
         io.words.clear(); io.writes.clear(); h.write_reply(task_id, func, payload)
         assert io.writes == expected_addrs
