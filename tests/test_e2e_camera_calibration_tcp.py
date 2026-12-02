@@ -41,7 +41,7 @@ def test_camcal_tcp(tmp_path):
     with FakePLC() as plc:
         config = load_config('config/nest_clear.yaml')
         config = replace(config, travel=((-100., 100.),)*3,
-                         camera_calibration={**config.camera_calibration, 'start_xyz': [2., 0., 0.]})
+                         camera_calibration={**config.camera_calibration, 'start_xyz': [2., 0., 0.], 'travel': ((-100., 100.),)*3})
         io = PLCClient(plc.host, plc.port, 1, plc.contract)
         board = WorldBoard()
         clock = BTClock(board)

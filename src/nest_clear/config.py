@@ -419,6 +419,13 @@ def _hair_config(value: Any) -> HairDetectConfig:
     return result
 
 
+DEFAULT_CAMERA_CALIBRATION_TRAVEL: tuple[tuple[float, float], ...] = (
+    (80.0, 180.0),
+    (-10.0, 150.0),
+    (-15.0, 0.0),
+)
+
+
 def _camera_calibration(data: Any) -> dict[str, Any]:
     """校验共享接口字段；缺省值由运行时 CameraCalibConfig 提供。"""
     integers = {"cols", "rows", "saturation_level", "glare_blob_min_px", "glare_min_lost_corners"}
@@ -426,16 +433,22 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     numbers = {"square_mm", "marker_mm", "board_thickness_mm", "xy_limit_mm", "z_limit_mm",
                "grid_half_mm", "z_outer_mm", "z_inner_mm", "position_tolerance_mm", "max_rms_px",
                "max_image_rms_px", "max_repeat_px", "module_repeatability_mm", "repeat_drift_margin_mm", "solve_timeout_s"} | fractions
-    allowed = integers | numbers | {"dictionary", "start_xyz", "glare_corner_margin_px"}
+    allowed = integers | numbers | {"dictionary", "start_xyz", "glare_corner_margin_px", "travel"}
     if not isinstance(data, dict):
         _fail("camera_calibration", "应为映射")
     if set(data) - allowed:
         _fail("camera_calibration", f"未知字段 {sorted(set(data) - allowed)}")
+    parsed = dict(data)
     for key, value in data.items():
         path = f"camera_calibration.{key}"
         if key == "start_xyz":
             if value is not None:
                 _vector(value, path, 3)
+        elif key == "travel":
+            if value is None:
+                parsed["travel"] = DEFAULT_CAMERA_CALIBRATION_TRAVEL
+            else:
+                parsed["travel"] = _travel_bounds(value, path)
         elif key == "glare_corner_margin_px":
             if value is not None and (type(value) is not int or value < 0):
                 _fail(path, "应为非负整数或 null")
@@ -449,14 +462,16 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
             nonnegative = {"board_thickness_mm", "max_saturated_fraction", "max_axis_scale_error", "module_repeatability_mm", "repeat_drift_margin_mm"}
             if n < 0 or (n == 0 and key not in nonnegative) or (key in fractions and n > 1):
                 _fail(path, "应为正数" + ("且不超过 1" if key in fractions else ""))
+    if "travel" not in parsed:
+        parsed["travel"] = DEFAULT_CAMERA_CALIBRATION_TRAVEL
     defaults = {"square_mm": 5.0, "marker_mm": 3.75, "xy_limit_mm": 25.0,
                 "z_limit_mm": 5.0, "grid_half_mm": 20.0, "z_outer_mm": 5.0, "z_inner_mm": 2.5}
-    v = {**defaults, **data}
+    v = {**defaults, **parsed}
     if v["marker_mm"] >= v["square_mm"]:
         _fail("camera_calibration.marker_mm", "必须小于 square_mm")
     if v["grid_half_mm"] > v["xy_limit_mm"] or v["z_outer_mm"] > v["z_limit_mm"] or v["z_inner_mm"] > v["z_outer_mm"]:
         _fail("camera_calibration", "标定网格或 Z 偏移超出相对行程限制")
-    return dict(data)
+    return parsed
 
 
 def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
@@ -774,8 +789,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     )
     travel = _travel_bounds(root["travel"], "travel")
     depth_calibration = _depth_config(root["depth_calibration"], travel, square_mm=camcal.get("square_mm", 5.0))
-    if start is not None and any(not lo <= value <= hi for value, (lo, hi) in zip(start, travel)):
-        _fail("camera_calibration.start_xyz", "必须在 travel 范围内")
+    camcal_travel = camcal["travel"]
+    if start is not None and any(not lo <= value <= hi for value, (lo, hi) in zip(start, camcal_travel)):
+        _fail("camera_calibration.start_xyz", "必须在 camera_calibration.travel 范围内")
     scan_data = {"mode": "corners", "tray": {"origin_xy": [0, 0], "size_mm": [182.7, 171.8], "x_direction": -1, "y_direction": 1}, "fov_mm": None, "min_overlap_mm": 20, **root["scan"]}
     s = _mapping(scan_data, "scan", ["corners", "step_x", "step_y", "z", "mode", "tray", "fov_mm", "min_overlap_mm"])
     if s["mode"] not in ("corners", "tray"):
