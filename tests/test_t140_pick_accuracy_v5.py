@@ -1,4 +1,4 @@
-"""T140c：料盘专用标定纸 V5（257x127 直角、目标区距纸边 15/25/25/25、44 点）测试。"""
+"""T140c/T142：料盘专用标定纸 V5（255x125 直角，相对 257x127 内腔内缩 1 mm、目标区距内腔边 15/25/25/25、44 点）测试。"""
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +11,7 @@ from nest_clear.pickaccuracy.layout import (
     V5_C1_XY_MM,
     V5_GLOBAL_TRAVEL,
     V5_PAPER_LENGTH_MM,
+    V5_PAPER_OFFSET_MM,
     V5_PAPER_US,
     V5_PAPER_VS,
     V5_PAPER_WIDTH_MM,
@@ -82,7 +83,8 @@ def test_v5_default_config_and_travel_y_lower_bound(tmp_path):
 
 
 def test_v5_44_targets_geometry_target_zone_margin_and_ids():
-    assert (V5_PAPER_LENGTH_MM, V5_PAPER_WIDTH_MM) == (257.0, 127.0)
+    assert (V5_PAPER_LENGTH_MM, V5_PAPER_WIDTH_MM) == (255.0, 125.0)
+    assert V5_PAPER_OFFSET_MM == 1.0
     assert V5_TARGET_ZONE_UV == (25.0, 232.0, 25.0, 112.0)
     assert v5_module_to_paper(*V5_C1_XY_MM) == pytest.approx((0.0, 0.0))
 
@@ -99,7 +101,26 @@ def test_v5_44_targets_geometry_target_zone_margin_and_ids():
     assert list(paper) == list(range(44))
     assert list(nominal) == list(range(44))
 
+    # T142 外形改 255x125 后，44 个模组名义坐标与改前逐位一致
+    expected_nominal = {
+        0: (56.28, -5.17), 1: (56.28, 13.83), 2: (56.28, 32.83), 3: (56.28, 51.83),
+        4: (56.28, 70.83), 5: (56.28, 89.83), 6: (56.28, 108.83), 7: (56.28, 127.83),
+        8: (56.28, 146.83), 9: (56.28, 165.83), 10: (56.28, 184.83),
+        11: (79.78, -5.17), 12: (79.78, 13.83), 13: (79.78, 32.83), 14: (79.78, 51.83),
+        15: (79.78, 70.83), 16: (79.78, 89.83), 17: (79.78, 108.83), 18: (79.78, 127.83),
+        19: (79.78, 146.83), 20: (79.78, 165.83), 21: (79.78, 184.83),
+        22: (103.28, -5.17), 23: (103.28, 13.83), 24: (103.28, 32.83), 25: (103.28, 51.83),
+        26: (103.28, 70.83), 27: (103.28, 89.83), 28: (103.28, 108.83), 29: (103.28, 127.83),
+        30: (103.28, 146.83), 31: (103.28, 165.83), 32: (103.28, 184.83),
+        33: (126.78, -5.17), 34: (126.78, 13.83), 35: (126.78, 32.83), 36: (126.78, 51.83),
+        37: (126.78, 70.83), 38: (126.78, 89.83), 39: (126.78, 108.83), 40: (126.78, 127.83),
+        41: (126.78, 146.83), 42: (126.78, 165.83), 43: (126.78, 184.83),
+    }
+    assert {i: (float(xy[0]), float(xy[1])) for i, xy in nominal.items()} == expected_nominal
+
     u_min, u_max, v_min, v_max = V5_TARGET_ZONE_UV
+    paper_u_min, paper_u_max = V5_PAPER_OFFSET_MM, V5_PAPER_OFFSET_MM + V5_PAPER_LENGTH_MM
+    paper_v_min, paper_v_max = V5_PAPER_OFFSET_MM, V5_PAPER_OFFSET_MM + V5_PAPER_WIDTH_MM
     for i in range(44):
         r, c = divmod(i, 11)
         u, v = paper[i]
@@ -107,11 +128,15 @@ def test_v5_44_targets_geometry_target_zone_margin_and_ids():
         assert (u, v) == pytest.approx((V5_PAPER_US[c], V5_PAPER_VS[r]))
         assert v5_paper_to_module(u, v) == pytest.approx((x, y))
         assert v5_module_to_paper(x, y) == pytest.approx((u, v))
-        # 整张靶卡（十字 ±5mm、圆环、右上方 ArUco +9mm）完整落在目标区内且余量 >= 1mm
+        # 整张靶卡（十字 ±5mm、圆环、右上方 ArUco +9mm）完整落在目标区内且余量 >= 1mm，且距纸边 >= 2mm
         assert (u - 5.0) - u_min >= 1.0 - 1e-9, f'T{i:02d} u- margin'
         assert u_max - (u + 9.0) >= 1.0 - 1e-9, f'T{i:02d} u+ margin'
         assert (v - 5.0) - v_min >= 1.0 - 1e-9, f'T{i:02d} v- margin'
         assert v_max - (v + 9.0) >= 1.0 - 1e-9, f'T{i:02d} v+ margin'
+        assert (u - 5.0) - paper_u_min >= 2.0 - 1e-9, f'T{i:02d} paper u- margin'
+        assert paper_u_max - (u + 9.0) >= 2.0 - 1e-9, f'T{i:02d} paper u+ margin'
+        assert (v - 5.0) - paper_v_min >= 2.0 - 1e-9, f'T{i:02d} paper v- margin'
+        assert paper_v_max - (v + 9.0) >= 2.0 - 1e-9, f'T{i:02d} paper v+ margin'
 
     # 模组 X 按排递增，模组 Y 按列递增
     row_xs = [nominal[r * 11][0] for r in range(4)]
