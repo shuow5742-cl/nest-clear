@@ -25,7 +25,7 @@ def test_default_config_z_min_is_minus_12():
     cfg = load_config('config/nest_clear.yaml')
     assert cfg.depth_calibration['camera_z_min_mm'] == -12.0
     assert cfg.depth_calibration['travel'] == ((32.0, 158.6), (-15.0, 201.0), (-12.0, 0.0))
-    assert cfg.travel == ((75.65, 170.0), (-39.2, 221.0), (-13.0, 0.0))
+    assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
     assert cfg.depth_calibration['fine_range_mode'] == 'auto'
     assert cfg.depth_calibration['fine_range_factor'] == 0.75
     assert cfg.depth_calibration['fine_range_min_mm'] == 0.3

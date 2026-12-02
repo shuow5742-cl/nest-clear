@@ -18,7 +18,7 @@ from test_tooloffset_flow import rig as pickacc_rig  # noqa: F401
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NEW_GLOBAL_TRAVEL = ((75.65, 170.0), (-39.2, 221.0), (-13.0, 0.0))
+NEW_GLOBAL_TRAVEL = ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
 OLD_CAMCAL_TRAVEL = ((80.0, 180.0), (-10.0, 150.0), (-15.0, 0.0))
 DEPTH_TRAVEL = ((32.0, 158.6), (-15.0, 201.0), (-12.0, 0.0))
 

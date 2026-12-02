@@ -944,8 +944,8 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if not isinstance(root['pick_accuracy'], dict):
         _fail('pick_accuracy', '应为映射')
     accuracy = _mapping({**accuracy_defaults, **root['pick_accuracy']}, 'pick_accuracy', list(accuracy_defaults))
-    if accuracy['sheet'] not in ('v2', 'v3', 'v4'):
-        _fail('pick_accuracy.sheet', '须为 v2、v3 或 v4')
+    if accuracy['sheet'] not in ('v2', 'v3', 'v4', 'v5'):
+        _fail('pick_accuracy.sheet', '须为 v2、v3、v4 或 v5')
     if accuracy['sheet_long_axis'] not in ('x', 'y'):
         _fail('pick_accuracy.sheet_long_axis', '须为 x 或 y')
     if type(accuracy['use_for_pick_z']) is not bool:

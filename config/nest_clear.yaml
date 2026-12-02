@@ -43,7 +43,7 @@ depth_calibration:
 
 travel:  # 12-01 用户定：料盘上运动模组行程，主流程/菲林/挑取精度标定使用
   x: [75.65, 170.0]  # X 轴最小、最大坐标，单位 mm
-  y: [-39.2, 221.0]  # Y 轴最小、最大坐标，单位 mm
+  y: [-39.23, 221.0]  # 12-01 用户更正；Y 轴最小、最大坐标，单位 mm
   z: [-13.0, 0.0]  # Z 轴最小、最大坐标，单位 mm
 camera:  # 相机识别参数
   sn: auto  # 恰好一台相机时自动选择
@@ -261,7 +261,7 @@ tool_offset:
     frame_std_max_px: 0.3
 
 pick_accuracy:
-  sheet: v4  # v4 为料盘专用 44 点；v3/v2 仍可选
+  sheet: v5  # 12-01 用户更正尺寸后的料盘 44 点；v4/v3/v2 仍可选
   sheet_long_axis: y  # V3 纸面长边平行模组 Y；x 为横放
   use_for_pick_z: false  # 生产启用 V3 Z，主流程菲林测试沿用原 Z
   paper_thickness_mm: 0.10  # 千分尺 5 点均值
