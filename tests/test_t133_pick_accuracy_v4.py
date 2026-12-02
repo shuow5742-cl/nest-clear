@@ -67,7 +67,7 @@ def make_v4_session(travel=V4_GLOBAL_TRAVEL, offsets=FIELD_OFFSETS, tool=1, **co
 def test_v4_default_config_and_backward_compatibility(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
     assert cfg.pick_accuracy['sheet'] == 'v5'
-    assert cfg.pick_accuracy['use_for_pick_z'] is False
+    assert cfg.pick_accuracy['use_for_pick_z'] is True
     assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
 
     source = Path('config/nest_clear.yaml').read_text(encoding='utf-8')
@@ -308,4 +308,4 @@ def test_plc_v4_one_click_flow_overhead_only(rig):
     result = read(rig.root / 'calibration' / 'pick_compensation.yaml')['tool1']
     assert result['sheet'] == 'v4'
     assert result['constant_xy'] == pytest.approx([0.02, -0.01])
-    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.1)
+    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.0 - load_config("config/nest_clear.yaml").pick_accuracy["paper_thickness_mm"])

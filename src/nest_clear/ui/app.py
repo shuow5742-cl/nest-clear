@@ -1962,7 +1962,7 @@ class App:
                 z_label='Z=平面'
             else:
                 z_label=f"⚠ 工具{i} 未做下针深度标定"
-            summaries.append(f"工具{i}：{pickacc_type(old.get('type'))} {z_label} {display_time(old.get('time'))} 验证 {len(old.get('verification',[]))}点" + (f'　工具{i} 偏移/相机标定已变更，挑取补偿需重新验证' if old.get('stale') else ''))
+            summaries.append(f"工具{i}：{pickacc_type(old.get('type'))} {z_label} {display_time(old.get('time'))} 验证 {len(old.get('verification',[]))}点" + (f'　工具{i} 的工具偏移标定（90）或相机标定与挑取记录不一致，请重新标定挑取精度' if old.get('stale') else ''))
         self.pickacc_existing.config(text='　｜　'.join(summaries))
         jitter=data.get('z_jitter_mm')
         self.pickacc_z_info.config(text=pickacc_z_summary_text(data), fg=COLORS['red'] if isinstance(jitter, (int, float)) and jitter > 0.02 else COLORS['blue'] if phase=='z_step' else INK)
@@ -3372,7 +3372,7 @@ class App:
         accuracy = main.get('pickacc') or {}
         existing_z = accuracy.get('existing') or {}
         missing_z = pickacc_z_missing_tools(existing_z,
-                                           use_for_pick_z=accuracy.get('use_for_pick_z', False) and not enabled)
+                                           use_for_pick_z=accuracy.get('use_for_pick_z', False))
         if missing_z:
             reasons = [f'工具{t} 的 V3 下针 Z 未启用' if existing_z[f'tool{t}'].get('z_calibrated')
                        else f'工具{t} 未做下针深度标定' for t in missing_z]

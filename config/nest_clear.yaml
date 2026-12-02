@@ -263,8 +263,8 @@ tool_offset:
 pick_accuracy:
   sheet: v5  # 12-01 用户更正尺寸后的料盘 44 点；v4/v3/v2 仍可选
   sheet_long_axis: y  # V3 纸面长边平行模组 Y；x 为横放
-  use_for_pick_z: false  # 生产启用 V3 Z，主流程菲林测试沿用原 Z
-  paper_thickness_mm: 0.10  # 千分尺 5 点均值
+  use_for_pick_z: true  # 12-02 用户定：挑取精度标定的下针 Z 用于主流程与测试模式
+  paper_thickness_mm: 0.093  # 12-02 用户实测：10 张 0.93mm
   z_plane_max_resid_mm: 0.02
   z_plane_loo_mm: 0.04
   min_points_a: 5  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 9

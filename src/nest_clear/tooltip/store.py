@@ -63,6 +63,20 @@ def load_tools(path: str | Path) -> dict:
     return raw
 
 
+def current_tools_offsets(config) -> tuple[tuple[float, float, float], ...]:
+    """读取实时对刀偏移，文件缺失、无效或该工具未标定时沿用配置。"""
+    offsets = tuple(tuple(float(v) for v in xyz) for xyz in config.tools)
+    try:
+        stored = load_tools(Path(config.tool_calibration.directory) / 'tools.yaml')['tools']
+    except (GuardError, ValueError):
+        return offsets
+    return tuple(
+        tuple(float(v) for v in item['offset_xyz'])
+        if item['source'] != '占位，未标定' or fallback == (0., 0., 0.) else fallback
+        for item, fallback in zip((stored['tool1'], stored['tool2']), offsets)
+    )
+
+
 def _write(
     path: Path, data: dict, tool: int, action: str, old: object, source: str, task_id: int | None,
     details: dict | None = None,

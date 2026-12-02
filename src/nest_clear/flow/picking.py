@@ -12,6 +12,7 @@ from autoweaver.motion_policy.nodes.node import TreeNode
 from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.images import record_image_error
+from nest_clear.tooltip.store import current_tools_offsets
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.hair_integration import render, render_fine
 from .context import FlowContext
@@ -32,6 +33,7 @@ def calculate_pick_coords(target, offsets, pick_depth_z, travel, *, task_id=None
         if selected is not None and tool != selected:
             continue
         delta = compensation(tool, target[:2]) if compensation else (0., 0.)
+        # delta 是在对刀参考偏移下测得的残差，换针后仍叠加到实时对刀偏移。
         xyz = (target[0] + offset[0] + delta[0], target[1] + offset[1] + delta[1], pick_depth_z + offset[2])
         for axis, value, bounds in zip("XYZ", xyz, travel):
             if not math.isfinite(value) or not bounds[0] <= value <= bounds[1]:
@@ -178,7 +180,6 @@ class WorkRequest(Instant):
         self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=film_mode, tray=tray_id)
 
         calibration = self.ctx.calibration
-        initial_cfg_tools = tuple(tuple(float(v) for v in o) for o in self.ctx.config.tools)
         comp_path = Path(self.ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
         warned_z: set[int] = set()
         cycle: WorkCycle | None = None
@@ -193,7 +194,7 @@ class WorkRequest(Instant):
             return xyz
 
         def z_entry(entry: Any, tool: int | None = None) -> Any:
-            enabled = self.ctx.config.pick_accuracy.get('use_for_pick_z', False) and not film_mode
+            enabled = self.ctx.config.pick_accuracy.get('use_for_pick_z', False)
             selected = pick_z_entry(entry, enabled)
             if tool is not None and tool not in warned_z:
                 if not has_calibrated_z(selected):
@@ -208,25 +209,6 @@ class WorkRequest(Instant):
                 self.ctx.events.emit('warning', reason=reason, tool=tool)
             return selected
 
-        def current_tools_offsets() -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-            """读取当前工具偏移；若内存 config.tools 已变或磁盘 tools.yaml 已更新则实时生效。"""
-            current_cfg = tuple(tuple(float(v) for v in o) for o in self.ctx.config.tools)
-            if current_cfg != initial_cfg_tools:
-                return current_cfg
-            tools_path = Path(self.ctx.config.tool_calibration.directory) / 'tools.yaml'
-            result = list(current_cfg)
-            if tools_path.is_file():
-                try:
-                    from nest_clear.tooltip.store import load_tools
-                    stored = load_tools(tools_path)['tools']
-                    for tool in (1, 2):
-                        item = stored[f'tool{tool}']
-                        if item.get('source') != '占位，未标定' or current_cfg[tool - 1] == (0.0, 0.0, 0.0):
-                            result[tool - 1] = tuple(float(v) for v in item['offset_xyz'])
-                except Exception:
-                    pass
-            return tuple(result)
-
         def pick_coords(target: tuple[float, float, float]) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
             """分别补偿两把工具的 XY 与下针 Z（含换针 Z_ref 跟随）并守卫行程。"""
             if getattr(self.ctx.events, "calibration_placeholder", False) and not self.ctx.config.vision.allow_placeholder_calibration:
@@ -240,7 +222,7 @@ class WorkRequest(Instant):
                 used[f'tool{tool}'] = delta
                 return delta
 
-            offsets = current_tools_offsets()
+            offsets = current_tools_offsets(self.ctx.config)
             result = []
             for tool in (1, 2):
                 entry = z_entry(data.get(f'tool{tool}'), tool)
@@ -284,7 +266,7 @@ class WorkRequest(Instant):
             if not inside(camera):
                 return False
             data = read(comp_path)
-            offsets = current_tools_offsets()
+            offsets = current_tools_offsets(cfg)
             for tool, offset in enumerate(offsets, 1):
                 entry = data.get(f'tool{tool}')
                 delta = evaluate(entry, target[:2])

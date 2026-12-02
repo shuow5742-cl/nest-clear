@@ -38,7 +38,7 @@ def test_layout_and_v2_configuration(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
     assert cfg.pick_accuracy['sheet'] == 'v5'
     assert cfg.pick_accuracy['sheet_long_axis'] == 'y'
-    assert cfg.pick_accuracy['use_for_pick_z'] is False
+    assert cfg.pick_accuracy['use_for_pick_z'] is True
     assert cfg.pick_accuracy['calib_tool_z_mm'] == -5.
     nominal = v3_nominal_targets('x')
     assert list(nominal) == list(range(1, 73))
@@ -220,7 +220,7 @@ def test_plc_v3_one_click_reads_stable_xyz_and_saves(rig):
     assert rig.plc.replies[task][0] == 151
     result = read(rig.root / 'calibration' / 'pick_compensation.yaml')['tool1']
     assert result['constant_xy'] == pytest.approx([.02, -.01])
-    assert evaluate_z(result, (130, 70)) == pytest.approx(-8.1)
+    assert evaluate_z(result, (130, 70)) == pytest.approx(-8.0 - load_config("config/nest_clear.yaml").pick_accuracy["paper_thickness_mm"])
     assert all(s['actual_xyz_mm'][2] == -8 for s in result['samples'])
 
 
@@ -254,7 +254,7 @@ def test_production_z_switch_and_legacy_fallback(tmp_path, enabled, film_mode, l
     cycle.on_coarse((0., 0., 0.), [obs])
     reply = cycle.on_fine((0., 0., 0.), FineResult('ok', target_xyz=xyz))
     assert reply.tool1_xyz[:2] == pytest.approx((6.02, 3.99))
-    if enabled and not film_mode:
+    if enabled:
         expected = .03*5 + .01*2 - 9. + (.5 - .45)
     elif legacy:
         expected = legacy_z + (.5 - .45)

@@ -39,7 +39,7 @@ def uses_v3_z(result):
 
 
 def pick_z_entry(result, use_for_pick_z=False):
-    """沿用旧标定 Z；生产开启开关时优先使用新标定。"""
+    """生产与测试模式开启开关时优先使用新标定 Z，否则沿用旧标定。"""
     if uses_v3_z(result) and (not use_for_pick_z or not has_calibrated_z(result)):
         return result.get('legacy_pick_z')
     return result
@@ -148,7 +148,7 @@ def save(path, tool, result):
     data = read(path)
     key = f'tool{tool}'
     if uses_v3_z(result):
-        # V3 覆盖 XY 产物时也保留旧 Z，使开关关闭及菲林测试沿用原下针值。
+        # 覆盖产物时保留旧 Z，供开关关闭或新结果缺少下针 Z 时回退。
         legacy = pick_z_entry(data.get(key))
         if has_calibrated_z(legacy):
             result = dict(result, legacy_pick_z={

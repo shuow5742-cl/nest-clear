@@ -183,6 +183,7 @@ class Session(OffsetSession):
         if self.phase != 'tool' or self.sent is None:
             raise ValueError('当前不等待工具到位')
         index, (stage, corner) = self.current, self.plan
+        # 拟合点的 sent XY = 目标 + offset_ref；验证点额外包含待验证的补偿。
         residual = np.asarray(actual[:2]) - np.asarray(self.sent[:2])
         return {
             'target': f'T{index:02d}',
@@ -532,6 +533,8 @@ class Session(OffsetSession):
         return {'z_type': 'table', 'z_nodes': nodes, 'z_decision': z_decision}
 
     def result(self):
+        offset_ref = list(self.offsets[self.tool - 1])
         return dict(self.candidate, **self.z_summary(), sheet=self.cfg['sheet'], samples=self.samples, infield=self.edges, warnings=self.warnings,
+                    offset_ref_xyz=offset_ref, z_ref=offset_ref[2],
                     skipped=self.skipped, decision=self.decision, plan=self.plans,
                     verification=[s for s in self.samples if s['stage']=='verify' and not s.get('superseded')])
