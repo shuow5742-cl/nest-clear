@@ -31,7 +31,8 @@ class MainStatus:
             if e == 'cone_depth_mode_session': d['cone_depth_mode'] = bool(row.get('enabled'))
             if e == 'mode_change': d['mode'] = row.get('mode','空闲')
             if e == 'request':
-                d.update(task_id=row.get('task_id'), request_func=row.get('func'), plc_tool_id=row.get('plc_tool_id'))
+                d.update(task_id=row.get('task_id'), request_func=row.get('func'),
+                         plc_tool_id=row.get('plc_tool_id'), pickacc_tool_id=row.get('pickacc_tool_id'))
                 if row.get('func') == 80 and d['camcal'].get('event') not in ('camcal_start', 'camcal_goto_start', 'camcal_step', 'camcal_glare_warning'):
                     d['camcal'] = {'event': 'camcal_starting'}
             if e == 'reply':

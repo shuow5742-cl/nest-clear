@@ -34,6 +34,9 @@ def build_tree(ctx: FlowContext, branches: Mapping[int, Branch] | None = None) -
         tool_id = bb.read("plc_tool_id")
         if tool_id is not None and not bb.read("depth_request", False):
             coordinates["pc_tool_id"] = tool_id
+        pickacc_tool_id = bb.read("pickacc_tool_id")
+        if pickacc_tool_id is not None:
+            coordinates["pc_pickacc_tool_id"] = pickacc_tool_id
         return {
             "operation": "reply",
             "task_id": bb.read("task_id"),

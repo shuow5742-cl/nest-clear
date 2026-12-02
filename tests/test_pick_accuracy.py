@@ -86,7 +86,9 @@ def test_plc_normal_cycle(rig, accept):
         if code==150:
             rig.plc.actual=coords['scan_xyz']; continue
         assert code==155, (code,rig.events.status.data['pickacc'])
-        assert list(coords)==['calibration1_xyz', 'pc_tool_id'] and coords['pc_tool_id']==1 and coords['calibration1_xyz'][2]==-10
+        assert list(coords) == ['calibration1_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+        assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 1
+        assert coords['calibration1_xyz'][2] == -10
         xyz=coords['calibration1_xyz']; rig.plc.actual=(xyz[0]+.08,xyz[1]-.05,xyz[2])
         e=rig.batch.blackboard.read('pickaccuracy_session')['engine']
         if e.plan[0]=='verify': rig.plc.actual=xyz
@@ -107,7 +109,7 @@ def test_plc_normal_cycle(rig, accept):
         task+=1; code,coords=rig.request(task,150); assert code==150; rig.plc.actual=coords['scan_xyz']
     else: pytest.fail('会话未结束')
     assert code==(151 if accept else 152)
-    assert all(coords['pc_tool_id'] == 1 for _, coords in rig.plc.replies.values())
+    assert all(coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 1 for _, coords in rig.plc.replies.values())
     assert list(rig.events.run_directory.glob('pickacc/*/*_raw.png'))
     if accept:
         saved = read(rig.root/'calibration'/'pick_compensation.yaml')['tool1']
@@ -145,7 +147,10 @@ def test_discard_and_abort(rig):
     assert rig.request(2,150,2)[0]==150
     code,coords=rig.request(3,155,2); assert code==150
     rig.plc.actual=coords['scan_xyz']
-    code,coords=rig.request(4,155,2); assert code==155 and list(coords)==['calibration2_xyz', 'pc_tool_id'] and coords['pc_tool_id']==2 and coords['calibration2_xyz'][2]==-10
+    code, coords = rig.request(4, 155, 2)
+    assert code == 155 and list(coords) == ['calibration2_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+    assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 2
+    assert coords['calibration2_xyz'][2] == -10
     rig.plc.request=(5,156,2); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='tool_in_place')
     send(rig.root,'pickacc_discard'); rig.until(lambda:5 in rig.plc.replies)
     assert rig.plc.replies[5][0]==156
@@ -237,7 +242,8 @@ def test_plc_table_simple_and_constant(rig, scenario):
         code,coords=rig.plc.replies[task]
         if code==150: rig.plc.actual=coords['scan_xyz']; continue
         assert code==155, (code,rig.events.status.data['pickacc'])
-        assert list(coords)==[f'calibration{tool}_xyz', 'pc_tool_id'] and coords['pc_tool_id']==tool
+        assert list(coords) == [f'calibration{tool}_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+        assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == tool
         e=rig.batch.blackboard.read('pickaccuracy_session')['engine']; target=e.measured[e.current]; xyz=coords[f'calibration{tool}_xyz']
         error=np.array((.08,-.05) if scenario=='constant' else gradient(*target))
         if scenario=='simple': error+=np.array([.02,-.01])
@@ -370,9 +376,9 @@ def test_invalid_plc_tool_id_gets_999_with_raw_echo(rig, code):
 
 def test_session_tool_is_locked_and_corrected_request_recovers(rig):
     assert rig.request(1, 150, 7, pickacc_tool_id=1) == (
-        150, {"scan_xyz": (130., 70., -5.), "pc_tool_id": 7}
+        150, {"scan_xyz": (130., 70., -5.), "pc_tool_id": 7, "pc_pickacc_tool_id": 1}
     )
-    assert rig.request(2, 155, 5, pickacc_tool_id=2) == (999, {"pc_tool_id": 5})
+    assert rig.request(2, 155, 5, pickacc_tool_id=2) == (999, {"pc_tool_id": 5, "pc_pickacc_tool_id": 2})
     state = rig.events.status.data["pickacc"]
     assert state["tool"] == 1 and state["pickacc_tool_id"] == 2
     assert "40906 从 1 变为 2" in state["message"]
@@ -562,14 +568,15 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     rig.cfg.pick_accuracy.update(z_settle_window_s=.001, z_settle_samples=6, z_jitter_tol_mm=.02)
     rig.plc.request = (1, 150, 2)
     rig.until(lambda: 1 in rig.plc.replies)
-    assert rig.plc.replies[1] == (150, {'scan_xyz': (130., 70., -5.), 'pc_tool_id': 2})
+    assert rig.plc.replies[1] == (150, {'scan_xyz': (130., 70., -5.), 'pc_tool_id': 2, 'pc_pickacc_tool_id': 2})
 
     # 到位扫描并拿到第一个 155（工具2 写 calibration2_xyz）
     code, coords = rig.request(2, 155, 2)
     assert code == 150
     rig.plc.actual = coords['scan_xyz']
     code, coords = rig.request(3, 155, 2)
-    assert code == 155 and list(coords) == ['calibration2_xyz', 'pc_tool_id'] and coords['pc_tool_id'] == 2
+    assert code == 155 and list(coords) == ['calibration2_xyz', 'pc_tool_id', 'pc_pickacc_tool_id']
+    assert coords['pc_tool_id'] == coords['pc_pickacc_tool_id'] == 2
 
     xyz = coords['calibration2_xyz']
     rig.plc.actual = (xyz[0] + .05, xyz[1] - .03, xyz[2])
@@ -596,7 +603,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     # 在 z_step 阶段作废重测
     send(rig.root, 'pickacc_discard')
     rig.until(lambda: 4 in rig.plc.replies)
-    assert rig.plc.replies[4] == (156, {'pc_tool_id': 2})
+    assert rig.plc.replies[4] == (156, {'pc_tool_id': 2, 'pc_pickacc_tool_id': 2})
     e = rig.batch.blackboard.read('pickaccuracy_session')['engine']
     assert e.samples[-1]['discarded'] and e.pending_sample is None
 
@@ -613,7 +620,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     rig.plc.actual = (xyz[0] + .05, xyz[1] - .03, -11.35)
     send(rig.root, 'pickacc_record_z')
     rig.until(lambda: 7 in rig.plc.replies)
-    assert rig.plc.replies[7] == (156, {'pc_tool_id': 2})
+    assert rig.plc.replies[7] == (156, {'pc_tool_id': 2, 'pc_pickacc_tool_id': 2})
     assert e.samples[-1]['pick_z_mm'] == pytest.approx(-11.35)
     send(rig.root, 'abort')
     rig.until(lambda: rig.batch.blackboard.read('pickaccuracy_session') is None)

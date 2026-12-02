@@ -10,7 +10,7 @@ from pymodbus.server import ModbusTcpServer
 
 from nest_clear.comm import PLCClient, load_contract
 from nest_clear.comm.codec import encode_real32, encode_u16
-from nest_clear.comm.function_codes import uses_tool_id
+from nest_clear.comm.function_codes import uses_pickacc_tool_id, uses_tool_id
 
 
 class FakePLC:
@@ -147,8 +147,11 @@ class FakePLC:
         while time.monotonic() < deadline:
             if self.io.read("result_id") == task_id:
                 result: dict[str, Any] = {"task_id": task_id, "func_code": self.io.read("reply_func")}
-                if uses_tool_id(self.io.read("request_func")):
+                request_func = self.io.read("request_func")
+                if uses_tool_id(request_func):
                     result["pc_tool_id"] = self.io.read("pc_tool_id")
+                if uses_pickacc_tool_id(request_func):
+                    result["pc_pickacc_tool_id"] = self.io.read("pc_pickacc_tool_id")
                 for name in ("scan", "pick1", "pick2", "calibration1", "calibration2"):
                     result[name + "_xyz"] = self.io.read_real32_block(self.contract[name + "_x"].address, 3)
                 return result

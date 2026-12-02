@@ -10,7 +10,8 @@ from .function_codes import REPLY_FUNCTION_NAMES, uses_pickacc_tool_id, uses_too
 from ..guard import GuardError, diagnostic
 
 logger = logging.getLogger("nest_clear.comm")
-SCALAR_NAMES = frozenset(("removable_count", "pc_tool_id"))
+ECHO_NAMES = ("pc_tool_id", "pc_pickacc_tool_id")
+SCALAR_NAMES = frozenset(("removable_count", *ECHO_NAMES))
 
 
 class Handshake:
@@ -59,7 +60,8 @@ class Handshake:
         if self._readback_error_task == task_id:
             func_code = 999
             failure = self._readback_error_diagnostic
-            payload = {name: (value if name == "pc_tool_id" else 0 if name in SCALAR_NAMES else [0, 0, 0]) for name, value in (payload or {}).items()}
+            payload = {name: (value if name in ECHO_NAMES else 0 if name in SCALAR_NAMES else [0, 0, 0])
+                       for name, value in (payload or {}).items()}
         context = f"Task_ID={task_id!r}，功能码={func_code!r}"
         try:
             encode_u16(task_id)
@@ -116,9 +118,9 @@ class Handshake:
                     self._readback_error_diagnostic = failure
                     for block_address, values in blocks:
                         self.io.write_real32_block(block_address, [0.0] * len(values))
+                    echo_addresses = {self.contract[name].address for name in ECHO_NAMES if name in payload}
                     for block_address, value in scalar_blocks:
-                        echo_address = self.contract["pc_tool_id"].address
-                        self.io.write_u16(block_address, value if block_address == echo_address else 0)
+                        self.io.write_u16(block_address, value if block_address in echo_addresses else 0)
                     func_code = 999
                     self.io.write_u16(self.contract["reply_func"].address, func_code)
                     actual_error = self.io.read_u16(self.contract["reply_func"].address)
@@ -145,7 +147,8 @@ class Handshake:
             self.events.emit("reply_error", task_id=task_id, reply_func=func_code, **details)
         if self.events and hasattr(self.events, "plc"):
             self.events.plc("reply", task_id=task_id, func=func_code, coordinates=dict(payload),
-                            removable_count=payload.get("removable_count"), pc_tool_id=payload.get("pc_tool_id"), readback=readback_result,
+                            removable_count=payload.get("removable_count"), pc_tool_id=payload.get("pc_tool_id"),
+                            pc_pickacc_tool_id=payload.get("pc_pickacc_tool_id"), readback=readback_result,
                             elapsed_ms=round((time.monotonic() - started) * 1000, 3),
                             **(details if func_code in (999, 131, 99, 82) else {}))
         logger.info("应答完成：Task_ID=%s，功能码=%s（%s），坐标=%s", task_id, func_code, REPLY_FUNCTION_NAMES.get(func_code, "未知功能码"), dict(payload))

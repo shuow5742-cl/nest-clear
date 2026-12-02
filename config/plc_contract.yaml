@@ -94,6 +94,11 @@ registers:
   type: UINT16
   direction: PC→PLC
   description: 原样回显本次工具相关请求的 40905，包括失败应答
+- name: pc_pickacc_tool_id
+  address: 40936
+  type: UINT16
+  direction: PC→PLC
+  description: 150–156 应答原样回显 40906
 - name: removable_count
   address: 40941
   type: UINT16
