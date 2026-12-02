@@ -1216,3 +1216,36 @@ def detect_plc_init_change(supervisor, prev_seq, prev_at):
         return True, next_seq, next_at
     next_seq = seq if seq is not None else prev_seq
     return False, next_seq, prev_at
+
+
+def detect_tray_change(main, prev_tray_id, prev_tray_start_at):
+    """检测 main_status.json 中的盘号或新盘开始时间戳变化。
+
+    返回 (triggered, next_tray_id, next_tray_start_at)。
+    状态缺失或为空时不误清，保留已有状态；当盘号变化或 tray_start_at 变大时触发清空。
+    """
+    if not isinstance(main, dict):
+        return False, prev_tray_id, prev_tray_start_at
+    picking = main.get('picking') if isinstance(main.get('picking'), dict) else {}
+    raw_id = main.get('tray_id') or picking.get('tray_id')
+    tray_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else None
+    raw_at = main.get('tray_start_at')
+    if raw_at is None:
+        raw_at = picking.get('tray_start_at')
+    at = (float(raw_at)
+          if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and raw_at > 0
+          else None)
+    if tray_id is None and at is None:
+        return False, prev_tray_id, prev_tray_start_at
+    if prev_tray_id is None and prev_tray_start_at is None:
+        if at is not None:
+            return True, tray_id, at
+        return False, tray_id, None
+    at_increased = at is not None and (prev_tray_start_at is None or at > prev_tray_start_at)
+    id_changed = tray_id is not None and prev_tray_id is not None and tray_id != prev_tray_id
+    if at_increased or id_changed:
+        next_id = tray_id if tray_id is not None else prev_tray_id
+        next_at = at if at is not None else prev_tray_start_at
+        return True, next_id, next_at
+    next_id = tray_id if tray_id is not None else prev_tray_id
+    return False, next_id, prev_tray_start_at

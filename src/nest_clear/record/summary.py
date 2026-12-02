@@ -68,14 +68,14 @@ class TraySummary:
         }
 
     def before(self, row: dict[str, Any]) -> None:
-        """在首个请求写入前分配盘号。"""
-        if row["event"] == "request" and self.data is None:
+        """在首个请求或新盘开始写入前分配盘号。"""
+        if row["event"] in ("request", "tray_start") and self.data is None:
             self.start(row)
 
     def observe(self, row: dict[str, Any]) -> None:
         """消费握手、检测及暂停事件，完成时落一行摘要。"""
         event = row["event"]
-        if event == "request" and self.data is None:
+        if event in ("request", "tray_start") and self.data is None:
             self.start(row)
         if self.data is None:
             return

@@ -3,6 +3,7 @@ import logging
 from collections import Counter
 import math
 from datetime import datetime
+import time
 from typing import Any
 
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
@@ -15,7 +16,8 @@ from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.hair_integration import render, render_fine
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
-from .work_cycle import WorkCycle
+from .modes import Mode
+from .work_cycle import State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
 
@@ -88,6 +90,32 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
         logger.exception("检测事件记录失败")
 
 
+def _reset_tray_blackboard(bb: Any, writer: str) -> None:
+    """复位 Blackboard 中全部盘级字段，防止上一盘残留进入新盘。"""
+    defaults: dict[str, Any] = {
+        "work_cycle": None,
+        "next_index": 0,
+        "scan": None,
+        "targets": [],
+        "attempted": [],
+        "pending": None,
+        "view_picks": 0,
+        "tool_index": 0,
+        "last_action": 0,
+        "fine_render_data": None,
+        "reply_coordinates": {},
+        "reply_tool": None,
+        "image": None,
+        "capture_meta": None,
+        "capture_shot": None,
+        "detection": None,
+        "raw_path": None,
+        "actual": None,
+    }
+    for key, value in defaults.items():
+        bb.write(key, value, writer)
+
+
 class WorkRequest(Instant):
     """检查请求与状态，并在无需拍照时准备状态机应答。"""
 
@@ -95,142 +123,222 @@ class WorkRequest(Instant):
         super().__init__(name="检查工作状态")
         self.ctx = ctx
 
+    def _finish_previous_tray(self, bb: Any, cycle: WorkCycle) -> None:
+        """若回 9 时尚未完成收尾，补齐上一盘的菲林状态与盘结束摘要，避免重复写出。"""
+        if getattr(cycle, "tray_ended", False):
+            return
+        cycle.pending()
+        from nest_clear.film_mode import end_tray
+        try:
+            end_tray(self.ctx.config.record_directory)
+        except (OSError, AttributeError):
+            logger.exception("清理上一盘菲林状态失败")
+        current_tray = getattr(self.ctx.events, "tray_id", None)
+        if current_tray is not None and current_tray == cycle.tray:
+            self.ctx.events.emit("tray_end", task_id=bb.read("task_id"), scans=bb.read("next_index"))
+        cycle.tray_ended = True
+
+    def _create_work_cycle(
+        self,
+        bb: Any,
+        *,
+        restarted: bool = False,
+        previous_tray_id: str | None = None,
+    ) -> WorkCycle:
+        """按新盘规则完整初始化 WorkCycle、菲林模式、补偿与下针 Z 检查。"""
+        from pathlib import Path
+        from nest_clear.film_mode import start_tray
+        from nest_clear.pickaccuracy.store import evaluate, has_calibrated_z, pick_z_entry, read, resolve_pick_z, uses_v3_z
+
+        # 先获取新盘菲林模式，失败时不破坏原有状态。
+        film_mode = start_tray(self.ctx.config.record_directory)
+        if restarted:
+            _reset_tray_blackboard(bb, self.name)
+        tray_start_at = time.time()
+        start_fields: dict[str, Any] = {
+            "task_id": bb.read("task_id"),
+            "tray_start_at": tray_start_at,
+            "film_mode": film_mode,
+            "reason": "restart_without_init" if restarted else "start",
+        }
+        if restarted:
+            start_fields["previous_tray_id"] = previous_tray_id
+        self.ctx.events.emit("tray_start", **start_fields)
+        tray_id = getattr(self.ctx.events, "tray_id", None)
+        if restarted:
+            self.ctx.events.emit(
+                "tray_restart_without_init",
+                task_id=bb.read("task_id"),
+                previous_tray_id=previous_tray_id,
+                tray_id=tray_id,
+                tray_start_at=tray_start_at,
+                film_mode=film_mode,
+                reason="回 9 后直接开新盘",
+            )
+        self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=film_mode, tray=tray_id)
+
+        calibration = self.ctx.calibration
+        initial_cfg_tools = tuple(tuple(float(v) for v in o) for o in self.ctx.config.tools)
+        comp_path = Path(self.ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
+        warned_z: set[int] = set()
+        cycle: WorkCycle | None = None
+
+        def fine_coord(target: tuple[float, float, float], pose: tuple[float, float, float]) -> tuple[float, float, float]:
+            """按标定主点计算精定位拍照坐标。"""
+            target_calibration = getattr(cycle, "film_calibration", None) if getattr(cycle, "film_mode", False) else calibration
+            if target_calibration is None:
+                raise GuardError("FILM-CONFIG", "菲林模式缺少平面标定", "精定位拍照坐标", "检查本盘测试模式配置。")
+            xyz = fine_camera_xy(target, pose, target_calibration)
+            guard_position(xyz, self.ctx.config.travel, "精定位拍照坐标")
+            return xyz
+
+        def z_entry(entry: Any, tool: int | None = None) -> Any:
+            enabled = self.ctx.config.pick_accuracy.get('use_for_pick_z', False) and not film_mode
+            selected = pick_z_entry(entry, enabled)
+            if tool is not None and tool not in warned_z:
+                if not has_calibrated_z(selected):
+                    reason = f'工具{tool} 未做下针深度标定'
+                    logger.warning('%s，将回退使用配置 pick_depth_z=%.3f mm', reason, self.ctx.config.pick_depth_z)
+                elif enabled and not uses_v3_z(selected):
+                    reason = f'工具{tool} 缺少 V3 下针 Z 标定，沿用旧下针 Z 标定'
+                    logger.warning('%s', reason)
+                else:
+                    return selected
+                warned_z.add(tool)
+                self.ctx.events.emit('warning', reason=reason, tool=tool)
+            return selected
+
+        def current_tools_offsets() -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+            """读取当前工具偏移；若内存 config.tools 已变或磁盘 tools.yaml 已更新则实时生效。"""
+            current_cfg = tuple(tuple(float(v) for v in o) for o in self.ctx.config.tools)
+            if current_cfg != initial_cfg_tools:
+                return current_cfg
+            tools_path = Path(self.ctx.config.tool_calibration.directory) / 'tools.yaml'
+            result = list(current_cfg)
+            if tools_path.is_file():
+                try:
+                    from nest_clear.tooltip.store import load_tools
+                    stored = load_tools(tools_path)['tools']
+                    for tool in (1, 2):
+                        item = stored[f'tool{tool}']
+                        if item.get('source') != '占位，未标定' or current_cfg[tool - 1] == (0.0, 0.0, 0.0):
+                            result[tool - 1] = tuple(float(v) for v in item['offset_xyz'])
+                except Exception:
+                    pass
+            return tuple(result)
+
+        def pick_coords(target: tuple[float, float, float]) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+            """分别补偿两把工具的 XY 与下针 Z（含换针 Z_ref 跟随）并守卫行程。"""
+            if getattr(self.ctx.events, "calibration_placeholder", False) and not self.ctx.config.vision.allow_placeholder_calibration:
+                raise GuardError("CALIBRATION-PLACEHOLDER", "相机标定为占位值，拒绝下发挑取坐标", "挑取坐标守卫", "完成相机标定。")
+            data = read(comp_path)
+            used = {}
+            z_sources = {}
+
+            def compensation(tool: int, xy: tuple[float, float]) -> tuple[float, float]:
+                delta = evaluate(data.get(f'tool{tool}'), xy)
+                used[f'tool{tool}'] = delta
+                return delta
+
+            offsets = current_tools_offsets()
+            result = []
+            for tool in (1, 2):
+                entry = z_entry(data.get(f'tool{tool}'), tool)
+                pick_z, calibrated = resolve_pick_z(entry, target[:2], self.ctx.config.pick_depth_z, offsets[tool - 1][2])
+                # calculate_pick_coords 内部计算 z = pick_depth_z + offset[2]；
+                # 传入 base_z = pick_z - offset[2]，使最终下发 Z = z_calib(xy) + (offset_z_now - Z_ref)（未标定时为 pick_depth_z + offset_z_now）。
+                base_z = pick_z - offsets[tool - 1][2]
+                xyz = calculate_pick_coords(
+                    target, offsets, base_z,
+                    self.ctx.config.travel, task_id=bb.read('task_id'), tool=tool, compensation=compensation,
+                )
+                result.append(xyz)
+                z_sources[f'tool{tool}'] = {
+                    'source': 'pick_compensation' if calibrated else 'pick_depth_z',
+                    'z_type': entry.get('z_type') if calibrated else None,
+                    'z_mm': float(xyz[2]),
+                    'z_ref': entry.get('z_ref') if calibrated else None,
+                }
+            result_tuple = (result[0], result[1])
+            if getattr(cycle, "film_mode", False):
+                cycle.film_pending = {
+                    'tray': cycle.tray, 'view': cycle.view_index + 1,
+                    'target': getattr(cycle.current_target(), 'film_label', None), 'pickable': True,
+                    'target_xy': target[:2], 'pick1_xyz': result_tuple[0], 'pick2_xyz': result_tuple[1], 'z_sources': z_sources,
+                }
+            self.ctx.events.emit('pick_compensation_used', task_id=bb.read('task_id'), target_xy=target[:2], compensation=used, z_sources=z_sources)
+            return result_tuple
+
+        def reachable(target: tuple[float, float, float]) -> bool:
+            # 与实际下发使用同一标定、XY 补偿与下针 Z（含 Z_ref 跟随），但不写事件或 film_pending。
+            cfg = self.ctx.config
+            cal = getattr(cycle, "film_calibration", None) if cycle.film_mode else calibration
+            if cal is None:
+                return True  # 交给原有配置错误守卫处理
+            camera = fine_camera_xy(target, cycle._coarse_pose, cal)
+
+            def inside(xyz: tuple[float, float, float]) -> bool:
+                return all(math.isfinite(value) and low + margin <= value <= high - margin
+                           for value, (low, high), margin in zip(xyz, cfg.travel, (0.2, 0.2, 0.0)))
+
+            if not inside(camera):
+                return False
+            data = read(comp_path)
+            offsets = current_tools_offsets()
+            for tool, offset in enumerate(offsets, 1):
+                entry = data.get(f'tool{tool}')
+                delta = evaluate(entry, target[:2])
+                z, _ = resolve_pick_z(z_entry(entry), target[:2], cfg.pick_depth_z, offset[2])
+                if not inside((target[0] + offset[0] + delta[0],
+                               target[1] + offset[1] + delta[1], z)):
+                    return False
+            return True
+
+        def record(event: str, **fields: Any) -> None:
+            fields.setdefault("task_id", bb.read("task_id"))
+            fields.setdefault("request_func", bb.read("request_func"))
+            fields.setdefault("xid", getattr(self.ctx.events, "xid", 0))
+            self.ctx.events.emit(event, **fields)
+
+        comp_data = read(comp_path)
+        for tool in (1, 2):
+            z_entry(comp_data.get(f'tool{tool}'), tool)
+        cycle = WorkCycle(
+            self.ctx.path,
+            fine_coord,
+            pick_coords,
+            self.ctx.config.vision,
+            record=record,
+            tray=tray_id or "0000",
+            film_mode=film_mode,
+            reachable=reachable,
+        )
+        if film_mode:
+            from nest_clear.tooloffset.session import film_calibration
+            cycle.film_calibration = film_calibration(
+                calibration,
+                self.ctx.config.tool_offset["card_thickness_mm"],
+                self.ctx.config.camera_calibration["board_thickness_mm"],
+            )
+            cycle.film_non_pickable = set(self.ctx.config.test_mode["non_pickable"])
+        self.ctx.events.active_cycle = cycle
+        bb.write("work_cycle", cycle, self.name)
+        return cycle
+
     def perform(self) -> None:
         bb = self._blackboard
         cycle = bb.read("work_cycle")
+        request_func = bb.read("request_func")
         if cycle is None:
-            calibration = self.ctx.calibration
-            def fine_coord(target: tuple[float, float, float], pose: tuple[float, float, float]) -> tuple[float, float, float]:
-                """按标定主点计算精定位拍照坐标。"""
-                target_calibration = getattr(cycle, "film_calibration", None) if getattr(cycle, "film_mode", False) else calibration
-                if target_calibration is None:
-                    raise GuardError("FILM-CONFIG", "菲林模式缺少平面标定", "精定位拍照坐标", "检查本盘测试模式配置。")
-                xyz = fine_camera_xy(target, pose, target_calibration)
-                guard_position(xyz, self.ctx.config.travel, "精定位拍照坐标")
-                return xyz
-            initial_cfg_tools = tuple(tuple(float(v) for v in o) for o in self.ctx.config.tools)
-            from nest_clear.pickaccuracy.store import evaluate, has_calibrated_z, pick_z_entry, read, resolve_pick_z, uses_v3_z
-            from pathlib import Path
-            comp_path = Path(self.ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
-            warned_z = set()
-
-            def z_entry(entry, tool=None):
-                enabled = self.ctx.config.pick_accuracy.get('use_for_pick_z', False) and not film_mode
-                selected = pick_z_entry(entry, enabled)
-                if tool is not None and tool not in warned_z:
-                    if not has_calibrated_z(selected):
-                        reason = f'工具{tool} 未做下针深度标定'
-                        logger.warning('%s，将回退使用配置 pick_depth_z=%.3f mm', reason, self.ctx.config.pick_depth_z)
-                    elif enabled and not uses_v3_z(selected):
-                        reason = f'工具{tool} 缺少 V3 下针 Z 标定，沿用旧下针 Z 标定'
-                        logger.warning('%s', reason)
-                    else:
-                        return selected
-                    warned_z.add(tool)
-                    self.ctx.events.emit('warning', reason=reason, tool=tool)
-                return selected
-
-            def current_tools_offsets() -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-                """读取当前工具偏移；若内存 config.tools 已变或磁盘 tools.yaml 已更新则实时生效。"""
-                current_cfg = tuple(tuple(float(v) for v in o) for o in self.ctx.config.tools)
-                if current_cfg != initial_cfg_tools:
-                    return current_cfg
-                tools_path = Path(self.ctx.config.tool_calibration.directory) / 'tools.yaml'
-                result = list(current_cfg)
-                if tools_path.is_file():
-                    try:
-                        from nest_clear.tooltip.store import load_tools
-                        stored = load_tools(tools_path)['tools']
-                        for tool in (1, 2):
-                            item = stored[f'tool{tool}']
-                            if item.get('source') != '占位，未标定' or current_cfg[tool - 1] == (0.0, 0.0, 0.0):
-                                result[tool - 1] = tuple(float(v) for v in item['offset_xyz'])
-                    except Exception:
-                        pass
-                return tuple(result)
-            def pick_coords(target: tuple[float, float, float]) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-                """分别补偿两把工具的 XY 与下针 Z（含换针 Z_ref 跟随）并守卫行程。"""
-                if getattr(self.ctx.events, "calibration_placeholder", False) and not self.ctx.config.vision.allow_placeholder_calibration:
-                    raise GuardError("CALIBRATION-PLACEHOLDER", "相机标定为占位值，拒绝下发挑取坐标", "挑取坐标守卫", "完成相机标定。")
-                data = read(comp_path)
-                used = {}
-                z_sources = {}
-                def compensation(tool, xy):
-                    delta = evaluate(data.get(f'tool{tool}'), xy)
-                    used[f'tool{tool}'] = delta
-                    return delta
-                offsets = current_tools_offsets()
-                result = []
-                for tool in (1, 2):
-                    entry = z_entry(data.get(f'tool{tool}'), tool)
-                    pick_z, calibrated = resolve_pick_z(entry, target[:2], self.ctx.config.pick_depth_z, offsets[tool - 1][2])
-                    # calculate_pick_coords 内部计算 z = pick_depth_z + offset[2]；
-                    # 传入 base_z = pick_z - offset[2]，使最终下发 Z = z_calib(xy) + (offset_z_now - Z_ref)（未标定时为 pick_depth_z + offset_z_now）。
-                    base_z = pick_z - offsets[tool - 1][2]
-                    xyz = calculate_pick_coords(
-                        target, offsets, base_z,
-                        self.ctx.config.travel, task_id=bb.read('task_id'), tool=tool, compensation=compensation,
-                    )
-                    result.append(xyz)
-                    z_sources[f'tool{tool}'] = {
-                        'source': 'pick_compensation' if calibrated else 'pick_depth_z',
-                        'z_type': entry.get('z_type') if calibrated else None,
-                        'z_mm': float(xyz[2]),
-                        'z_ref': entry.get('z_ref') if calibrated else None,
-                    }
-                result = tuple(result)
-                if getattr(cycle, "film_mode", False):
-                    cycle.film_pending = {
-                        'tray': cycle.tray, 'view': cycle.view_index + 1,
-                        'target': getattr(cycle.current_target(), 'film_label', None), 'pickable': True,
-                        'target_xy': target[:2], 'pick1_xyz': result[0], 'pick2_xyz': result[1], 'z_sources': z_sources,
-                    }
-                self.ctx.events.emit('pick_compensation_used', task_id=bb.read('task_id'), target_xy=target[:2], compensation=used, z_sources=z_sources)
-                return result
-            def reachable(target: tuple[float, float, float]) -> bool:
-                # 与实际下发使用同一标定、XY 补偿与下针 Z（含 Z_ref 跟随），但不写事件或 film_pending。
-                cfg = self.ctx.config
-                cal = getattr(cycle, "film_calibration", None) if cycle.film_mode else calibration
-                if cal is None:
-                    return True  # 交给原有配置错误守卫处理
-                camera = fine_camera_xy(target, cycle._coarse_pose, cal)
-                def inside(xyz):
-                    return all(math.isfinite(value) and low + margin <= value <= high - margin
-                               for value, (low, high), margin in zip(xyz, cfg.travel, (0.2, 0.2, 0.0)))
-                if not inside(camera):
-                    return False
-                data = read(comp_path)
-                offsets = current_tools_offsets()
-                for tool, offset in enumerate(offsets, 1):
-                    entry = data.get(f'tool{tool}')
-                    delta = evaluate(entry, target[:2])
-                    z, _ = resolve_pick_z(z_entry(entry), target[:2], cfg.pick_depth_z, offset[2])
-                    if not inside((target[0] + offset[0] + delta[0],
-                                   target[1] + offset[1] + delta[1], z)):
-                        return False
-                return True
-            def record(event: str, **fields: Any) -> None:
-                fields.setdefault("task_id", bb.read("task_id"))
-                fields.setdefault("request_func", bb.read("request_func"))
-                fields.setdefault("xid", getattr(self.ctx.events, "xid", 0))
-                self.ctx.events.emit(event, **fields)
-            from nest_clear.film_mode import start_tray
-            film_mode = start_tray(self.ctx.config.record_directory)
-            self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=film_mode, tray=getattr(self.ctx.events, "tray_id", None))
-            comp_data = read(comp_path)
-            for tool in (1, 2):
-                z_entry(comp_data.get(f'tool{tool}'), tool)
-            cycle = WorkCycle(self.ctx.path, fine_coord, pick_coords, self.ctx.config.vision,
-                              record=record, tray=getattr(self.ctx.events, "tray_id", None) or "0000", film_mode=film_mode, reachable=reachable)
-            if film_mode:
-                from nest_clear.tooloffset.session import film_calibration
-                cycle.film_calibration = film_calibration(calibration, self.ctx.config.tool_offset["card_thickness_mm"], self.ctx.config.camera_calibration["board_thickness_mm"])
-                cycle.film_non_pickable = set(self.ctx.config.test_mode["non_pickable"])
-            self.ctx.events.active_cycle = cycle
-            bb.write("work_cycle", cycle, self.name)
+            cycle = self._create_work_cycle(bb, restarted=False)
+        elif bb.read("mode") == Mode.PICKING and cycle.state == State.DONE and request_func == 1:
+            # 回 9 后 PLC 直接发 1：收尾上一盘（幂等）并按新盘逻辑重新初始化，无需 PLC 初始化。
+            previous_tray_id = cycle.tray
+            self._finish_previous_tray(bb, cycle)
+            cycle = self._create_work_cycle(bb, restarted=True, previous_tray_id=previous_tray_id)
         if getattr(cycle, "film_mode", False) and getattr(cycle, "film_failure", None):
             raise GuardError("FILM-PICK-Z", getattr(cycle, "film_failure"), "菲林测试挑取坐标", "完成对应工具的工具偏移标定。")
-        action = cycle.expect(bb.read("request_func"))
+        action = cycle.expect(request_func)
         bb.write("work_action", action, self.name)
         if action == "start":
             apply_reply(bb, cycle.start(), self.ctx)
