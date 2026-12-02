@@ -34,7 +34,8 @@ from .model import (EventTail, camcal_progress, command_timeout_message, decode_
                     depthcal_curve_dof, depthcal_latest_dof_text, depthcal_dof_summary_text,
                     depthcal_point_arrival_text, depthcal_arrival_summary_text, depthcal_exposure_display,
                     depthcal_skip_summary_text, depthcal_surface_text, depthcal_board_fit_text,
-                    depthcal_point_position, cone_mode_block_reason)
+                    depthcal_point_position, cone_mode_block_reason,
+                    WAITING_IMAGE_TEXT, detect_plc_init_change, image_is_current)
 
 COLORS = {'green': '#168448', 'yellow': '#916300', 'red': '#b42318',
           'gray': '#85909f', 'blue': '#2563eb'}
@@ -259,6 +260,8 @@ class Picture(tk.Label):
         super().__init__(parent, text='暂无图像', anchor='center', bg='#eef1f5', fg=MUTED, font=theme.body)
         self.path = path
         self.min_mtime_ns = min_mtime_ns
+        self.plc_init_at = None
+        self.empty_text = '暂无图像'
         self.mtime = None
         self.image = None
         self.photo = None
@@ -267,7 +270,35 @@ class Picture(tk.Label):
         self.size = None
         self.aspect_changed = None
         self.keep_on_missing = False
+        self._zoom_canvas = None
         self.bind('<Button-1>', self.enlarge)
+
+    def clear_for_plc_init(self, plc_init_at):
+        self.plc_init_at = plc_init_at
+        self.empty_text = WAITING_IMAGE_TEXT
+        self.image = self.photo = self.mtime = self.size = self.shown_path = None
+        while True:
+            try:
+                self.results.get_nowait()
+            except queue.Empty:
+                break
+        self.configure(image='', text=WAITING_IMAGE_TEXT)
+        zoom_canvas = getattr(self, '_zoom_canvas', None)
+        zoom_top = getattr(self, '_zoom_top', None)
+        if zoom_canvas is not None and zoom_top is not None:
+            exists = getattr(zoom_top, 'winfo_exists', lambda: not getattr(zoom_top, 'destroyed', False))
+            try:
+                if exists():
+                    zoom_canvas.delete('all')
+                    zoom_canvas.image = None
+                    try:
+                        cw = max(200, int(zoom_canvas.winfo_width()))
+                        ch = max(200, int(zoom_canvas.winfo_height()))
+                    except Exception:
+                        cw, ch = 800, 600
+                    zoom_canvas.create_text(cw / 2, ch / 2, text=WAITING_IMAGE_TEXT, fill='#cbd5e1')
+            except Exception:
+                pass
 
     def poll(self):
         wanted = self.path
@@ -283,16 +314,22 @@ class Picture(tk.Label):
             if held.is_file():
                 wanted = held
         try:
-            stamp = wanted.stat().st_mtime_ns
+            st = wanted.stat()
+            stamp = st.st_mtime_ns
+            mtime_s = st.st_mtime
         except OSError:
             stamp = None
+            mtime_s = None
         if stamp is not None and self.min_mtime_ns and stamp < self.min_mtime_ns:
+            stamp = None
+        plc_init_at = getattr(self, 'plc_init_at', None)
+        if stamp is not None and not image_is_current(mtime_s, plc_init_at):
             stamp = None
         size = (max(1, self.winfo_width()), max(1, self.winfo_height()))
         if stamp is None:
             if not getattr(self, 'keep_on_missing', False) and (self.image is not None or self.photo is not None or self.mtime is not None):
                 self.image = self.photo = self.mtime = self.size = None
-                self.configure(image='', text='暂无图像')
+                self.configure(image='', text=getattr(self, 'empty_text', '暂无图像'))
         elif (stamp != self.mtime or size != self.size or wanted != getattr(self, 'shown_path', None)) and not self.busy and min(size) > 1:
             self.busy = True
             path = wanted
@@ -311,7 +348,9 @@ class Picture(tk.Label):
         except queue.Empty:
             return
         self.busy = False
-        if original is not None and path == wanted and (not self.min_mtime_ns or (stamp is not None and stamp >= self.min_mtime_ns)):
+        if (original is not None and path == wanted
+                and (not self.min_mtime_ns or (stamp is not None and stamp >= self.min_mtime_ns))
+                and image_is_current(stamp / 1e9 if stamp is not None else None, getattr(self, 'plc_init_at', None))):
             old_size = self.image.size if self.image is not None else None
             self.image, self.mtime, self.size, self.shown_path = original, stamp, size, path
             self.photo = ImageTk.PhotoImage(preview)
@@ -363,6 +402,7 @@ class Picture(tk.Label):
 
         canvas = tk.Canvas(top, width=max(400, ww - 20), height=max(300, wh - 60), bg='#1e293b', highlightthickness=0)
         canvas.grid(row=1, column=0, sticky='nsew')
+        self._zoom_canvas = canvas
 
         state = {
             'mode': 'fit',
@@ -540,7 +580,9 @@ class App:
                                           bg='#b45309', fg='white', font=self.theme.status, anchor='center', padx=8, pady=5)
         self.pick_z_banner = tk.Label(self.root, text='', bg='#fef0c7', fg='#b42318', font=self.theme.title, anchor='center', padx=8, pady=4)
         self._tip_hold_deadlines = []
-        self.tail = EventTail(root); self.pictures = []; self.cache = {}; self.events = []; self.files = {}
+        self._plc_init_seq = None
+        self._plc_init_at = None
+        self.tail = EventTail(root); self.pictures = []; self.all_pictures = []; self.cache = {}; self.events = []; self.files = {}
         initial_status = read_json(main_status_file(self.directory)) if page is not None else {}
         self.last_mode = initial_status.get('mode') if page is not None else None
         self.last_depth_session = depthcal_session_key(initial_status) if page is not None else None
@@ -603,9 +645,55 @@ class App:
     def picture(self, parent, name):
         widget = Picture(parent, live_image_file(self.directory, name), self.theme)
         widget.min_mtime_ns = self.started_at_ns
+        widget.plc_init_at = getattr(self, '_plc_init_at', None)
         widget.grid(row=0, column=0, sticky='nsew')
         self.pictures.append(widget)
+        if not hasattr(self, 'all_pictures'):
+            self.all_pictures = []
+        self.all_pictures.append(widget)
         return widget
+
+    def _iter_all_pictures(self):
+        seen = set()
+        for seq in (getattr(self, 'all_pictures', ()), getattr(self, 'pictures', ())):
+            for pic in seq:
+                if pic is not None and id(pic) not in seen:
+                    seen.add(id(pic))
+                    yield pic
+        cone_curve = getattr(self, 'offset_cone_curve', None)
+        if cone_curve is not None and id(cone_curve) not in seen:
+            seen.add(id(cone_curve))
+            yield cone_curve
+
+    def clear_all_images(self, plc_init_at):
+        for pic in self._iter_all_pictures():
+            clear_fn = getattr(pic, 'clear_for_plc_init', None)
+            if callable(clear_fn):
+                clear_fn(plc_init_at)
+            else:
+                pic.plc_init_at = plc_init_at
+                pic.empty_text = WAITING_IMAGE_TEXT
+                pic.image = pic.photo = pic.mtime = pic.size = None
+                if hasattr(pic, 'configure'):
+                    pic.configure(image='', text=WAITING_IMAGE_TEXT)
+        depth_zoom = getattr(self, '_depth_zoom', None)
+        if depth_zoom is not None:
+            depth_zoom['img_sig'] = None
+            depth_zoom['pil_image'] = None
+            depth_zoom['draw_sig'] = None
+            self._refresh_depth_zoom(reschedule=False)
+
+    def check_plc_init(self, supervisor):
+        triggered, next_seq, next_at = detect_plc_init_change(
+            supervisor,
+            getattr(self, '_plc_init_seq', None),
+            getattr(self, '_plc_init_at', None),
+        )
+        self._plc_init_seq = next_seq
+        self._plc_init_at = next_at
+        if triggered:
+            self.clear_all_images(next_at)
+        return triggered
 
     def watch_tip_hold(self, picture, metadata):
         hold = active_hold(metadata)
@@ -1185,8 +1273,12 @@ class App:
             # Place ignores the photo's requested size when sizing the viewport.
             pic = Picture(viewport, live_image_file(self.directory, 'baseline_'+name), self.theme)
             pic.min_mtime_ns = self.started_at_ns
+            pic.plc_init_at = getattr(self, '_plc_init_at', None)
             pic.config(borderwidth=0, highlightthickness=0, padx=0, pady=0)
             self.pictures.append(pic)
+            if not hasattr(self, 'all_pictures'):
+                self.all_pictures = []
+            self.all_pictures.append(pic)
 
             def fit_picture(_event=None, viewport=viewport, pic=pic):
                 source_width, source_height = pic.image.size if pic.image is not None else (16, 9)
@@ -2446,6 +2538,7 @@ class App:
     def _depth_zoom_source(self, mode):
         """解析放大窗口要显示的图片源路径、内存图回退与状态键。"""
         data = (getattr(self, '_last_main', None) or {}).get('depthcal') or {}
+        plc_init_at = getattr(self, '_plc_init_at', None)
         if mode == 'center':
             candidates = []
             raw_path = data.get('center_image_path')
@@ -2454,19 +2547,24 @@ class App:
             candidates.append(live_image_file(self.directory, 'depthcal_center'))
             for path in candidates:
                 try:
-                    stamp = path.stat().st_mtime_ns
+                    st = path.stat()
+                    stamp = st.st_mtime_ns
+                    mtime_s = st.st_mtime
                 except OSError:
                     continue
-                if not self.started_at_ns or stamp >= self.started_at_ns:
+                if (not self.started_at_ns or stamp >= self.started_at_ns) and image_is_current(mtime_s, plc_init_at):
                     return path, stamp, None
             return None, None, None
 
         roi_path = getattr(self.depth_roi_pic, 'path', live_image_file(self.directory, 'depthcal_roi'))
         try:
-            stamp = roi_path.stat().st_mtime_ns
+            st = roi_path.stat()
+            stamp = st.st_mtime_ns
+            mtime_s = st.st_mtime
         except OSError:
             stamp = None
-        if stamp is not None and (not self.started_at_ns or stamp >= self.started_at_ns):
+            mtime_s = None
+        if stamp is not None and (not self.started_at_ns or stamp >= self.started_at_ns) and image_is_current(mtime_s, plc_init_at):
             return roi_path, stamp, None
         mem_img = getattr(self.depth_roi_pic, 'image', None)
         if mem_img is not None:
@@ -2551,7 +2649,10 @@ class App:
                 dim_txt = f'{iw}×{ih}'
             else:
                 canvas.image = None
-                msg = '暂无最近一次整幅居中图，等待测点居中采图…' if mode == 'center' else '暂无 ROI 图像，等待采图…'
+                if getattr(self, '_plc_init_at', None) is not None:
+                    msg = WAITING_IMAGE_TEXT
+                else:
+                    msg = '暂无最近一次整幅居中图，等待测点居中采图…' if mode == 'center' else '暂无 ROI 图像，等待采图…'
                 canvas.create_text(cw / 2, ch / 2, text=msg, fill='#cbd5e1', font=self._depth_fonts['body'])
                 dim_txt = '—'
 
@@ -3197,6 +3298,7 @@ class App:
         self._tip_hold_deadlines = []
         supervisor = self.file_data(supervisor_state_file(self.directory))
         main = self.file_data(main_status_file(self.directory))
+        self.check_plc_init(supervisor)
         try:
             supervisor_age = max(0, time.time() - supervisor_state_file(self.directory).stat().st_mtime)
         except OSError:
@@ -3454,7 +3556,7 @@ class App:
             self.cam_picture.path = path
             self.cam_picture.mtime = None
             self.cam_picture.image = self.cam_picture.photo = None
-            self.cam_picture.config(image='', text='暂无图像')
+            self.cam_picture.config(image='', text=getattr(self.cam_picture, 'empty_text', '暂无图像'))
         p = self.preview_data
         def vector(value):
             if not isinstance(value, (list, tuple)): return '—'

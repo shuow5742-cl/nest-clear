@@ -73,6 +73,8 @@ class Supervisor:
         self._last_child_pid = None
         self._last_exit = None
         self._plc_last_read = None
+        self._plc_init_seq = 0
+        self._plc_init_at: float | None = None
         self._heartbeat_last_write = None
         self._ready = None
         self._startup_ready_pending = False
@@ -440,7 +442,7 @@ class Supervisor:
         try:
             self._state.parent.mkdir(parents=True, exist_ok=True)
             temporary = self._state.with_suffix(".json.tmp")
-            state = {"word": self.word, "bits": describe(self.word or 0), "paused": self.paused, "pid": os.getpid(), "start_time": self._wall_start, "plc_connected": None if self._plc_last_read is None and not self._failures else not bool(self._failures), "plc_last_read": self._plc_last_read, "heartbeat_last_write": self._heartbeat_last_write, "heartbeat_interrupted": bool(self._heartbeat_failures), "child_pid": self.child.pid if self.child else None, "child_state": ("就绪" if self._ready else "启动中") if self.child else ("退出" if self._last_exit else "未启动"), "child_start_time": self._child_start_wall, "child_last_exit_reason": self._last_exit, "algorithm_ready": self._ready}
+            state = {"word": self.word, "bits": describe(self.word or 0), "paused": self.paused, "pid": os.getpid(), "start_time": self._wall_start, "plc_connected": None if self._plc_last_read is None and not self._failures else not bool(self._failures), "plc_last_read": self._plc_last_read, "plc_init_seq": self._plc_init_seq, "plc_init_at": self._plc_init_at, "heartbeat_last_write": self._heartbeat_last_write, "heartbeat_interrupted": bool(self._heartbeat_failures), "child_pid": self.child.pid if self.child else None, "child_state": ("就绪" if self._ready else "启动中") if self.child else ("退出" if self._last_exit else "未启动"), "child_start_time": self._child_start_wall, "child_last_exit_reason": self._last_exit, "algorithm_ready": self._ready}
             preview = {'on': self.preview_process is not None, 'seq': self.preview_seq}
             try:
                 data = json.loads((Path(self.config.record_directory) / 'state' / 'preview_status.json').read_text(encoding='utf-8'))
@@ -532,6 +534,9 @@ class Supervisor:
                 self._reply_after_failure(self._pending_reply["reason"])
             decision = self.tracker.decide(word, child_running=running)
             self.paused = decision.paused
+            if decision.action in (ACTION_START, ACTION_RESTART):
+                self._plc_init_seq += 1
+                self._plc_init_at = time.time()
             published = self._publish()
             stopped = True
             if decision.action == ACTION_RESTART:
@@ -541,6 +546,9 @@ class Supervisor:
                     self._abandon_reply(decision.reason)
                 stopped = self._stop(decision.reason)
             if decision.action in (ACTION_START, ACTION_RESTART):
+                if decision.action == ACTION_RESTART and published and stopped:
+                    self._plc_init_at = time.time()
+                    published = self._publish()
                 if published and (stopped or not self._running()):
                     self._start()
                 elif not published:
