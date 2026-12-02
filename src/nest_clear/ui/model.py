@@ -1166,3 +1166,53 @@ def cone_mode_block_reason(supervisor, main, busy=False):
     if child_state in ('启动中', '运行', '就绪'):
         return f'主程序当前状态：{child_state}，空闲后才能切换。'
     return '主程序状态未就绪，空闲后才能切换。'
+
+
+WAITING_IMAGE_TEXT = '等待新图像'
+
+
+def image_is_current(path_mtime, plc_init_at):
+    """判断图像文件 mtime（epoch 秒）是否晚于最近一次 PLC 初始化时刻。"""
+    if path_mtime is None:
+        return False
+    if plc_init_at is None:
+        return True
+    try:
+        cutoff = float(plc_init_at)
+        mtime = float(path_mtime)
+    except (TypeError, ValueError):
+        return False
+    if cutoff <= 0:
+        return True
+    return mtime > cutoff
+
+
+def detect_plc_init_change(supervisor, prev_seq, prev_at):
+    """检测 supervisor.json 中的 PLC 初始化序号/时间戳变化。
+
+    返回 (triggered, next_seq, next_at)。
+    父程序重启后 plc_init_seq 回到 0 且 plc_init_at 为 None 时不误清，
+    并保留已生效的 prev_at；一旦 plc_init_seq 变为非零新值或 plc_init_at 变大即触发清空。
+    """
+    if not isinstance(supervisor, dict):
+        return False, prev_seq, prev_at
+    raw_seq = supervisor.get('plc_init_seq')
+    raw_at = supervisor.get('plc_init_at')
+    seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
+    at = (float(raw_at)
+          if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and raw_at > 0
+          else None)
+    if seq is None and at is None:
+        return False, prev_seq, prev_at
+    if prev_seq is None and prev_at is None:
+        if (seq is not None and seq > 0) or at is not None:
+            return True, seq, at
+        return False, seq, None
+    at_increased = at is not None and (prev_at is None or at > prev_at)
+    seq_changed = seq is not None and seq > 0 and (prev_seq is None or seq != prev_seq)
+    if at_increased or seq_changed:
+        next_seq = seq if seq is not None else prev_seq
+        next_at = at if at is not None else prev_at
+        return True, next_seq, next_at
+    next_seq = seq if seq is not None else prev_seq
+    return False, next_seq, prev_at
