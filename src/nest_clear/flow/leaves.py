@@ -11,7 +11,9 @@ from autoweaver.motion_policy import CallWorker as FrameworkCallWorker
 from autoweaver.motion_policy.nodes.leaf.condition import Condition
 from autoweaver.motion_policy.nodes.node import Status, TreeNode
 
-from nest_clear.comm.position import PositionSettleResult, PositionSettler, settle_params_from_config
+from nest_clear.comm.position import (
+    PositionSettleResult, PositionSettler, format_settle_diagnostic, settle_params_from_config,
+)
 from nest_clear.config import Config
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.vision.hair_integration import render
@@ -114,7 +116,7 @@ class WaitRequest(CallWorker):
         return bool(getattr(self.events, "device_paused", False))
 
     def _poll_ui_commands(self) -> None:
-        from .tool_offset import reader
+        from .tool_offset import _restore_exposure_sync, reader
         from .depth_calibration import handle_depthcal_exposure_command
         # 没有挂起的标定请求时，也消费并记录不合时宜的界面命令。
         reader_ctx = type("CommandContext", (), {"events": self.events})()
@@ -187,7 +189,12 @@ class WaitRequest(CallWorker):
             elif offset_session:
                 offset_session["commands"].append({"seq": reader(reader_ctx).last_seq, "command": command[0], "params": command[1]})
                 offset_session["abort_requested"] = True
-                self.events.emit("tooloffset_state", abort_requested=True, message="用户已点击放弃，下一个 PLC 请求将回 99 结束")
+                message = "用户已点击放弃，下一个 PLC 请求将回 99 结束"
+                if offset_session.get("cone_depth_mode") and offset_session["phase"] == "cone_focus":
+                    error = _restore_exposure_sync(reader_ctx, offset_session)
+                    if error:
+                        message = f"{message}；主相机曝光恢复失败（{error}）"
+                self.events.emit("tooloffset_state", abort_requested=True, message=message)
 
     def on_start(self) -> Status:
         self._poll_ui_commands()
@@ -310,6 +317,15 @@ class PrepareScan(Instant):
         bb.write("reply_tool", None, self.name)
 
 
+def _unstable_position(bb, name: str, where: str, res: PositionSettleResult) -> Status:
+    reason = f"实时坐标稳定等待超时（{format_settle_diagnostic(res)}）"
+    bb.write("error", reason, name)
+    bb.write("error_diagnostic",
+             diagnostic(reason, code="MOTION-ARRIVAL", where=where, hint="检查模组振动与 PLC 到位时序。"),
+             name)
+    return Status.FAILURE
+
+
 class SettlePosition(CallWorker):
     """通用异步稳定坐标读取叶节点，基于 PositionSettler 等待 PLC 实时坐标稳定或超时。"""
 
@@ -399,7 +415,8 @@ class SettlePosition(CallWorker):
 
     def _finish(self, res: PositionSettleResult) -> Status:
         bb = self._blackboard
-        bb.write("actual", res.xyz, self.name)
+        if res.stable:
+            bb.write("actual", res.xyz, self.name)
         bb.write("actual_settle", res.to_record(), self.name)
         if self.events is not None and self.event_name:
             self.events.emit(
@@ -414,7 +431,12 @@ class SettlePosition(CallWorker):
             )
         if self.on_settled is not None:
             self.on_settled(bb, res)
+        if not res.stable:
+            return self._on_unstable(res)
         return Status.SUCCESS
+
+    def _on_unstable(self, res: PositionSettleResult) -> Status:
+        return _unstable_position(self._blackboard, self.name, self.where, res)
 
 
 class CheckArrival(CallWorker):
@@ -473,7 +495,6 @@ class CheckArrival(CallWorker):
         expected = bb.read("scan")
         delta = tuple(a - e for a, e in zip(actual, expected))
         over = any(abs(v) > self.config.arrival_tolerance_mm for v in delta)
-        bb.write("actual", actual, self.name)
         bb.write("actual_settle", res.to_record(), self.name)
         bb.write("arrival_ok", not over and res.stable, self.name)
         self.events.emit("arrival_warning" if over or not res.stable else "arrival", task_id=bb.read("task_id"),
@@ -485,6 +506,9 @@ class CheckArrival(CallWorker):
                          samples=[[round(t * 1000, 3), *xyz] for t, xyz in res.samples],
                          ok=not over and res.stable,
                          **res.to_record())
+        if not res.stable:
+            return _unstable_position(bb, self.name, "扫描位到位校验", res)
+        bb.write("actual", actual, self.name)
         return Status.SUCCESS
 
 

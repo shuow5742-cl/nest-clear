@@ -419,6 +419,13 @@ def _hair_config(value: Any) -> HairDetectConfig:
     return result
 
 
+DEFAULT_CAMERA_CALIBRATION_TRAVEL: tuple[tuple[float, float], ...] = (
+    (80.0, 180.0),
+    (-10.0, 150.0),
+    (-15.0, 0.0),
+)
+
+
 def _camera_calibration(data: Any) -> dict[str, Any]:
     """校验共享接口字段；缺省值由运行时 CameraCalibConfig 提供。"""
     integers = {"cols", "rows", "saturation_level", "glare_blob_min_px", "glare_min_lost_corners"}
@@ -426,16 +433,22 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     numbers = {"square_mm", "marker_mm", "board_thickness_mm", "xy_limit_mm", "z_limit_mm",
                "grid_half_mm", "z_outer_mm", "z_inner_mm", "position_tolerance_mm", "max_rms_px",
                "max_image_rms_px", "max_repeat_px", "module_repeatability_mm", "repeat_drift_margin_mm", "solve_timeout_s"} | fractions
-    allowed = integers | numbers | {"dictionary", "start_xyz", "glare_corner_margin_px"}
+    allowed = integers | numbers | {"dictionary", "start_xyz", "glare_corner_margin_px", "travel"}
     if not isinstance(data, dict):
         _fail("camera_calibration", "应为映射")
     if set(data) - allowed:
         _fail("camera_calibration", f"未知字段 {sorted(set(data) - allowed)}")
+    parsed = dict(data)
     for key, value in data.items():
         path = f"camera_calibration.{key}"
         if key == "start_xyz":
             if value is not None:
                 _vector(value, path, 3)
+        elif key == "travel":
+            if value is None:
+                parsed["travel"] = DEFAULT_CAMERA_CALIBRATION_TRAVEL
+            else:
+                parsed["travel"] = _travel_bounds(value, path)
         elif key == "glare_corner_margin_px":
             if value is not None and (type(value) is not int or value < 0):
                 _fail(path, "应为非负整数或 null")
@@ -449,14 +462,16 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
             nonnegative = {"board_thickness_mm", "max_saturated_fraction", "max_axis_scale_error", "module_repeatability_mm", "repeat_drift_margin_mm"}
             if n < 0 or (n == 0 and key not in nonnegative) or (key in fractions and n > 1):
                 _fail(path, "应为正数" + ("且不超过 1" if key in fractions else ""))
+    if "travel" not in parsed:
+        parsed["travel"] = DEFAULT_CAMERA_CALIBRATION_TRAVEL
     defaults = {"square_mm": 5.0, "marker_mm": 3.75, "xy_limit_mm": 25.0,
                 "z_limit_mm": 5.0, "grid_half_mm": 20.0, "z_outer_mm": 5.0, "z_inner_mm": 2.5}
-    v = {**defaults, **data}
+    v = {**defaults, **parsed}
     if v["marker_mm"] >= v["square_mm"]:
         _fail("camera_calibration.marker_mm", "必须小于 square_mm")
     if v["grid_half_mm"] > v["xy_limit_mm"] or v["z_outer_mm"] > v["z_limit_mm"] or v["z_inner_mm"] > v["z_outer_mm"]:
         _fail("camera_calibration", "标定网格或 Z 偏移超出相对行程限制")
-    return dict(data)
+    return parsed
 
 
 def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
@@ -578,15 +593,29 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         "cone_depth": {
             "z_min_mm": -42.0,
             "z_max_mm": 0.0,
-            "coarse_half_range_mm": 3.0,
-            "coarse_step_mm": 0.2,
-            "fine_half_range_mm": 0.5,
+            "coarse_half_range_mm": 3.0,  # T129 起废弃
+            "coarse_step_mm": 0.2,  # T129 起废弃
+            "search_step_mm": 0.5,
+            "search_after_peak_steps": 3,
+            "search_drop_ratio": 0.10,
+            "medium_half_range_mm": 1.5,
+            "medium_step_mm": 0.1,
+            "fine_half_range_mm": 0.6,
+            "fine_expand_half_range_mm": 1.5,
             "fine_step_mm": 0.05,
-            "frames_per_step": 3,
+            "fine_min_drop_ratio": 0.03,
+            "fit_min_r2": 0.8,
+            "frames_per_step": 5,
+            "frame_cv_max": 0.02,
+            "max_scan_steps": 200,
+            "sat_max_fraction": 0.01,
+            "exposure_max_tries": 5,
+            "exposure_min_us": 500.0,
             "roi_radius_px": 60,
+            "track_search_px": 80,
             "saturation_level": 250,
             "boundary_margin_mm": 0.3,
-            "min_peak_valley_ratio": 1.15,
+            "min_peak_valley_ratio": 1.15,  # T129 起废弃
             "approach_max_step_mm": 0.5,
             "approach_fine_gap_mm": 1.0,
             "approach_fine_step_mm": 0.1,
@@ -715,14 +744,24 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         cd_cfg["board_thickness_mm"] = _number(cd_cfg["board_thickness_mm"], "tool_offset.cone_depth.board_thickness_mm")
         if cd_cfg["board_thickness_mm"] < 0:
             _fail("tool_offset.cone_depth.board_thickness_mm", "须为非负数")
-    for key in ("coarse_half_range_mm", "coarse_step_mm", "fine_half_range_mm", "fine_step_mm",
-                "boundary_margin_mm", "min_peak_valley_ratio", "approach_max_step_mm",
+    for key in ("coarse_half_range_mm", "coarse_step_mm", "search_step_mm", "medium_half_range_mm",
+                "medium_step_mm", "fine_half_range_mm", "fine_expand_half_range_mm", "fine_step_mm",
+                "exposure_min_us", "boundary_margin_mm", "min_peak_valley_ratio", "approach_max_step_mm",
                 "approach_fine_gap_mm", "approach_fine_step_mm", "approach_stop_tol_mm",
                 "min_safe_predicted_gap_mm"):
         cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key, True)
-    for key in ("frames_per_step", "roi_radius_px", "saturation_level", "max_approach_steps"):
+    for key in ("search_drop_ratio", "fine_min_drop_ratio", "fit_min_r2", "frame_cv_max", "sat_max_fraction"):
+        cd_cfg[key] = _number(cd_cfg[key], "tool_offset.cone_depth." + key, True)
+        if cd_cfg[key] >= 1:
+            _fail("tool_offset.cone_depth." + key, "须小于 1")
+    if not cd_cfg["fine_half_range_mm"] <= cd_cfg["fine_expand_half_range_mm"] <= 1.5:
+        _fail("tool_offset.cone_depth.fine_expand_half_range_mm", "须不小于 fine_half_range_mm 且不超过 1.5 mm")
+    for key in ("frames_per_step", "roi_radius_px", "track_search_px", "saturation_level", "max_approach_steps",
+                "search_after_peak_steps", "max_scan_steps", "exposure_max_tries"):
         if type(cd_cfg[key]) is not int or cd_cfg[key] < 1:
             _fail("tool_offset.cone_depth." + key, "须为正整数")
+    if cd_cfg["frames_per_step"] < 2:
+        _fail("tool_offset.cone_depth.frames_per_step", "须至少有 2 帧以计算帧间 CV")
     if not isinstance(cd_cfg["approach_target_gaps_mm"], list) or len(cd_cfg["approach_target_gaps_mm"]) < 2:
         _fail("tool_offset.cone_depth.approach_target_gaps_mm", "须为至少 2 个正数的列表")
     cd_cfg["approach_target_gaps_mm"] = [_number(v, "tool_offset.cone_depth.approach_target_gaps_mm", True) for v in cd_cfg["approach_target_gaps_mm"]]
@@ -750,8 +789,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     )
     travel = _travel_bounds(root["travel"], "travel")
     depth_calibration = _depth_config(root["depth_calibration"], travel, square_mm=camcal.get("square_mm", 5.0))
-    if start is not None and any(not lo <= value <= hi for value, (lo, hi) in zip(start, travel)):
-        _fail("camera_calibration.start_xyz", "必须在 travel 范围内")
+    camcal_travel = camcal["travel"]
+    if start is not None and any(not lo <= value <= hi for value, (lo, hi) in zip(start, camcal_travel)):
+        _fail("camera_calibration.start_xyz", "必须在 camera_calibration.travel 范围内")
     scan_data = {"mode": "corners", "tray": {"origin_xy": [0, 0], "size_mm": [182.7, 171.8], "x_direction": -1, "y_direction": 1}, "fov_mm": None, "min_overlap_mm": 20, **root["scan"]}
     s = _mapping(scan_data, "scan", ["corners", "step_x", "step_y", "z", "mode", "tray", "fov_mm", "min_overlap_mm"])
     if s["mode"] not in ("corners", "tray"):

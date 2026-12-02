@@ -312,7 +312,7 @@ class DepthCalibration(DeviceSampling):
         return Status.RUNNING
 
     def settle(self, expected=None):
-        """基于 PositionSettler 非阻塞滑动窗口等待 PLC 实时坐标稳定且到位；超时后取最后窗口均值继续。"""
+        """非阻塞等待稳定且到位，返回坐标和到位诊断。"""
         if getattr(self, '_settler', None) is None:
             cfg = self.settle_config
             n = int(cfg['settle_samples'])
@@ -476,6 +476,8 @@ class DepthCalibration(DeviceSampling):
                     return Status.RUNNING
                 actual, arrival_info = settled
                 entry = session.arrived(actual, arrival_info, task_id=bb.read('task_id'))
+                if not arrival_info['stable']:
+                    return self.fail('PLC 实时坐标稳定等待超时')
                 if session.phase in ('coarse_overshoot', 'overshoot'):
                     return self.move_reply(session.after_overshoot())
                 if entry['status'] != 'ok':

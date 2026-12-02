@@ -1,6 +1,7 @@
 """160 多点会话，通过本机 Modbus TCP 寄存器驱动物理模型。"""
 
 import csv
+import itertools
 from dataclasses import replace
 import json
 import math
@@ -123,7 +124,7 @@ def tcp_rig(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
     settings = {**cfg.depth_calibration, 'camera_z_min_mm': -7.0,
                 'coarse_step_mm': .50, 'overshoot_mm': .15,
-                'settle_window_s': .0001, 'arrival_timeout_s': .05, 'frames_per_step': 1,
+                'settle_window_s': .0001, 'arrival_timeout_s': .25, 'frames_per_step': 1,
                 'travel': ((80, 220), (0, 230), (-15, 0))}  # 仿真场景需要更宽的下针深度标定行程
     cfg = replace(cfg, depth_calibration=settings, travel=((80, 220), (0, 230), (-15, 0)),
                   tool_offset={**cfg.tool_offset, 'card_thickness_mm': 0.},
@@ -231,7 +232,7 @@ def test_160_arrival_offset_003mm_records_and_completes_161(tcp_rig):
     from nest_clear.ui.model import classify_event
 
     rig = tcp_rig
-    rig.cfg.depth_calibration['arrival_timeout_s'] = 0.01
+    rig.cfg.depth_calibration['arrival_timeout_s'] = 0.25
     target_label = rig.camera.primary[0]
     target = None
     session = None
@@ -296,55 +297,31 @@ def test_160_arrival_offset_003mm_records_and_completes_161(tcp_rig):
     assert summary['avg_elapsed_s'] >= 0 and summary['max_elapsed_s'] >= 0
 
 
-def test_160_arrival_always_jittering_continues_as_unstable(tcp_rig):
-    """测试 4：一直抖动不稳 → 超时后继续，记“未稳定”/“超差+未稳定”，不回 999。"""
+@pytest.mark.parametrize('with_target,offset', [(False, 0), (True, 0), (True, .03)])
+def test_160_arrival_always_jittering_fails_without_using_pose(tcp_rig, with_target, offset):
     rig = tcp_rig
-    rig.cfg.depth_calibration['arrival_timeout_s'] = 0.015
+    rig.cfg.depth_calibration['arrival_timeout_s'] = 0.05
+    target = None
+    expected = rig.camera.actual
+    if with_target:
+        code, target = rig.exchange()
+        assert code == 160
+        expected = target
+    reads = itertools.count()
 
-    # 4a) 首次 160（尚无 expected）一直抖动 ±0.03mm -> 不回 999，记“未稳定”
-    base0 = rig.camera.actual
-    tick0 = [0]
+    def jitter():
+        delta = .03 if next(reads) % 2 else -.03
+        return (*expected[:2], expected[2] + offset + delta)
 
-    def jitter0():
-        tick0[0] += 1
-        d = 0.03 if tick0[0] % 2 else -0.03
-        return (base0[0], base0[1], base0[2] + d)
-
-    rig.plc_worker.on_actual_read = jitter0
-    code, target1 = rig.exchange()
-    assert code == 160
-    session = rig.batch.blackboard.read('depth_session')
-    assert session.all_arrivals[0]['status'] == '未稳定'
-    assert session.all_arrivals[0]['unstable'] is True
-
-    # 4b) 有 expected 后一直围绕目标抖动 ±0.03mm -> 记“未稳定”（若偏 0.03mm+抖动则“超差+未稳定”），仍回 160
-    tick1 = [0]
-
-    def jitter_around_target():
-        tick1[0] += 1
-        d = 0.03 if tick1[0] % 2 else -0.03
-        return (target1[0], target1[1], target1[2] + d)
-
-    rig.plc_worker.on_actual_read = jitter_around_target
-    code, target2 = rig.exchange(target1)
-    assert code == 160
-    assert session.all_arrivals[1]['status'] == '未稳定'
-
-    tick2 = [0]
-
-    def jitter_and_offset():
-        tick2[0] += 1
-        d = 0.03 if tick2[0] % 2 else -0.03
-        return (target2[0], target2[1], target2[2] + 0.03 + d)
-
-    rig.plc_worker.on_actual_read = jitter_and_offset
-    code, _ = rig.exchange(target2)
-    assert code == 160
-    assert session.all_arrivals[2]['status'] == '超差+未稳定'
-    assert session.arrival_summary['total_anomalies'] == 3
-    assert session.arrival_summary['unstable_count'] == 3
-    assert session.arrival_summary['over_tolerance_count'] == 1
-    rig.plc_worker.on_actual_read = None
+    rig.plc_worker.on_actual_read = jitter
+    code, coordinates = rig.exchange(target)
+    assert code == 999
+    assert not coordinates
+    assert rig.batch.blackboard.read('depth_session') is None
+    session_dir, = rig.events.directory.glob('*/depthcal/*')
+    with (session_dir / 'arrivals.csv').open(encoding='utf-8', newline='') as stream:
+        last = list(csv.DictReader(stream))[-1]
+    assert last['status'] == ('超差+未稳定' if offset else '未稳定')
 
 
 @pytest.mark.parametrize('anomaly', [False, True])
@@ -720,7 +697,7 @@ def test_160_restores_mock_camera_exposure_and_auto_on_all_exits(tmp_path, exit_
         'coarse_step_mm': .50,
         'overshoot_mm': .15,
         'settle_window_s': .0001,
-        'arrival_timeout_s': .05,
+        'arrival_timeout_s': .25,
         'frames_per_step': 1,
         'repeats_per_point': 1,
         'point_order': ['T00', 'T07', 'T31', 'T24', 'T11'],
@@ -1136,7 +1113,7 @@ def test_160_fatal_rules_999_and_restore_exposure(tmp_path, rule):
         'coarse_step_mm': .50,
         'overshoot_mm': .15,
         'settle_window_s': .0001,
-        'arrival_timeout_s': .05,
+        'arrival_timeout_s': .25,
         'frames_per_step': 1,
         'repeats_per_point': 1,
         'min_valid_points': min_valid,

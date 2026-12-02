@@ -11,6 +11,8 @@ from autoweaver.worker.clock import BTClock
 from autoweaver.worker import AsyncRequestWorker
 
 from nest_clear.workers.camcal import CamcalWorker
+from nest_clear.workers.plc import PlcWorker
+from nest_clear.comm import load_contract
 from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
 from nest_clear.flow.context import RequestTracker
@@ -63,7 +65,7 @@ class FakeSession:
 @pytest.fixture
 def rig(tmp_path, request):
     cfg = load_config('config/nest_clear.yaml')
-    cfg = replace(cfg, travel=((-100., 100.),)*3, camera_calibration={**cfg.camera_calibration, 'start_xyz': [0., 0., 0.]})
+    cfg = replace(cfg, travel=((-100., 100.),)*3, camera_calibration={**cfg.camera_calibration, 'start_xyz': [0., 0., 0.], 'travel': ((-100., 100.),)*3})
     events = EventRecorder(tmp_path, run=True)
     board, plc = WorldBoard(), PLC()
     clock = BTClock(board)
@@ -112,6 +114,60 @@ def test_complete(rig):
     assert {rig.events.directory / r['raw_path'] for r in captures} == set(raw_files)
     text = report(rig.events.directory, rig.events.clock().date())
     assert '相机标定：' in text and 'RMS 0.1' in text
+
+
+@pytest.mark.parametrize('unstable', [False, True])
+def test_photo_diagnostics_use_stable_register_samples(rig, monkeypatch, unstable):
+    original = rig.plc.execute
+    expected = [(0., 0., 0.), (.01, 0., 0.)]
+    probes = []
+    rig.cfg.arrival_settle.update(sample_interval_s=.01, settle_timeout_s=.15)
+    contract = load_contract('config/plc_contract.yaml')
+
+    def execute(payload):
+        if payload['operation'] != 'actual_probe':
+            return original(payload)
+        pose = expected[len(probes)]
+        reads = []
+        probes.append(reads)
+
+        def read(address, count):
+            assert (address, count) == (40911, 3)
+            index = len(reads)
+            reads.append(index)
+            if index < 3 or unstable:
+                x = pose[0] + (-.2 if index % 2 else .2)
+                return (x, *pose[1:]), [1] * 6
+            return pose, [2] * 6
+
+        worker = PlcWorker(SimpleNamespace(contract=contract, io=SimpleNamespace(read_real32_block_with_words=read)))
+        return worker.execute(payload)
+
+    monkeypatch.setattr(rig.plc, 'execute', execute)
+    if unstable:
+        assert rig.request(1, 80) == (82, {})
+        assert not rig.path.exists()
+        return
+    assert rig.request(1, 80)[0] == 80
+    assert all(len(reads) >= 7 for reads in probes)
+    record, = rig.events.run_directory.glob('camcal/*/s01_plc_actual.json')
+    saved = json.loads(record.read_text())
+    for key, pose in zip(('before', 'after'), expected):
+        assert saved[key]
+        assert all(sample['xyz'] == list(pose) and sample['words'] == [2] * 6 for sample in saved[key])
+
+
+def test_camcal_arrival_timeout_aborts_without_solving(rig, monkeypatch):
+    assert rig.request(1, 80)[0] == 80
+    original = rig.plc.execute
+    values = iter([(.95, 0., 0.), (1.05, 0., 0.)] * 1000)
+    rig.cfg.arrival_settle.update(sample_interval_s=.01, settle_timeout_s=.12)
+    monkeypatch.setattr(rig.plc, 'execute', lambda payload:
+                        next(values) if payload['operation'] == 'actual' else original(payload))
+    assert rig.request(2, 80) == (999, {})
+    assert not rig.path.exists()
+    assert rig.batch.blackboard.read('mode') == Mode.IDLE
+    assert any(row['event'] == 'camcal_arrival' and not row['stable'] for row in rows(rig))
 
 
 def test_glare_failure(rig):
@@ -298,7 +354,7 @@ def test_calibration_raw_and_overlay_are_discoverable(rig, monkeypatch):
 
 @pytest.mark.parametrize('start,target', [((0.,0.,0.), (11.,0.,0.))])
 def test_camcal_travel(rig, start, target):
-    object.__setattr__(rig.cfg, 'travel', ((-10., 10.),)*3)
+    rig.cfg.camera_calibration['travel'] = ((-10., 10.),)*3
     rig.plc.actual = start
     FakeSession.target = target
     assert rig.request(1, 80)[0] == 999
@@ -312,7 +368,8 @@ def test_rendered_real_session(tmp_path):
     from sim.charuco_scene import CharucoScene
 
     cfg = load_config('config/nest_clear.yaml')
-    cfg = replace(cfg, camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., 110.]}, travel=((80., 180.), (-10., 150.), (100., 120.)))
+    camcal_travel = ((80., 180.), (-10., 150.), (100., 120.))
+    cfg = replace(cfg, camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., 110.], 'travel': camcal_travel}, travel=camcal_travel)
     production = __import__('pathlib').Path('config/calibration/examples/camera.yaml')
     before = sha256(production.read_bytes()).digest()
     path = tmp_path / 'calibration' / 'camera.yaml'
@@ -390,7 +447,7 @@ def test_start_outside_config(tmp_path):
 
 
 def test_goto_start_outside_actual_travel(rig):
-    object.__setattr__(rig.cfg, 'travel', ((80., 180.), (-10., 150.), (-15., 0.)))
+    rig.cfg.camera_calibration['travel'] = ((80., 180.), (-10., 150.), (-15., 0.))
     rig.cfg.camera_calibration['start_xyz'] = [92.651, 88.445, -11.904]
     rig.plc.actual = (-19.59, 88.445, -11.904)
     target = (92.651, 88.445, -11.904)

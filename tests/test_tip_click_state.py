@@ -33,6 +33,8 @@ def test_capture_reference_click_and_no_confirm(tmp_path, monkeypatch):
     from nest_clear.tooltip.detector import TipDetection
     from nest_clear.workers.calib_camera import CaptureImages
     class Camera:
+        cameras = {}
+
         def execute(self, payload):
             images = CaptureImages()
             assert payload['frames_per_view'] == 5

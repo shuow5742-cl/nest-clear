@@ -1,10 +1,11 @@
 """以握手原语执行 PLC 请求、实时坐标读取和应答。"""
+from collections import deque
 from collections.abc import Mapping
 import logging
-import time
 from typing import Any
 
 from nest_clear.comm import Handshake
+from nest_clear.comm.position import format_settle_diagnostic, read_stable_position, settle_params_from_config
 from nest_clear.guard import GuardError, diagnostic
 from autoweaver.worker import AsyncRequestWorker
 
@@ -55,12 +56,21 @@ class PlcWorker(AsyncRequestWorker):
         if operation == "actual":
             return self.handshake.io.read_real32_block(self.handshake.contract["actual_x"].address, 3)
         if operation == "actual_probe":
-            samples = []
-            for index in range(payload.get("count", 1)):
-                if index: time.sleep(0.02)
-                xyz, words = self.handshake.io.read_real32_block_with_words(self.handshake.contract["actual_x"].address, 3)
+            params = settle_params_from_config(payload.get("settle"))
+            samples = deque(maxlen=min(payload.get("count", 1), params["samples"]))
+            address = self.handshake.contract["actual_x"].address
+
+            def read():
+                xyz, words = self.handshake.io.read_real32_block_with_words(address, 3)
                 samples.append({"xyz": xyz, "words": words})
-            return samples
+                return xyz
+
+            # execute runs in the Worker thread, so sample intervals never block a tree tick.
+            _, settle = read_stable_position(read, **params)
+            if not settle.stable:
+                raise GuardError("MOTION-ARRIVAL", f"拍照诊断坐标未稳定（{format_settle_diagnostic(settle)}）",
+                                 "相机标定", "检查模组振动与 PLC 到位时序。")
+            return list(samples)
         if operation == "calibration_final":
             name = f"calibration{payload['tool']}_feedback_x"
             return self.handshake.io.read_real32_block(self.handshake.contract[name].address, 3)

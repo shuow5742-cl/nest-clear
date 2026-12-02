@@ -8,25 +8,34 @@ from pathlib import Path
 import subprocess
 import time
 
+import cv2
 import yaml
 from autoweaver.motion_policy.nodes.node import Status
 
+from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.cone_depth_mode import end_session as end_cone_depth_session, start_session as start_cone_depth_session
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.preview.control import REQUEST_CAMERAS, close_previews_for
+from nest_clear.record.live import write_live
 from nest_clear.tooloffset.commands import CommandReader
 from nest_clear.tooloffset.cone_depth import (
     ConeApproachSession,
     ConeFocusScanSession,
     compute_pick_z_summary,
+    cone_saturation_mask,
+    extract_cone_roi,
     write_cone_depth_curve_csv,
     write_cone_depth_json,
 )
+from nest_clear.tooloffset.cone_depth_plot import render_cone_depth_plot
 from nest_clear.tooloffset.store import save_confirmed
 from .calibration import change_mode, view_settings
 from .sampling import DeviceSampling
 from .modes import Mode
+
+
+CONE_FOCUS_PHASE_NAMES = {'search': '搜峰', 'medium': '中扫', 'fine': '细扫'}
 
 
 def reader(ctx):
@@ -257,6 +266,8 @@ class ToolOffset(DeviceSampling):
         return Status.RUNNING
 
     def _finish_fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。', reply_code=99):
+        s = self._blackboard.read('tooloffset_session', None)
+        self._publish_cone_failure(s, reason)
         diag_fields = _failure_fields(reason, code=code, where=where, hint=hint)
         status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint)
         self.publish('failed', reason, **diag_fields)
@@ -293,6 +304,7 @@ class ToolOffset(DeviceSampling):
         s = bb.read('tooloffset_session', None)
         restore_err = _restore_exposure_sync(ctx, s) if s else None
         full_reason = f"{reason}；主相机曝光恢复失败，请重启程序（{restore_err}）" if restore_err else reason
+        self._publish_cone_failure(s, full_reason)
         finish(ctx, bb, 'aborted', full_reason)
 
     def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
@@ -347,8 +359,9 @@ class ToolOffset(DeviceSampling):
                     },
                     'cone_focus_session': None,
                     'cone_focus_state': {
-                        'subphase': 'center',
-                        'coarse_count': 0,
+                        'subphase': 'detect',
+                        'search_count': 0,
+                        'medium_count': 0,
                         'fine_count': 0,
                         'z_cone_cam_mm': None,
                         'erf_z_peak': None,
@@ -379,6 +392,8 @@ class ToolOffset(DeviceSampling):
                     'old_offset_xy': None,
                 }
                 bb.write('tooloffset_session', s, self.name)
+                if cone_depth:
+                    self._publish_cone_curve(s)
 
             if s is None:
                 raise GuardError('TOOLOFFSET-NO-SESSION', f'无工具偏移会话时收到 {func}', '工具偏移标定', '请先从功能码 90 发起工具偏移标定。')
@@ -399,9 +414,8 @@ class ToolOffset(DeviceSampling):
                         if getattr(ctx.calibration, 'placeholder', False) and not ctx.config.vision.allow_placeholder_calibration:
                             raise GuardError('CALIBRATION-PLACEHOLDER', '相机标定为占位值，不能执行标定尖下针标定', '标定尖下针标定', '请先完成主相机标定。')
                         s['hash'] = hashlib.sha256(path.read_bytes()).hexdigest()
-                        s['cone_focus_session'] = ConeFocusScanSession(
-                            ctx.calibration, ctx.config.tool_offset.get('cone_depth'),
-                        )
+                        s['cone_focus_session'] = ConeFocusScanSession(ctx.config.tool_offset.get('cone_depth'))
+                        s['target_exposure_us'] = max(s['target_exposure_us'], s['cone_focus_session'].cfg.exposure_min_us)
                         change_mode(bb, ctx, Mode.TOOL_OFFSET, self.name)
                         ctx.events.abort_tooloffset = self.interrupt
                     self.tri_attempts = []
@@ -409,7 +423,7 @@ class ToolOffset(DeviceSampling):
                     self._settler = None
                     self.samples, self.round, self.next_read = [], 0, 0.0
                     focus_sess = s['cone_focus_session']
-                    sub = focus_sess.phase if focus_sess is not None else 'center'
+                    sub = focus_sess.phase
                     if starting:
                         self.start_call(
                             'camera',
@@ -418,9 +432,9 @@ class ToolOffset(DeviceSampling):
                         )
                         self.stage = 'save_triangulate_exposure'
                     label_map = {
-                        'center': '识别标定尖并移至画面中心',
-                        'center_verify': '居中到位复核并开始粗扫',
-                        'coarse': f'标定尖清晰度粗扫（已采 {len(focus_sess.coarse_rows)} 点）',
+                        'detect': '识别锥尖并确定清晰度扫描 ROI',
+                        'search': f'标定尖清晰度搜峰（已采 {len(focus_sess.search_rows)} 点）',
+                        'medium': f'标定尖清晰度中扫（已采 {len(focus_sess.medium_rows)} 点）',
                         'fine': f'标定尖清晰度细扫（已采 {len(focus_sess.fine_rows)} 点）',
                     }
                     self.publish('cone_focus', f"标定尖下针模式 · {label_map.get(sub, sub)}")
@@ -555,6 +569,9 @@ class ToolOffset(DeviceSampling):
                 if isinstance(meta, dict) and 'exposure_us' in meta:
                     exp = meta.get('exposure_us')
                     auto = meta.get('exposure_auto')
+                    if s.get('cone_depth_mode') and (exp is None or not math.isfinite(exp) or exp <= 0):
+                        return self.fail('主相机原曝光回读无效', code='TOOLOFFSET-EXPOSURE',
+                                         where='90 保存主相机初始曝光')
                     s['initial_exposure_us'] = float(exp) if exp is not None else None
                     s['initial_exposure_auto'] = auto
                     s['exposure_changed'] = True
@@ -607,7 +624,9 @@ class ToolOffset(DeviceSampling):
                 tri = s['tri_session']
                 tol = ctx.config.tool_offset['triangulation']['position_tolerance_mm']
                 if is_cone:
-                    expected = focus_sess.target_pose if focus_sess is not None else None
+                    expected = focus_sess.target_pose
+                    if expected is None and focus_sess.initial_xy is not None:
+                        expected = (*focus_sess.initial_xy, focus_sess.initial_z)
                 else:
                     expected = tri.target_pose if tri is not None else s['triangulation_state'].get('first_pose')
                 actual = self.settle(target=expected, tol_mm=tol)
@@ -621,15 +640,19 @@ class ToolOffset(DeviceSampling):
                     s.setdefault('arrivals', []).append(entry)
                     ctx.events.emit('tooloffset_arrival', **entry)
                 if actual is False and (res is None or not res.stable):
-                    return self.fail('三角定位拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='90 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
+                    reason = '90 拍照前模组坐标未停稳' if is_cone else '三角定位拍照前模组坐标未停稳'
+                    return self.fail(reason, code='TOOLOFFSET-SETTLE', where='90 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
                 actual = res.xyz if res is not None else actual
                 self.actual = actual
+                if is_cone and not focus_sess.cfg.z_min_mm <= actual[2] <= focus_sess.cfg.z_max_mm:
+                    return self.fail(f'90 实测 Z={actual[2]:.6f} mm 超出允许范围',
+                                     code='CONEDEPTH-Z-LIMIT', where='90 坐标稳定检查')
                 if expected is None:
                     if not is_cone:
                         s['triangulation_state']['first_pose'] = actual
                     expected = actual
                 if any(abs(a - b) > tol for a, b in zip(actual, expected)):
-                    if is_cone:
+                    if is_cone and abs(actual[2] - expected[2]) <= tol:
                         s['cone_warnings'].append(f'90 到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm')
                     else:
                         return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='90 相机到位核对', hint='检查 PLC 运动控制与到位公差。')
@@ -641,14 +664,7 @@ class ToolOffset(DeviceSampling):
                     )
                     self.stage = 'readback_triangulate_exposure'
                     return Status.RUNNING
-                self.tri_frames = []
-                if is_cone and focus_sess is not None and focus_sess.phase in ('coarse', 'fine'):
-                    self.tri_target_frames = int(ctx.config.tool_offset.get('cone_depth', {}).get('frames_per_step', 3))
-                else:
-                    self.tri_target_frames = ctx.config.tool_offset['triangulation']['frames_per_shot']
-                self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
-                self.stage = 'capture_triangulate'
-                return Status.RUNNING
+                return self._capture_90_frames(focus_sess)
 
             if self.stage == 'readback_triangulate_exposure':
                 status = self.tick_call()
@@ -674,15 +690,13 @@ class ToolOffset(DeviceSampling):
                         )
                     self.current_view_exposure_us = float(actual_exp)
                     s['current_exposure_us'] = float(actual_exp)
-                self.tri_frames = []
                 focus_sess = s.get('cone_focus_session') if s.get('cone_depth_mode') else None
-                if focus_sess is not None and focus_sess.phase in ('coarse', 'fine'):
-                    self.tri_target_frames = int(ctx.config.tool_offset.get('cone_depth', {}).get('frames_per_step', 3))
-                else:
-                    self.tri_target_frames = ctx.config.tool_offset['triangulation']['frames_per_shot']
-                self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
-                self.stage = 'capture_triangulate'
-                return Status.RUNNING
+                if focus_sess is not None and (
+                    not isinstance(meta, dict) or 'exposure_us' not in meta or meta.get('exposure_auto') not in (None, 0, 'Off')
+                ):
+                    return self.fail('90 扫描无法确认主相机固定曝光', code='TOOLOFFSET-EXPOSURE',
+                                     where='90 视角曝光回读')
+                return self._capture_90_frames(focus_sess)
 
             if self.stage == 'capture_triangulate':
                 status = self.tick_call()
@@ -690,40 +704,35 @@ class ToolOffset(DeviceSampling):
                     return Status.RUNNING
                 if status == Status.FAILURE:
                     return self.fail('主相机采图失败：' + str(bb.read('error')), code='CAMERA-CAPTURE', where='90 主相机采图', hint='检查主相机连接与触发。')
-                self.tri_frames.append(bb.read('tooloffset_image'))
+                frame = bb.read('tooloffset_image')
+                if s.get('cone_depth_mode'):
+                    actual_exp = frame[1].get('exposure_us')
+                    target_exp = s['target_exposure_us']
+                    if actual_exp is None or not math.isfinite(actual_exp) or abs(actual_exp - target_exp) > max(0.01, target_exp * 0.001):
+                        return self.fail(f'90 采图曝光变化：期望 {target_exp:g} µs，实测 {actual_exp} µs',
+                                         code='TOOLOFFSET-EXPOSURE', where='90 帧曝光回读')
+                self.tri_frames.append(frame)
                 if len(self.tri_frames) < self.tri_target_frames:
                     self.start_call('camera', {'stage': 'tooloffset', 'task_id': bb.read('task_id')}, 'tooloffset_image')
                     return Status.RUNNING
                 if s.get('cone_depth_mode'):
                     focus_sess = s['cone_focus_session']
-                    if focus_sess.phase in ('center', 'center_verify'):
+                    if focus_sess.phase == 'detect':
                         self.start_call('tooloffset', {
                             'operation': 'triangulate_shot',
                             'subdir': 'conedepth',
                             'frames': self.tri_frames,
-                            'shot_index': 1 if focus_sess.phase == 'center' else 2,
-                            'attempt': len(self.tri_attempts) + 1,
-                            'predicted_uv': focus_sess.roi_center_uv,
+                            'shot_index': 1,
+                            'attempt': 1,
                             'context': ctx,
                             'session': s,
                             'task_id': bb.read('task_id'),
                         }, 'tooloffset_tri_detect')
                         self.stage = 'detect_triangulate'
                         return Status.RUNNING
-                    step_idx = len(focus_sess.coarse_rows) + len(focus_sess.fine_rows) + 1
-                    self.start_call('tooloffset', {
-                        'operation': 'cone_focus_shot',
-                        'frames': self.tri_frames,
-                        'center_uv': focus_sess.roi_center_uv,
-                        'z_actual': self.actual[2],
-                        'step_index': step_idx,
-                        'pass_name': focus_sess.phase,
-                        'context': ctx,
-                        'session': s,
-                        'task_id': bb.read('task_id'),
-                    }, 'tooloffset_cone_focus')
-                    self.stage = 'detect_cone_focus'
-                    return Status.RUNNING
+                    if focus_sess.exposure_us is None:
+                        return self._check_cone_exposure(s, focus_sess)
+                    return self._start_cone_focus_measurement(s, focus_sess)
                 shot_idx = s['triangulation_state']['view_index']
                 tri = s.get('tri_session')
                 predicted_uv = None
@@ -748,9 +757,10 @@ class ToolOffset(DeviceSampling):
                 if status == Status.RUNNING:
                     return Status.RUNNING
                 if status == Status.FAILURE:
-                    return self.fail('主相机标定尖检测失败：' + str(bb.read('error')), code='TOOLOFFSET-DETECT', where='90 标定尖检测', hint='检查标定尖照明、对焦与相机视野。')
+                    code = 'CONEDEPTH-CONE-DETECT' if s.get('cone_depth_mode') else 'TOOLOFFSET-DETECT'
+                    return self.fail('主相机标定尖检测失败：' + str(bb.read('error')), code=code, where='90 标定尖检测', hint='检查标定尖照明、对焦与相机视野。')
                 if s.get('cone_depth_mode'):
-                    return self._handle_cone_center()
+                    return self._handle_cone_detect()
                 return self._handle_triangulate()
 
             if self.stage == 'detect_cone_focus':
@@ -783,7 +793,7 @@ class ToolOffset(DeviceSampling):
                     ctx.events.emit('tooloffset_arrival', **entry)
                 if actual is False and (res is None or not res.stable):
                     if is_cone:
-                        s['cone_warnings'].append('对刀拍照前模组坐标未完全停稳，按中位坐标继续')
+                        return self.fail_cone_tool('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查')
                     else:
                         return self.fail('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
                 actual = res.xyz if res is not None else actual
@@ -901,6 +911,11 @@ class ToolOffset(DeviceSampling):
                 }
                 s.setdefault('arrivals', []).append(entry)
                 ctx.events.emit('tooloffset_arrival', **entry)
+                if not res.stable:
+                    return self.fail(
+                        f'130 实时坐标未稳定（{format_settle_diagnostic(res)}）',
+                        code='TOOLOFFSET-SETTLE', where='130 最终坐标核对',
+                    )
                 return self._handle_verify_130(res)
 
             raise ValueError(f'未知工具偏移阶段 {self.stage}')
@@ -1021,106 +1036,243 @@ class ToolOffset(DeviceSampling):
             return None
         return self.ctx.events.run_directory / 'conedepth' / s['directory']
 
-    def _save_cone_focus_artifacts(self, s, focus_sess):
+    def _publish_cone_failure(self, s, reason):
+        if not s or not s.get('cone_depth_mode'):
+            return
+        if s['phase'] == 'cone_focus':
+            focus = s.get('cone_focus_session')
+            if focus is not None:
+                try:
+                    self._save_cone_focus_artifacts(s, focus, failure=reason)
+                except (OSError, TypeError, ValueError):
+                    logging.getLogger(__name__).exception('保存标定尖清晰度失败记录出错')
+            self._publish_cone_curve(s, filename='focus_curve.png', focus_failure=reason)
+        elif s['phase'] == 'approaching':
+            self._publish_cone_curve(s, filename='approach_fit.png', approach_failure=reason)
+
+    def _publish_cone_curve(self, s, *, filename=None, focus_failure=None, approach_failure=None):
+        try:
+            focus = s.get('cone_focus_session')
+            approach = s.get('cone_approach_session')
+            image = render_cone_depth_plot(
+                search_rows=focus.search_rows if focus else (),
+                medium_rows=focus.medium_rows if focus else (),
+                fine_rows=focus.fine_rows if focus else (),
+                config=focus.cfg if focus else self.ctx.config.tool_offset.get('cone_depth'),
+                focus_z=s.get('z_cone_cam'),
+                tenengrad_fit=((focus.fine_fit or {}).get('tenengrad') or focus.medium_fit) if focus else None,
+                focus_uncertainty=(focus.fine_fit or {}).get('z_uncertainty_mm') if focus else None,
+                focus_failure=focus_failure,
+                approach_stops=approach.stops if approach else (),
+                approach_fit=s.get('cone_approach_fit'),
+                approach_failure=approach_failure,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception('生成标定尖下针曲线图失败')
+            return
+
+        try:
+            write_live(self.ctx.events.directory, 'tooloffset_cone_curve', image)
+        except Exception:
+            logging.getLogger(__name__).exception('写标定尖下针实时曲线失败')
+
+        if filename is None:
+            return
+        try:
+            directory = self._conedepth_dir(s)
+            if directory is not None:
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / filename
+                if not cv2.imwrite(str(path), image):
+                    raise OSError(f'保存曲线图失败：{path}')
+        except Exception:
+            logging.getLogger(__name__).exception('保存标定尖下针曲线图失败')
+
+    def _capture_90_frames(self, focus):
+        self.tri_frames = []
+        self.tri_target_frames = self.ctx.config.tool_offset['triangulation']['frames_per_shot']
+        if focus is not None:
+            self.tri_target_frames = focus.cfg.frames_per_step
+            if focus.phase == 'detect':
+                self.tri_target_frames = max(
+                    5, self.tri_target_frames, self.ctx.config.tool_offset['triangulation']['frames_per_shot'],
+                )
+        self.start_call('camera', {'stage': 'tooloffset', 'task_id': self._blackboard.read('task_id')}, 'tooloffset_image')
+        self.stage = 'capture_triangulate'
+        return Status.RUNNING
+
+    def _check_cone_exposure(self, s, focus):
+        cfg = focus.cfg
+        frames = self.tri_frames[:cfg.frames_per_step]
+        saturation = max(
+            float(cone_saturation_mask(extract_cone_roi(item[0], focus.roi_center_uv, cfg.roi_radius_px)[0],
+                                       cfg.saturation_level).mean())
+            for item in frames
+        )
+        exposure = s['current_exposure_us']
+        focus.saturated_fraction = saturation
+        state = s['cone_focus_state']
+        state.update(exposure_us=exposure, saturated_fraction=saturation, exposure_tries=focus.exposure_tries)
+        if saturation > cfg.sat_max_fraction:
+            if exposure > cfg.exposure_min_us and focus.exposure_tries < cfg.exposure_max_tries:
+                focus.exposure_tries += 1
+                factor = min(0.8, max(0.25, cfg.sat_max_fraction / saturation))
+                s['target_exposure_us'] = max(cfg.exposure_min_us, round(exposure * factor))
+                self.start_call('camera', {
+                    'stage': 'tooloffset',
+                    'operation': 'set_exposure',
+                    'exposure_us': s['target_exposure_us'],
+                    'task_id': self._blackboard.read('task_id'),
+                }, 'tooloffset_set_exposure')
+                self._settler = None
+                self.stage = 'set_triangulate_exposure'
+                self.publish('cone_focus', f'锥尖 ROI 饱和 {saturation:.2%}，曝光降至 {s["target_exposure_us"]:g} µs 后重拍')
+                return Status.RUNNING
+            focus.exposure_warning = f'锥尖 ROI 饱和 {saturation:.2%} > {cfg.sat_max_fraction:.2%}（曝光 {exposure:g} µs），继续扫描'
+            s['cone_warnings'].append(focus.exposure_warning)
+        focus.exposure_us = exposure
+        state['exposure_warning'] = focus.exposure_warning
+        return self._start_cone_focus_measurement(s, focus)
+
+    def _start_cone_focus_measurement(self, s, focus):
+        self.start_call('tooloffset', {
+            'operation': 'cone_focus_shot',
+            'frames': self.tri_frames[:focus.cfg.frames_per_step],
+            'center_uv': focus.roi_center_uv,
+            'z_actual': self.actual[2],
+            'step_index': len(focus.rows) + 1,
+            'pass_name': focus.phase,
+            'context': self.ctx,
+            'session': s,
+            'task_id': self._blackboard.read('task_id'),
+        }, 'tooloffset_cone_focus')
+        self.stage = 'detect_cone_focus'
+        return Status.RUNNING
+
+    def _save_cone_focus_artifacts(self, s, focus_sess, *, failure=None):
         d = self._conedepth_dir(s)
         if d is None:
             return
-        rows = list(focus_sess.coarse_rows) + list(focus_sess.fine_rows)
-        if rows:
-            write_cone_depth_curve_csv(d, rows)
+        if focus_sess.rows:
+            write_cone_depth_curve_csv(d, focus_sess.rows)
         write_cone_depth_json(d, 'focus_fit.json', {
-            'phase': focus_sess.phase,
-            'center_xy_mm': list(focus_sess.center_xy) if focus_sess.center_xy else None,
+            'phase': 'failed' if failure else focus_sess.phase,
+            'center_xy_mm': list(focus_sess.initial_xy) if focus_sess.initial_xy else None,
             'initial_z_mm': focus_sess.initial_z,
             'roi_center_uv': list(focus_sess.roi_center_uv) if focus_sess.roi_center_uv else None,
-            'z_cone_cam_mm': focus_sess.z_cone_cam,
-            'failure': focus_sess.failure,
-            'coarse_fit': focus_sess.coarse_fit,
+            'z_cone_cam_mm': None if failure else focus_sess.z_cone_cam,
+            'z_uncertainty_mm': (focus_sess.fine_fit or {}).get('z_uncertainty_mm'),
+            'failure': failure or focus_sess.failure,
+            'primary_metric': 'tenengrad',
+            'erf_usage': '仅参考',
+            'exposure_us': focus_sess.exposure_us,
+            'saturated_fraction': focus_sess.saturated_fraction,
+            'exposure_tries': focus_sess.exposure_tries,
+            'exposure_warning': focus_sess.exposure_warning,
+            'medium_fit': focus_sess.medium_fit,
             'fine_fit': focus_sess.fine_fit,
-            'coarse_count': len(focus_sess.coarse_rows),
+            'search_count': len(focus_sess.search_rows),
+            'medium_count': len(focus_sess.medium_rows),
             'fine_count': len(focus_sess.fine_rows),
+            'fine_expanded': focus_sess.fine_expanded,
         })
 
-    def _handle_cone_center(self):
-        bb, ctx = self._blackboard, self.ctx
+    def _reply_cone_scan_move(self, focus_sess, message):
+        target = focus_sess.target_pose
+        initial_xy = focus_sess.initial_xy
+        cfg = focus_sess.cfg
+        # PLC 坐标使用 REAL32，检查目标及其编码后的值。
+        if initial_xy is None or not (
+            math.dist(target[:2], initial_xy) <= 0.001
+            and math.dist(tuple(decode_real32(encode_real32(v)) for v in target[:2]), initial_xy) <= 0.001
+        ):
+            return self.fail(
+                f'90 扫描目标 XY {target[:2]} 超出首个 90 到位 XY {initial_xy} 的 0.001 mm 公差',
+                code='CONEDEPTH-XY-GUARD', where='90 标定尖扫描坐标检查',
+            )
+        z = target[2]
+        if not (
+            cfg.z_min_mm <= z <= cfg.z_max_mm
+            and cfg.z_min_mm <= decode_real32(encode_real32(z)) <= cfg.z_max_mm
+        ):
+            return self.fail(
+                f'90 扫描目标 Z={z} mm 超出允许范围 [{cfg.z_min_mm}, {cfg.z_max_mm}] mm',
+                code='CONEDEPTH-Z-LIMIT', where='90 标定尖扫描坐标检查',
+            )
+        self.publish('cone_focus', message, next_camera_xyz=target)
+        return self.set_reply(90, {'scan_xyz': target})
+
+    def _handle_cone_detect(self):
+        bb = self._blackboard
         s = bb.read('tooloffset_session')
         det = bb.read('tooloffset_tri_detect')
         bb.write('raw_path', det.get('raw_path'), self.name)
         s['shots'] += 1
         focus_sess = s['cone_focus_session']
-        if focus_sess.phase == 'center':
-            if not det['ok']:
-                return self.fail(
-                    det.get('reason') or '首个 90 未能识别标定锥尖',
-                    code='CONEDEPTH-CONE-DETECT',
-                    where='90 标定锥尖居中识别',
-                    hint='检查标定锥尖照明、曝光（10000µs）与相机视野。',
-                )
-            target = focus_sess.plan_center_move(self.actual, det['uv'], det['size'])
-            s['cone_focus_state'].update({
-                'subphase': 'center_verify',
-                'initial_tip_uv': list(det['uv']),
-                'center_target_xyz': list(target),
-            })
-            self.publish('cone_focus', f"已识别标定锥尖 ({det['uv'][0]:.1f}, {det['uv'][1]:.1f})，移动相机使锥尖居中", next_camera_xyz=target)
-            return self.set_reply(90, {'scan_xyz': target})
-
-        # center_verify: 若再识别成功则精修 ROI 中心，否则沿用画面中心
-        refined_uv = det['uv'] if det.get('ok') and det.get('uv') else None
-        target = focus_sess.start_coarse_after_center(self.actual, refined_uv)
+        if not det['ok']:
+            return self.fail(
+                det.get('reason') or '首个 90 未能识别标定锥尖',
+                code='CONEDEPTH-CONE-DETECT',
+                where='90 标定锥尖识别',
+                hint='检查标定锥尖照明、主相机曝光与视野。',
+            )
+        tip_uv = next((frame['uv'] for frame in det['frames'] if frame['ok']), det['uv'])
+        focus_sess.start_search(self.actual, tip_uv, det['size'])
         s['cone_focus_state'].update({
-            'subphase': 'coarse',
+            'subphase': 'search',
+            'initial_tip_uv': list(tip_uv),
             'roi_center_uv': list(focus_sess.roi_center_uv),
-            'coarse_total': len(focus_sess.queue) + 1,
         })
-        self.publish('cone_focus', f"标定锥尖已居中，开始清晰度粗扫（Z→{target[2]:.3f} mm）", next_camera_xyz=target)
-        return self.set_reply(90, {'scan_xyz': target})
+        return self._check_cone_exposure(s, focus_sess)
 
     def _handle_cone_focus(self):
-        bb, ctx = self._blackboard, self.ctx
+        bb = self._blackboard
         s = bb.read('tooloffset_session')
         res = bb.read('tooloffset_cone_focus')
         s['shots'] += 1
         focus_sess = s['cone_focus_session']
         metrics = res['metrics']
         step = focus_sess.add_scan_sample(
-            self.actual, metrics, raw_paths=res.get('raw_paths', ()), overlay_path=res.get('overlay_path'),
+            self.actual, metrics, roi_center_uv=res['roi_center_uv'], track_ok=res['track_ok'],
+            raw_paths=res.get('raw_paths', ()), overlay_path=res.get('overlay_path'),
         )
         state = s['cone_focus_state']
+        fine_fit = focus_sess.fine_fit or {}
         state.update({
             'subphase': focus_sess.phase,
-            'coarse_count': len(focus_sess.coarse_rows),
+            'search_count': len(focus_sess.search_rows),
+            'medium_count': len(focus_sess.medium_rows),
             'fine_count': len(focus_sess.fine_rows),
             'last_z_mm': float(self.actual[2]),
             'last_tenengrad': metrics.get('tenengrad'),
             'last_erf_width_px': metrics.get('erf_width_px'),
-            'coarse_fit': focus_sess.coarse_fit,
+            'roi_center_uv': list(focus_sess.roi_center_uv),
+            'track_ok': res['track_ok'],
+            'medium_fit': focus_sess.medium_fit,
             'fine_fit': focus_sess.fine_fit,
             'z_cone_cam_mm': focus_sess.z_cone_cam,
-            'erf_z_peak': (focus_sess.fine_fit or focus_sess.coarse_fit or {}).get('erf', {}).get('z_peak'),
-            'tenengrad_z_peak': (focus_sess.fine_fit or focus_sess.coarse_fit or {}).get('tenengrad', {}).get('z_peak'),
+            'z_uncertainty_mm': fine_fit.get('z_uncertainty_mm'),
+            'erf_z_peak': fine_fit.get('erf', {}).get('z_peak'),
+            'tenengrad_z_peak': (fine_fit.get('tenengrad') or focus_sess.medium_fit or {}).get('z_peak'),
         })
         if step == 'failed':
-            self._save_cone_focus_artifacts(s, focus_sess)
             return self.fail(
-                focus_sess.failure or '锥尖最清晰位置超出 Z 范围 −42~0，此方法不可行',
-                code='CONEDEPTH-FOCUS-RANGE',
+                focus_sess.failure,
+                code='CONEDEPTH-FOCUS-RANGE' if '清晰度峰在 Z 范围外' in focus_sess.failure else 'CONEDEPTH-FOCUS',
                 where='90 标定尖清晰度扫描',
-                hint='检查锥尖高度、镜头工作距离及 Z 范围 −42~0 mm。',
+                hint=f'检查锥尖高度、镜头工作距离、画面稳定性及 Z 范围 {focus_sess.cfg.z_min_mm:g}~{focus_sess.cfg.z_max_mm:g} mm。',
             )
         if step == 'move':
-            if focus_sess.phase == 'fine' and len(focus_sess.fine_rows) == 0:
-                self._save_cone_focus_artifacts(s, focus_sess)
+            self._publish_cone_curve(s)
             target = focus_sess.target_pose
-            self.publish(
-                'cone_focus',
-                f"标定尖清晰度 {focus_sess.phase} 扫描（Z={self.actual[2]:.3f}→{target[2]:.3f} mm）",
-                next_camera_xyz=target,
+            return self._reply_cone_scan_move(
+                focus_sess,
+                f"标定尖清晰度{CONE_FOCUS_PHASE_NAMES[focus_sess.phase]}（Z={self.actual[2]:.3f}→{target[2]:.3f} mm）",
             )
-            return self.set_reply(90, {'scan_xyz': target})
 
         # done -> 写曲线与拟合，恢复曝光后回 91
         s['z_cone_cam'] = focus_sess.z_cone_cam
+        self._publish_cone_curve(s, filename='focus_curve.png')
         self._save_cone_focus_artifacts(s, focus_sess)
         restoring = self._begin_restore('done_91', None)
         if restoring is not None:
@@ -1142,6 +1294,9 @@ class ToolOffset(DeviceSampling):
             )
         if decision['status'] == 'move':
             target = tuple(float(v) for v in decision['target'])
+            previous_stops = (s.get('cone_approach_state') or {}).get('stops_collected', 0)
+            if len(approach.stops) > previous_stops:
+                self._publish_cone_curve(s)
             s['cone_approach_state'] = {
                 'step': len(approach.steps),
                 'stops_collected': decision['stops_collected'],
@@ -1163,6 +1318,7 @@ class ToolOffset(DeviceSampling):
         s['p_final'] = list(decision['p_final'])
         s['cone_approach_fit'] = fit
         s['cone_approach_stops'] = decision['stops']
+        self._publish_cone_curve(s, filename='approach_fit.png')
         s['cone_warnings'].extend(decision.get('warnings') or [])
         s['cone_approach_state'] = {
             'step': len(approach.steps),

@@ -47,7 +47,7 @@ def test_station_travel_helper_and_config_defaults(tmp_path: Path) -> None:
     cfg = load_config(ROOT / "config/nest_clear.yaml", require_tools=False)
     assert cfg.tool_calibration.station_xy_half_mm == 3.0
     assert cfg.tool_calibration.station_z_max_mm == 0.0
-    assert cfg.travel == ((80.0, 180.0), (-10.0, 150.0), (-15.0, 0.0))
+    assert cfg.travel == ((75.65, 170.0), (-39.2, 221.0), (-13.0, 0.0))
 
     bounds = station_travel(STATION_ORIGIN)
     assert bounds == ((-30.0, -24.0), (197.0, 203.0), (-math.inf, 0.0))
@@ -114,7 +114,7 @@ def _make_auto_loop(tmp_path: Path, monkeypatch, *, guard_mode: str = "required"
     automatic = replace(
         raw.tool_calibration.auto_baseline,
         arrival_window_s=0.0001,
-        arrival_timeout_s=0.15 if guard_mode == "required" else 0.025,
+        arrival_timeout_s=0.25,
         max_rounds=3,
         ref_cone_guard=guard_mode,
     )
@@ -194,10 +194,12 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert registers.writes == [40935, 40934, 40933]
         assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in events.status.data["auto_baseline"]["message"]
 
-        # 5) 越过 X0±3 的目标被拦截回 131，且不写目标寄存器
+        # 5) 首轮忽略滞后样本，以稳定位置建立 X0。下一轮稳定在 X0±3 外时拦截。
         camera.model = StationGuardPlanes(STATION_ORIGIN, 15)
-        registers.actual_reads = [(STATION_ORIGIN[0] - 3.1, *STATION_ORIGIN[1:]), STATION_ORIGIN, STATION_ORIGIN, STATION_ORIGIN]
-        assert request(100, STATION_ORIGIN) == 131
+        outside = (STATION_ORIGIN[0] - 3.1, *STATION_ORIGIN[1:])
+        registers.actual_reads = [outside]
+        assert request(100, STATION_ORIGIN) == 100
+        assert request(100, outside) == 131
         assert registers.writes == [40935, 40934, 40933]
         assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in events.status.data["auto_baseline"]["message"]
     finally:

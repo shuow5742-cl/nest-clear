@@ -53,7 +53,7 @@ def run_arrival_flow(tmp_path, values, timeout, warning, stable, film_mode):
     try:
         assert request(1, 1) == 1
         assert batch.blackboard.read('work_cycle').film_mode == film_mode
-        assert request(2, 20) == 9
+        assert request(2, 20) == (9 if stable else 999)
         rows = [json.loads(line) for path in tmp_path.rglob('events.jsonl') for line in path.read_text().splitlines()]
         row = next(r for r in rows if r['event'] in ('arrival', 'arrival_warning'))
         assert (row['event'] == 'arrival_warning') == warning
@@ -66,7 +66,10 @@ def run_arrival_flow(tmp_path, values, timeout, warning, stable, film_mode):
         assert row['settle_elapsed_s'] * 1000 - row['samples'][-1][0] < 50
         assert len(row['samples']) >= 4
         assert len(plc.heartbeats) >= 2
-        assert vision.pose == pytest.approx(row['actual'])
+        if stable:
+            assert vision.pose == pytest.approx(row['actual'])
+        else:
+            assert not hasattr(vision, 'pose')
         assert row['actual'][0] == pytest.approx(sum(s[1] for s in row['samples'][-4:]) / 4)
         if warning:
             assert classify_event(row)['color'] == 'yellow'
@@ -82,7 +85,7 @@ def run_arrival_flow(tmp_path, values, timeout, warning, stable, film_mode):
     ([.08] * 8, .3, False, True),
     ([.14] * 8, .3, True, True),
     ([.2] * 8, .3, True, True),
-    ([0, .2] * 100, .06, True, False),
+    ([0, .2] * 100, .3, True, False),
 ])
 def test_arrival_sampling_and_flow(tmp_path, values, timeout, warning, stable):
     production = tmp_path / 'production'

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import csv
 from dataclasses import replace
 import json
 import math
@@ -29,10 +30,12 @@ from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
 from nest_clear.flow.context import RequestTracker
 from nest_clear.flow.modes import Mode
+from nest_clear.paths import live_image_file
 from nest_clear.record.events import EventRecorder
 from nest_clear.tooloffset.cone_depth import (
     ConeApproachSession,
     ConeDepthConfig,
+    ConeFocusScanSession,
     OUT_OF_RANGE_MSG,
     compute_pick_z_summary,
     cone_roi_metrics,
@@ -114,7 +117,7 @@ def _synth_cone_roi_image(
 
 def test_cone_roi_metrics_excludes_saturation_and_finds_peak():
     z_true = -18.37
-    zs = np.linspace(-20.0, -16.8, 33)
+    zs = np.linspace(z_true - 0.6, z_true + 0.6, 25)
     rows = []
     for z in zs:
         img = _synth_cone_roi_image(float(z), z_true, add_saturation=True)
@@ -122,36 +125,33 @@ def test_cone_roi_metrics_excludes_saturation_and_finds_peak():
         assert m["saturated_fraction"] > 0.0
         assert m["erf_width_px"] is not None
         assert m["tenengrad"] > 0.0
-        rows.append({"z_actual": float(z), **m})
+        rows.append({"z_actual": float(z), "frame_cv": 0.0, **m})
 
-    fit = fit_cone_focus_curve(rows, z_min=-42.0, z_max=0.0, boundary_margin_mm=0.3, min_peak_valley_ratio=1.15)
+    fit = fit_cone_focus_curve(rows, config=ConeDepthConfig(), scan_rows=rows)
     assert fit["ok"] is True
     assert abs(fit["z_cone_cam"] - z_true) <= 0.03
     assert fit["erf"]["z_peak"] is not None and abs(fit["erf"]["z_peak"] - z_true) <= 0.03
     assert fit["tenengrad"]["z_peak"] is not None and abs(fit["tenengrad"]["z_peak"] - z_true) <= 0.05
-    assert fit["erf"]["peak_valley_ratio"] >= 1.15
+    assert fit["primary_metric"] == "tenengrad"
+    assert fit["erf"]["usage"] == "仅参考"
 
 
 def test_cone_focus_curve_boundary_and_flat_reject():
-    # 峰在 -42 边界附近（离 -42 不足 0.3mm）→ 失败
-    zs = np.linspace(-42.0, -39.0, 16)
-    rows_boundary = []
-    for z in zs:
-        img = _synth_cone_roi_image(float(z), -42.15, add_saturation=False)
-        m = cone_roi_metrics(img, (160.0, 160.0), radius_px=60)
-        rows_boundary.append({"z_actual": float(z), **m})
-    fit_b = fit_cone_focus_curve(rows_boundary, z_min=-42.0, z_max=0.0, boundary_margin_mm=0.3, min_peak_valley_ratio=1.15)
-    assert fit_b["ok"] is False
-    assert OUT_OF_RANGE_MSG in fit_b["reason"]
-
-    # 曲线无明显峰（峰谷比 < 1.15）→ 失败
-    rows_flat = [
-        {"z_actual": float(z), "tenengrad": 0.10 + 0.001 * math.exp(-((z + 10.0) ** 2)), "erf_width_px": 2.5 - 0.02 * math.exp(-((z + 10.0) ** 2)), "erf_sharpness": 1.0 / (2.5 - 0.02 * math.exp(-((z + 10.0) ** 2)))}
-        for z in np.linspace(-13.0, -7.0, 21)
+    rows_boundary = [
+        {"z_actual": float(z), "tenengrad": 1 - 0.9 * (z + 41.76)**2, "frame_cv": 0.0}
+        for z in np.linspace(-42.0, -41.0, 21)
     ]
-    fit_f = fit_cone_focus_curve(rows_flat, z_min=-42.0, z_max=0.0, boundary_margin_mm=0.3, min_peak_valley_ratio=1.15)
+    fit_b = fit_cone_focus_curve(rows_boundary, config=ConeDepthConfig(), scan_rows=rows_boundary)
+    assert fit_b["ok"] is False
+    assert "距 Z 边界不足" in fit_b["reason"]
+
+    rows_flat = [
+        {"z_actual": float(z), "tenengrad": 0.10 + 0.001 * math.exp(-((z + 10.0)**2)), "frame_cv": 0.0}
+        for z in np.linspace(-10.6, -9.4, 21)
+    ]
+    fit_f = fit_cone_focus_curve(rows_flat, config=ConeDepthConfig(), scan_rows=rows_flat)
     assert fit_f["ok"] is False
-    assert OUT_OF_RANGE_MSG in fit_f["reason"]
+    assert "两端未各下降" in fit_f["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -272,13 +272,18 @@ class FakePLC(AsyncRequestWorker):
         self.actual = tuple(start_xyz)
         self.replies = {}
         self.diagnostic = None
+        self.transient = iter(())
+
+    def jitter_on_arrival(self):
+        x, y, z = self.actual
+        self.transient = iter(((x, y, z + .3), (x, y, z - .06), (x, y, z + .06)))
 
     def execute(self, payload):
         op = payload["operation"]
         if op == "request":
             return self.request
         if op == "actual":
-            return self.actual
+            return next(self.transient, self.actual)
         if op == "reply":
             self.replies[payload["task_id"]] = (payload["func"], payload["coordinates"])
             self.diagnostic = payload["diagnostic"]
@@ -311,7 +316,7 @@ class FakeMainCam(AsyncRequestWorker):
         # 合成清晰度随 Z 变化的锥尖图像
         z = self.plc.actual[2]
         # 按简化针孔投影把锥尖投影到画面
-        u = 200.0 + 20.0 * (self.cone_world_xy[0] - self.plc.actual[0])
+        u = 200.0 + 20.0 * (self.cone_world_xy[0] - self.plc.actual[0]) + 9.0 * (z - self.z_peak_mm)
         v = 200.0 - 20.0 * (self.cone_world_xy[1] - self.plc.actual[1])
         img = _synth_cone_roi_image(z, self.z_peak_mm, size=400, center=(u, v), add_saturation=True)
         return img, {"exposure_us": self.exposure_us}
@@ -342,18 +347,26 @@ class StubToolOffsetWorker(ToolOffsetWorker):
         self.align_target_xy = align_target_xy
         self.fail_detect_tool = fail_detect_tool
         self.true_px_per_mm = 1000.0 / 15.2
+        self.first_detection = None
+
+    @staticmethod
+    def _synth_tip_uv(image):
+        ys, xs = np.nonzero(image < 120)
+        return (float(np.mean(xs)), float(np.mean(ys))) if len(xs) else None
+
+    def _track_cone_tip(self, detector, image, predicted_uv, search_px, *, rings):
+        uv = self._synth_tip_uv(image)
+        return uv if uv is not None and math.dist(uv, predicted_uv) <= search_px else None
 
     def _execute_triangulate_shot(self, payload):
         if payload.get("subdir") == "conedepth":
             images = [item[0] if isinstance(item, tuple) else item for item in payload["frames"]]
             h, w = images[0].shape[:2]
-            actual = payload["session"].get("cone_focus_session")
             # 直接从图像暗锥质心估锥尖像素（与 FakeMainCam 投影一致）
             gray = images[0]
-            ys, xs = np.nonzero(gray < 120)
-            uv = (float(np.mean(xs)), float(np.mean(ys))) if len(xs) else (w / 2.0, h / 2.0)
+            uv, size = self.first_detection or (self._synth_tip_uv(gray), (w, h))
             return {
-                "ok": True,
+                "ok": uv is not None,
                 "reason": "",
                 "backend": "rings",
                 "uv": uv,
@@ -367,7 +380,7 @@ class StubToolOffsetWorker(ToolOffsetWorker):
                 "raw_path": None,
                 "overlay_path": None,
                 "overlay_frame": 1,
-                "size": (w, h),
+                "size": size,
             }
         return super()._execute_triangulate_shot(payload)
 
@@ -424,7 +437,8 @@ class StubToolOffsetWorker(ToolOffsetWorker):
         }
 
 
-def _make_e2e_rig(tmp_path, *, z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), z_touch_true=-25.40, cone_enabled=True, fail_detect_tool=False):
+def _make_e2e_rig(tmp_path, *, z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), z_touch_true=-25.40,
+                  cone_enabled=True, fail_detect_tool=False, focus_config=None):
     cfg = load_config("config/nest_clear.yaml")
     cal_dir = tmp_path / "calibration"
     cal_dir.mkdir(parents=True)
@@ -452,11 +466,10 @@ def _make_e2e_rig(tmp_path, *, z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0),
             "settle_window_s": 0.001,
             "cone_depth": {
                 **cfg.tool_offset["cone_depth"],
-                "coarse_half_range_mm": 1.6,
-                "coarse_step_mm": 0.2,
                 "fine_half_range_mm": 0.4,
                 "fine_step_mm": 0.05,
                 "frames_per_step": 2,
+                **(focus_config or {}),
             },
         },
     )
@@ -472,6 +485,7 @@ def _make_e2e_rig(tmp_path, *, z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0),
     board = WorldBoard()
     plc = FakePLC(start_xyz=start_xyz)
     cam = FakeMainCam(plc, z_peak_mm=z_peak_mm)
+    events.main_camera = cam
     calib_cam = FakeCalibCam(plc)
     worker = StubToolOffsetWorker(z_touch_true=z_touch_true, fail_detect_tool=fail_detect_tool)
     clock = BTClock(board)
@@ -495,53 +509,202 @@ def _make_e2e_rig(tmp_path, *, z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0),
             time.sleep(0.001)
         raise AssertionError(f"等待请求 {code} 超时")
 
-    return SimpleNamespace(plc=plc, cam=cam, batch=batch, events=events, request=request, clock=clock, cal_dir=cal_dir, root=tmp_path)
+    return SimpleNamespace(plc=plc, cam=cam, worker=worker, batch=batch, events=events, request=request, clock=clock, cal_dir=cal_dir, root=tmp_path)
 
 
-def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path):
+@pytest.mark.parametrize("uv", [(2016.0, 2126.5), (2016.0, 2936.0), None])
+def test_e2e_cone_depth_first_90_at_field_pose(tmp_path, uv):
+    actual = (-26.000, 199.932, -41.369)
+    rig = _make_e2e_rig(tmp_path, start_xyz=actual, z_peak_mm=-36.0)
+    rig.worker.first_detection = (uv, (4024, 3036))
+    if uv == (2016.0, 2126.5):
+        def capture_field_frame(payload, execute=rig.cam.execute):
+            image, meta = execute(payload)
+            if image is not None:
+                image = np.pad(_synth_cone_roi_image(actual[2], -36.0, center=(200, 200)),
+                               ((1926, 790), (1816, 1888)), constant_values=185)
+            return image, meta
+
+        rig.cam.execute = capture_field_frame
+    rig.events.status.data["tooloffset"]["failure_code"] = "PREVIOUS-FAILURE"
+    try:
+        reply_func, coords = rig.request(90)
+        if uv == (2016.0, 2126.5):
+            assert reply_func == 90
+            assert coords["scan_xyz"] == pytest.approx((*actual[:2], -40.869))
+            sess = rig.batch.blackboard.read("tooloffset_session")["cone_focus_session"]
+            assert sess.phase == "search"
+            assert sess.roi_center_uv == pytest.approx(uv, abs=0.6)
+            assert "failure_code" not in rig.events.status.data["tooloffset"]
+        else:
+            assert reply_func == 99
+            assert "scan_xyz" not in coords
+            assert rig.plc.diagnostic["reason_code"] == "CONEDEPTH-CONE-DETECT"
+            if uv is not None:
+                assert "锥尖靠近画面边缘，请调整 PLC 90 拍照位置" in rig.plc.diagnostic["what"]
+            assert rig.cam.restored is True
+    finally:
+        rig.clock.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("axis", "value", "error_code"),
+    [(0, 130.002, "CONEDEPTH-XY-GUARD"), (2, -42.001, "CONEDEPTH-Z-LIMIT")],
+)
+def test_e2e_cone_depth_scan_guard_replies_99(tmp_path, monkeypatch, axis, value, error_code):
+    original = ConeFocusScanSession.add_scan_sample
+
+    def corrupt_target(session, *args, **kwargs):
+        result = original(session, *args, **kwargs)
+        target = list(session.target_pose)
+        target[axis] = value
+        session.target_pose = tuple(target)
+        return result
+
+    monkeypatch.setattr(ConeFocusScanSession, "add_scan_sample", corrupt_target)
+    rig = _make_e2e_rig(tmp_path)
+    try:
+        reply_func, coords = rig.request(90)
+        assert reply_func == 99
+        assert "scan_xyz" not in coords
+        assert rig.plc.diagnostic["reason_code"] == error_code
+        assert rig.cam.restored is True
+    finally:
+        rig.clock.shutdown()
+
+
+def test_cone_focus_tracks_each_frame_and_reuses_last_center_on_miss(tmp_path, monkeypatch):
+    cfg = load_config("config/nest_clear.yaml")
+    assert cfg.tool_offset["cone_depth"]["track_search_px"] == 80
+    cfg.tool_offset["cone_depth"]["track_search_px"] = 30
+    ctx = SimpleNamespace(config=cfg, events=EventRecorder(tmp_path, run=True))
+    worker = ToolOffsetWorker()
+    # 第三帧有候选，但距第二帧更新后的中心超过配置半径。第四帧没有候选。
+    points = iter(((260.0, 250.0), (280.0, 250.0), (311.0, 250.0), None))
+    rois = []
+
+    def detect(image, *, roi):
+        rois.append(roi)
+        point = next(points)
+        return SimpleNamespace(focused=point is not None, point_uv=point)
+
+    detector = SimpleNamespace(config=SimpleNamespace(crop_half_px=190), detect=detect)
+    monkeypatch.setattr(worker, "_make_ref_tip_top_detector", lambda cfg: detector)
+    frames = [_synth_cone_roi_image(-18.0, -18.0, size=600, center=uv) for uv in
+              ((260.0, 250.0), (280.0, 250.0), (311.0, 250.0), (280.0, 250.0))]
+    payload = {
+        "context": ctx, "session": {"directory": "scan"}, "center_uv": (250.0, 250.0),
+        "z_actual": -18.0, "step_index": 1,
+    }
+    tracked = worker._execute_cone_focus_shot({**payload, "frames": frames[:2]})
+    assert tracked["roi_center_uv"] == (280.0, 250.0)
+    assert tracked["track_ok"] is True
+    assert [frame["roi_box"][0] for frame in tracked["metrics"]["per_frame"]] == [200, 220]
+    lost = worker._execute_cone_focus_shot({
+        **payload, "center_uv": tracked["roi_center_uv"], "frames": frames[2:], "step_index": 2,
+    })
+    assert lost["roi_center_uv"] == tracked["roi_center_uv"]
+    assert lost["track_ok"] is False
+    assert [frame["roi_box"][0] for frame in lost["metrics"]["per_frame"]] == [220, 220]
+    assert [roi[0] for roi in rois] == [30, 40, 60, 60]
+
+
+@pytest.mark.parametrize('unstable_final', [False, True])
+def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch, unstable_final):
+    from nest_clear.flow import tool_offset
+
+    writes = []
+    original_write_live = tool_offset.write_live
+
+    def track_live(root, name, image):
+        writes.append((root, name, image.shape))
+        return original_write_live(root, name, image)
+
+    monkeypatch.setattr(tool_offset, 'write_live', track_live)
     rig = _make_e2e_rig(tmp_path, z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), z_touch_true=-25.40, cone_enabled=True)
     try:
         tools_before = (rig.cal_dir / "tools.yaml").read_text(encoding="utf-8")
+        track_tip = rig.worker._track_cone_tip
+        misses = iter((True, True))
 
-        # 阶段 1：90 居中 + 粗扫 + 细扫 → 91
+        def miss_first_scan_point(*args, **kwargs):
+            return None if next(misses, False) else track_tip(*args, **kwargs)
+
+        monkeypatch.setattr(rig.worker, "_track_cone_tip", miss_first_scan_point)
+
+        # 阶段 1：90 识别后搜峰、中扫、细扫 → 91
+        rig.plc.jitter_on_arrival()
         reply_func, coords = rig.request(90, 1)
         assert reply_func == 90
-        # 首个 90 仅移 XY 居中，Z 不变
-        assert coords["scan_xyz"][2] == pytest.approx(-18.0)
-        rig.plc.actual = tuple(coords["scan_xyz"])
+        live_curve = live_image_file(rig.events.directory, 'tooloffset_cone_curve')
+        first_curve = cv2.imread(str(live_curve))
+        assert first_curve.shape == (600, 1600, 3)
+        assert coords["scan_xyz"] == (130.0, 70.0, -17.5)
+        focus = rig.batch.blackboard.read("tooloffset_session")["cone_focus_session"]
+        initial_roi = focus.roi_center_uv
+        rig.plc.actual = (130.02, 70.0, coords["scan_xyz"][2])
 
         for _ in range(80):
             reply_func, coords = rig.request(90, 1)
             if reply_func == 91:
                 break
             assert reply_func == 90
+            assert coords["scan_xyz"][:2] == (130.0, 70.0)
+            assert -42.0 <= coords["scan_xyz"][2] <= 0.0
             rig.plc.actual = tuple(coords["scan_xyz"])
         assert reply_func == 91
         assert rig.cam.restored is True
+        sdir = next((rig.events.run_directory / "conedepth").iterdir())
+        focus = json.loads((sdir / "focus_fit.json").read_text(encoding="utf-8"))
+        focus_writes = 1 + focus["search_count"] + focus["medium_count"] + focus["fine_count"]
+        assert len(writes) == focus_writes
+        assert cv2.imread(str(sdir / "focus_curve.png")).shape == (600, 1600, 3)
 
         # 阶段 2：100+40905=1 测姿（含 Z-2 探测）+ XY 对准 + Z 逼近 → 111
         rig.plc.actual = (130.0, 70.0, -21.5)  # 初始间隙 3.9mm，满足测姿 Z-2 后仍 > 1.0mm
         for _ in range(60):
+            rig.plc.jitter_on_arrival()
             reply_func, coords = rig.request(100, 1)
+            arrival = rig.batch.blackboard.read("tooloffset_session")["arrivals"][-1]
+            assert arrival["actual"] == pytest.approx(rig.plc.actual)
+            assert arrival["sample_count"] >= 9
             if reply_func == 111:
                 break
             assert reply_func == 100
             rig.plc.actual = tuple(coords["calibration1_xyz"])
         assert reply_func == 111
+        assert cv2.imread(str(sdir / "approach_fit.png")).shape == (600, 1600, 3)
+        assert not np.array_equal(cv2.imread(str(live_curve)), first_curve)
 
         # 阶段 3：130 核对 → 130
+        rig.plc.jitter_on_arrival()
+        if unstable_final:
+            from itertools import cycle
+            x, y, z = rig.plc.actual
+            rig.plc.transient = cycle(((x, y, z - .06), (x, y, z + .06)))
         reply_func, _ = rig.request(130, 1)
-        assert reply_func == 130
+        assert reply_func == (99 if unstable_final else 130)
         assert rig.batch.blackboard.read("mode") == Mode.IDLE
 
         # 验证结果文件完整且生产文件未被修改
         assert (rig.cal_dir / "tools.yaml").read_text(encoding="utf-8") == tools_before
         assert not (rig.cal_dir / "tool_offset.yaml").exists()
+        if unstable_final:
+            assert not (sdir / "result.json").exists()
+            assert rig.plc.diagnostic["reason_code"] == "TOOLOFFSET-SETTLE"
+            return
 
         conedepth_dirs = list((rig.events.run_directory / "conedepth").iterdir())
         assert len(conedepth_dirs) == 1
         sdir = conedepth_dirs[0]
-        assert (sdir / "focus_curve.csv").is_file()
+        with (sdir / "focus_curve.csv").open(encoding="utf-8", newline="") as stream:
+            curve = list(csv.DictReader(stream))
+        assert {row["pass"] for row in curve} == {"search", "medium", "fine"}
+        assert curve[0]["track_ok"] == "false"
+        assert (float(curve[0]["roi_u"]), float(curve[0]["roi_v"])) == initial_roi
+        assert {row["track_ok"] for row in curve[1:]} == {"true"}
+        assert len({row["roi_u"] for row in curve}) > 1
+        assert all(float(row["roi_v"]) == pytest.approx(220.0, abs=1.0) for row in curve)
         assert (sdir / "focus_fit.json").is_file()
         assert (sdir / "approach.json").is_file()
         assert (sdir / "result.json").is_file()
@@ -550,11 +713,18 @@ def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path):
         result = json.loads((sdir / "result.json").read_text(encoding="utf-8"))
         assert result["tool"] == 1
         assert result["production_written"] is False
+        assert result["plc_final_xyz_mm"] == pytest.approx(rig.plc.actual)
         assert abs(result["z_cone_cam_mm"] - (-18.35)) <= 0.03
         assert abs(result["z_touch_mm"] - (-25.40)) <= 0.01
         assert len(result["stops"]) == 3
+        assert len(writes) == focus_writes + len(result["stops"])
+        assert all(call == (rig.events.directory, 'tooloffset_cone_curve', (600, 1600, 3)) for call in writes)
         assert result["summary"]["available"] is True
         assert len(result["summary"]["points"]) == 5
+
+        # 下一次 90 立即清空上一会话的逼近外推。
+        assert rig.request(90, 1)[0] == 90
+        assert np.array_equal(cv2.imread(str(live_curve))[:, 806:], first_curve[:, 806:])
     finally:
         rig.clock.shutdown()
 
@@ -577,43 +747,34 @@ def test_e2e_cone_depth_90_peak_at_boundary_fails_99(tmp_path):
         sdir = next((rig.events.run_directory / "conedepth").iterdir())
         assert (sdir / "focus_curve.csv").is_file()
         assert (sdir / "focus_fit.json").is_file()
+        assert cv2.imread(str(sdir / "focus_curve.png")).shape == (600, 1600, 3)
         assert (sdir / "session_record.json").is_file()
     finally:
         rig.clock.shutdown()
 
 
-def test_e2e_cone_depth_100_errors_reply_131(tmp_path):
-    # 未识别工具尖/标定尖 → 131
-    rig = _make_e2e_rig(tmp_path / "detect", z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), cone_enabled=True, fail_detect_tool=True)
+@pytest.mark.parametrize("failure", ["detect", "z_limit", "unstable"])
+def test_e2e_cone_depth_100_errors_reply_131(tmp_path, failure):
+    from itertools import cycle
+
+    rig = _make_e2e_rig(tmp_path, fail_detect_tool=failure == "detect")
     try:
         rf, coords = rig.request(90, 1)
-        rig.plc.actual = tuple(coords["scan_xyz"])
         while rf == 90:
+            rig.plc.actual = tuple(coords["scan_xyz"])
             rf, coords = rig.request(90, 1)
-            if rf == 90:
-                rig.plc.actual = tuple(coords["scan_xyz"])
         assert rf == 91
-        rig.plc.actual = (130.0, 70.0, -23.0)
-        rf, _ = rig.request(100, 1)
-        assert rf == 131
+        rig.plc.actual = (130.0, 70.0, -43.0 if failure == "z_limit" else -23.0)
+        if failure == "unstable":
+            x, y, z = rig.plc.actual
+            rig.plc.transient = cycle(((x, y, z - .06), (x, y, z + .06)))
+        rf, coords = rig.request(100, 1)
+        assert (rf, coords) == (131, {"pc_tool_id": 1})
+        if failure == "unstable":
+            assert rig.plc.diagnostic["reason_code"] == "TOOLOFFSET-SETTLE"
+            assert not list(rig.events.run_directory.rglob("approach.json"))
     finally:
         rig.clock.shutdown()
-
-    # Z 越界 [-42, 0] → 131
-    rig2 = _make_e2e_rig(tmp_path / "zlimit", z_peak_mm=-18.35, start_xyz=(130.0, 70.0, -18.0), cone_enabled=True)
-    try:
-        rf, coords = rig2.request(90, 1)
-        rig2.plc.actual = tuple(coords["scan_xyz"])
-        while rf == 90:
-            rf, coords = rig2.request(90, 1)
-            if rf == 90:
-                rig2.plc.actual = tuple(coords["scan_xyz"])
-        assert rf == 91
-        rig2.plc.actual = (130.0, 70.0, -43.0)
-        rf, _ = rig2.request(100, 1)
-        assert rf == 131
-    finally:
-        rig2.clock.shutdown()
 
 
 def test_mode_off_keeps_normal_triangulate_phase(tmp_path):
@@ -623,6 +784,35 @@ def test_mode_off_keeps_normal_triangulate_phase(tmp_path):
         state = rig.events.status.data["tooloffset"]
         assert state.get("cone_depth_mode") is False
         assert state.get("phase") != "cone_focus"
+        assert not live_image_file(rig.events.directory, 'tooloffset_cone_curve').exists()
+    finally:
+        rig.clock.shutdown()
+
+
+def test_cone_plot_error_does_not_change_90_reply(tmp_path, monkeypatch, caplog):
+    from nest_clear.flow import tool_offset
+
+    def fail_plot(*args, **kwargs):
+        raise RuntimeError('test render failure')
+
+    monkeypatch.setattr(tool_offset, 'render_cone_depth_plot', fail_plot)
+    rig = _make_e2e_rig(tmp_path, cone_enabled=True)
+    try:
+        reply, coords = rig.request(90, 1)
+        assert reply == 90 and 'scan_xyz' in coords
+        assert '生成标定尖下针曲线图失败' in caplog.text
+    finally:
+        rig.clock.shutdown()
+
+
+def test_cone_curve_saved_when_scan_interrupted(tmp_path):
+    rig = _make_e2e_rig(tmp_path, cone_enabled=True)
+    try:
+        assert rig.request(90, 1)[0] == 90
+        rig.events.abort_tooloffset('会话中断')
+        assert rig.cam.restored is True
+        sdir = next((rig.events.run_directory / 'conedepth').iterdir())
+        assert cv2.imread(str(sdir / 'focus_curve.png')).shape == (600, 1600, 3)
     finally:
         rig.clock.shutdown()
 

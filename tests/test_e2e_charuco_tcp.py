@@ -37,7 +37,7 @@ def running(tmp_path, monkeypatch, request):
         shutil.copytree(ROOT / 'config/calibration/examples', calibration_dir)
         path = calibration_dir / 'camera.yaml'
         cfg = load_config(ROOT / 'config/nest_clear.yaml')
-        camcal_cfg = {**cfg.camera_calibration, 'start_xyz': [0., 0., 110.]}
+        camcal_cfg = {**cfg.camera_calibration, 'start_xyz': [0., 0., 110.], 'travel': ((-500., 500.),)*3}
         if getattr(request, 'param', None) == 'large_glare':
             # 让大亮斑进入角点覆盖检查，而非先触发整体过曝。
             camcal_cfg['max_saturated_fraction'] = .5

@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-from nest_clear.comm import PLCClient
+from nest_clear.comm import PLCClient, read_stable_position
 from nest_clear.camcal import CameraCalibConfig
 from nest_clear.camcal.session import _board
 
@@ -83,8 +83,11 @@ class SimulatedCharucoCamera:
         return self.scene.size
 
     def snapshot(self):
+        xyz = getattr(self.plc, 'physical_xyz', None)
+        if xyz is None:
+            xyz, settle = read_stable_position(self.io)
+            if not settle.stable:
+                raise TimeoutError('模拟相机等待 PLC 实时坐标稳定超时')
         self.frames += 1
-        feedback = self.io.read_real32_block(self.plc.contract['actual_x'].address, 3)
-        xyz = getattr(self.plc, 'physical_xyz', feedback)
         glare = ((2012, 1518), self.glare_axes) if self.frames in self.glare_frames else None
         return self.scene.render(xyz, glare=glare, overexposed=self.frames in self.overexposed_frames)

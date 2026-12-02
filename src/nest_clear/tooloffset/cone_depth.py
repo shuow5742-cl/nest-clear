@@ -1,8 +1,10 @@
-"""标定尖下针标定核心算法：锥尖 ROI 清晰度（Tenengrad + ERF）、双曲线/高斯峰拟合、Z 逼近三点外推接触 Z 与 160 平面汇总。"""
+"""标定尖下针标定核心算法：锥尖 ROI 清晰度（Tenengrad + ERF）、Tenengrad 峰拟合、Z 逼近三点外推接触 Z 与 160 平面汇总。"""
 from __future__ import annotations
 
+from collections.abc import Iterator
 import csv
 from dataclasses import dataclass
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -13,30 +15,42 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.special import erfinv
 
-from nest_clear.depthcal.focus import fit_peak as depthcal_fit_peak
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.alignment import evaluate_collision_gap, view_gap_mm
-from nest_clear.vision.geometry import pixel_to_module
 
 # ERF 10%–90% 宽度与高斯模糊标准差 sigma 的换算系数：2 * sqrt(2) * erfinv(0.8)
 ERF_10_90_FACTOR = float(2.0 * math.sqrt(2.0) * erfinv(0.8))
 
-OUT_OF_RANGE_MSG = "锥尖最清晰位置超出 Z 范围 −42~0，此方法不可行"
+OUT_OF_RANGE_MSG = "清晰度峰在 Z 范围外"
 
 
 @dataclass(frozen=True)
 class ConeDepthConfig:
     z_min_mm: float = -42.0
     z_max_mm: float = 0.0
-    coarse_half_range_mm: float = 3.0
-    coarse_step_mm: float = 0.2
-    fine_half_range_mm: float = 0.5
+    coarse_half_range_mm: float = 3.0  # T129 起废弃
+    coarse_step_mm: float = 0.2  # T129 起废弃
+    search_step_mm: float = 0.5
+    search_after_peak_steps: int = 3
+    search_drop_ratio: float = 0.10
+    medium_half_range_mm: float = 1.5
+    medium_step_mm: float = 0.1
+    fine_half_range_mm: float = 0.6
+    fine_expand_half_range_mm: float = 1.5
     fine_step_mm: float = 0.05
-    frames_per_step: int = 3
+    fine_min_drop_ratio: float = 0.03
+    fit_min_r2: float = 0.8
+    frames_per_step: int = 5
+    frame_cv_max: float = 0.02
+    max_scan_steps: int = 200
+    sat_max_fraction: float = 0.01
+    exposure_max_tries: int = 5
+    exposure_min_us: float = 500.0
     roi_radius_px: int = 60
+    track_search_px: int = 80
     saturation_level: int = 250
     boundary_margin_mm: float = 0.3
-    min_peak_valley_ratio: float = 1.15
+    min_peak_valley_ratio: float = 1.15  # T129 起废弃
     approach_max_step_mm: float = 0.5
     approach_fine_gap_mm: float = 1.0
     approach_fine_step_mm: float = 0.1
@@ -80,6 +94,10 @@ def extract_cone_roi(
     if x1 - x0 < 9 or y1 - y0 < 9:
         raise ValueError(f"锥尖 ROI 过小：center={center_uv}, radius={radius_px}, image=({w},{h})")
     return arr[y0:y1, x0:x1], (x0, y0, x1, y1)
+
+
+def cone_saturation_mask(roi: np.ndarray, level: int) -> np.ndarray:
+    return np.any(roi >= level, axis=2) if roi.ndim == 3 else roi >= level
 
 
 def _estimate_profile_erf_width(
@@ -154,12 +172,8 @@ def cone_roi_metrics(
 ) -> dict[str, Any]:
     """剔除饱和像素（>=saturation_level）后计算锥尖 ROI 的 Tenengrad 与 ERF 边缘宽度。"""
     roi, box = extract_cone_roi(image, center_uv, radius_px=radius_px)
-    if roi.ndim == 3:
-        sat_mask = np.max(roi, axis=2) >= saturation_level
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    else:
-        sat_mask = roi >= saturation_level
-        gray = roi
+    sat_mask = cone_saturation_mask(roi, saturation_level)
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
     sat_frac = float(np.mean(sat_mask))
     gray_f = gray.astype(np.float64)
 
@@ -238,7 +252,7 @@ def cone_roi_metrics(
 
 def measure_cone_focus_frames(
     frames: Sequence[np.ndarray],
-    center_uv: tuple[float, float],
+    centers_uv: Sequence[tuple[float, float]],
     *,
     radius_px: int = 60,
     saturation_level: int = 250,
@@ -246,7 +260,7 @@ def measure_cone_focus_frames(
     """对同一 Z 位置多帧分别计算指标，取中位数汇总。"""
     per_frame = [
         cone_roi_metrics(frame, center_uv, radius_px=radius_px, saturation_level=saturation_level)
-        for frame in frames
+        for frame, center_uv in zip(frames, centers_uv, strict=True)
     ]
     ten_vals = [f["tenengrad"] for f in per_frame if f["tenengrad"] is not None]
     erf_vals = [f["erf_width_px"] for f in per_frame if f["erf_width_px"] is not None]
@@ -255,13 +269,14 @@ def measure_cone_focus_frames(
     erf_s_med = (1.0 / erf_w_med) if (erf_w_med is not None and erf_w_med > 0) else None
     return {
         "tenengrad": ten_med,
+        "frame_cv": float(np.std(ten_vals) / np.mean(ten_vals)) if ten_vals and np.mean(ten_vals) > 0 else None,
         "erf_width_px": erf_w_med,
         "erf_sharpness": erf_s_med,
         "valid_profiles": int(np.median([f["valid_profiles"] for f in per_frame])) if per_frame else 0,
         "saturated_fraction": float(np.mean([f["saturated_fraction"] for f in per_frame])) if per_frame else 0.0,
         "roi_mean": float(np.median([f["roi_mean"] for f in per_frame])) if per_frame else 0.0,
         "roi_p99": float(np.median([f["roi_p99"] for f in per_frame])) if per_frame else 0.0,
-        "roi_box": per_frame[0]["roi_box"] if per_frame else None,
+        "roi_box": per_frame[len(per_frame) // 2]["roi_box"] if per_frame else None,
         "frame_count": len(per_frame),
         "per_frame": per_frame,
     }
@@ -331,211 +346,240 @@ def fit_hyperbola_width(z: Sequence[float], widths: Sequence[float]) -> dict[str
     }
 
 
-def _safe_depthcal_fit(rows: list[dict], metric: str, where: str) -> tuple[dict | None, str | None]:
-    """复用 depthcal.focus.fit_peak 做高斯峰拟合；失败时返回 (None, reason)。"""
-    valid = [r for r in rows if r.get(metric) is not None and math.isfinite(float(r[metric])) and float(r[metric]) > 0.0]
-    if len(valid) < 3:
-        return None, f"{metric} 有效点数不足（{len(valid)} < 3）"
-    try:
-        fit = depthcal_fit_peak(valid, metric, "gauss", where)
-    except GuardError as exc:
-        return None, exc.what
-    return fit, None
-
-
-def fit_cone_focus_curve(
-    rows: Sequence[dict],
-    *,
-    z_min: float = -42.0,
-    z_max: float = 0.0,
-    boundary_margin_mm: float = 0.3,
-    min_peak_valley_ratio: float = 1.15,
-    where: str = "标定尖清晰度 Z 扫描",
-) -> dict[str, Any]:
-    """同时拟合 ERF（双曲线为主，高斯对照）与 Tenengrad（高斯），校验峰位边界与峰谷比。"""
-    ordered = sorted(rows, key=lambda r: float(r["z_actual"]))
-    z_all = [float(r["z_actual"]) for r in ordered]
-
-    # --- ERF ---
-    erf_rows = [r for r in ordered if r.get("erf_width_px") is not None and r.get("erf_sharpness") is not None]
-    erf_z = [float(r["z_actual"]) for r in erf_rows]
-    erf_w = [float(r["erf_width_px"]) for r in erf_rows]
-    erf_s = [float(r["erf_sharpness"]) for r in erf_rows]
-    erf_pv = (max(erf_s) / min(erf_s)) if (len(erf_s) >= 2 and min(erf_s) > 0) else 0.0
-    erf_raw_peak_idx = int(np.argmax(erf_s)) if erf_s else -1
-    erf_raw_at_boundary = (len(erf_s) < 3) or (erf_raw_peak_idx in (0, len(erf_s) - 1))
-    erf_hyp = fit_hyperbola_width(erf_z, erf_w) if len(erf_rows) >= 3 else None
-    erf_gauss, erf_gauss_err = _safe_depthcal_fit(erf_rows, "erf_sharpness", where + "（ERF）")
-    erf_z_peak = (
-        erf_hyp["z_peak"] if erf_hyp is not None
-        else (erf_gauss["z_peak"] if erf_gauss is not None else None)
-    )
-    erf_method = "hyperbola" if erf_hyp is not None else ("gauss" if erf_gauss is not None else None)
-
-    # --- Tenengrad ---
-    ten_rows = [r for r in ordered if r.get("tenengrad") is not None and float(r["tenengrad"]) > 0.0]
-    ten_vals = [float(r["tenengrad"]) for r in ten_rows]
-    ten_pv = (max(ten_vals) / min(ten_vals)) if (len(ten_vals) >= 2 and min(ten_vals) > 0) else 0.0
-    ten_gauss, ten_gauss_err = _safe_depthcal_fit(ten_rows, "tenengrad", where + "（Tenengrad）")
-    ten_z_peak = ten_gauss["z_peak"] if ten_gauss is not None else None
-
-    # 计算 Tenengrad 高斯残差（若可用）
-    ten_r2 = ten_gauss.get("r2") if isinstance(ten_gauss, dict) else None
-    erf_r2 = (erf_hyp.get("r2") if erf_hyp is not None else (erf_gauss.get("r2") if isinstance(erf_gauss, dict) else None))
-    erf_res = erf_hyp.get("residual_rms_px") if erf_hyp is not None else None
-
-    # 判定规则（以 ERF 为主，若 ERF 无有效剖面则回退检查 Tenengrad 但仍记明）
-    primary_metric = "erf" if erf_z_peak is not None else ("tenengrad" if ten_z_peak is not None else "erf")
-    primary_z = erf_z_peak if primary_metric == "erf" else ten_z_peak
-    primary_pv = erf_pv if primary_metric == "erf" else ten_pv
-    primary_at_boundary = erf_raw_at_boundary if primary_metric == "erf" else (
-        len(ten_vals) < 3 or int(np.argmax(ten_vals)) in (0, len(ten_vals) - 1)
-    )
-
-    fail_reasons: list[str] = []
-    if primary_z is None or primary_at_boundary:
-        fail_reasons.append("清晰度峰位于扫描边界或拟合失败")
-    else:
-        if primary_z < z_min + boundary_margin_mm:
-            fail_reasons.append(f"峰位 Z={primary_z:.4f} mm 距下边界 {z_min:g} mm 不足 {boundary_margin_mm:g} mm")
-        if primary_z > z_max - boundary_margin_mm:
-            fail_reasons.append(f"峰位 Z={primary_z:.4f} mm 距上边界 {z_max:g} mm 不足 {boundary_margin_mm:g} mm")
-    if primary_pv < min_peak_valley_ratio:
-        fail_reasons.append(f"曲线无明显峰（峰谷比 {primary_pv:.3f} < {min_peak_valley_ratio:g}）")
-
-    ok = not fail_reasons
-    reason = "" if ok else f"{OUT_OF_RANGE_MSG}（{'；'.join(fail_reasons)}）"
-
+def fit_tenengrad_peak(rows: Sequence[dict]) -> dict | None:
+    """在局部窗口拟合二次曲线，使用实际 Z 并中心化、缩放以改善条件数。"""
+    z = np.array([row["z_actual"] for row in rows], dtype=float)
+    y = np.array([row["tenengrad"] for row in rows], dtype=float)
+    if len(np.unique(z)) < 4 or not np.all(np.isfinite(z)) or not np.all(np.isfinite(y)) or np.ptp(y) <= 0:
+        return None
+    center = float((z.min() + z.max()) / 2)
+    scale = float(np.ptp(z) / 2)
+    x = (z - center) / scale
+    design = np.column_stack((np.ones_like(x), x, x * x))
+    coeff, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
+    c, b, a = coeff
+    if rank != 3 or a >= 0:
+        return None
+    vertex = -b / (2 * a)
+    if not -1 < vertex < 1:
+        return None
+    rss = float(np.sum((y - design @ coeff) ** 2))
+    # 残差方差 × (XᵀX)⁻¹，再对顶点 -b/(2a) 做一阶误差传播（1σ）。
+    inverse = np.linalg.pinv(design)
+    cov = (rss / (len(z) - 3)) * (inverse @ inverse.T)
+    gradient = np.array([0.0, -1 / (2 * a), -vertex / a]) * scale
+    variance = float(gradient @ cov @ gradient)
+    if not math.isfinite(variance):
+        return None
+    sigma = math.sqrt(max(0.0, variance))
     return {
-        "ok": ok,
-        "reason": reason,
-        "primary_metric": primary_metric,
-        "z_cone_cam": float(primary_z) if (ok and primary_z is not None) else None,
-        "z_range_mm": [float(z_min), float(z_max)],
-        "boundary_margin_mm": float(boundary_margin_mm),
-        "min_peak_valley_ratio": float(min_peak_valley_ratio),
-        "scan_z_bounds_mm": [min(z_all), max(z_all)] if z_all else None,
-        "sample_count": len(ordered),
-        "erf": {
-            "z_peak": erf_z_peak,
-            "method": erf_method,
-            "peak_valley_ratio": float(erf_pv),
-            "at_boundary": bool(erf_raw_at_boundary),
-            "residual_rms_px": erf_res,
-            "r2": erf_r2,
-            "hyperbola": erf_hyp,
-            "gauss": erf_gauss,
-            "gauss_error": erf_gauss_err,
-        },
-        "tenengrad": {
-            "z_peak": ten_z_peak,
-            "method": "gauss" if ten_gauss is not None else None,
-            "peak_valley_ratio": float(ten_pv),
-            "r2": ten_r2,
-            "gauss": ten_gauss,
-            "gauss_error": ten_gauss_err,
-        },
-        "erf_minus_tenengrad_mm": (
-            float(erf_z_peak - ten_z_peak)
-            if (erf_z_peak is not None and ten_z_peak is not None)
-            else None
-        ),
+        "method": "quadratic",
+        "z_peak": float(center + scale * vertex),
+        "peak_value": float(c + b * vertex + a * vertex**2),
+        "r2": float(1.0 - rss / np.sum((y - np.mean(y)) ** 2)),
+        "z_uncertainty_mm": sigma,
+        "uncertainty_method": "residual_covariance_delta_method_1sigma",
+        "coefficients": coeff.tolist(),
+        "z_center_mm": center,
+        "z_scale_mm": scale,
+        "scan_z_bounds_mm": [float(z.min()), float(z.max())],
     }
 
 
-def _build_z_grid(z_center: float, half_range: float, step: float, z_min: float, z_max: float) -> list[float]:
-    """在 [z_min, z_max] 内以 z_center 为中心生成单向递减的 Z 扫描序列。"""
-    lo = max(float(z_min), float(z_center) - float(half_range))
-    hi = min(float(z_max), float(z_center) + float(half_range))
-    if hi <= lo + 1e-9:
-        return [round(lo, 6)]
-    count = int(math.floor((hi - lo) / step + 1e-9))
-    pts = [round(hi - i * step, 6) for i in range(count + 1)]
-    if pts[-1] - lo > 1e-4:
-        pts.append(round(lo, 6))
-    return pts
+def fit_cone_focus_curve(rows: Sequence[dict], *, config: ConeDepthConfig, scan_rows: Sequence[dict]) -> dict:
+    """细扫 Tenengrad 决定峰位；ERF 双曲线仅供参考。"""
+    ordered = sorted(rows, key=lambda row: row["z_actual"])
+    ten = fit_tenengrad_peak(ordered)
+    erf_rows = [row for row in ordered if row.get("erf_width_px") is not None]
+    erf = fit_hyperbola_width([row["z_actual"] for row in erf_rows], [row["erf_width_px"] for row in erf_rows])
+    cv = [row["frame_cv"] for row in scan_rows]
+    cv_median = float(np.median(cv)) if cv and all(v is not None and math.isfinite(v) for v in cv) else None
+    failure_reasons = []
+    if cv_median is None:
+        failure_reasons.append("画面不稳定：缺少有效的多帧 Tenengrad 重复性数据")
+    elif cv_median > config.frame_cv_max:
+        failure_reasons.append(f"画面不稳定：Tenengrad 帧间 CV 中位数 {cv_median:.2%} > {config.frame_cv_max:.2%}")
+
+    drop_ok = False
+    if ten is None:
+        failure_reasons.append("Tenengrad 细扫未拟合出区间内的峰")
+    else:
+        peak = ten["z_peak"]
+        limit = (1 - config.fine_min_drop_ratio) * ten["peak_value"]
+        endpoints = (ordered[0]["tenengrad"], ordered[-1]["tenengrad"])
+        drop_ok = bool(max(endpoints) <= limit)
+        if not drop_ok:
+            failure_reasons.append(f"Tenengrad 细扫两端未各下降 {config.fine_min_drop_ratio:.1%}（端点 {endpoints[0]:.4g}/{endpoints[1]:.4g}，上限 {limit:.4g}）")
+        if ten["r2"] < config.fit_min_r2:
+            failure_reasons.append(f"Tenengrad 拟合 R²={ten['r2']:.3f} < {config.fit_min_r2:g}")
+        if min(peak - config.z_min_mm, config.z_max_mm - peak) < config.boundary_margin_mm:
+            failure_reasons.append(f"峰位 Z={peak:.4f} mm 距 Z 边界不足 {config.boundary_margin_mm:g} mm")
+
+    ok = not failure_reasons
+    return {
+        "ok": ok,
+        "reason": "；".join(failure_reasons),
+        "primary_metric": "tenengrad",
+        "z_cone_cam": ten["z_peak"] if ok else None,
+        "z_uncertainty_mm": ten["z_uncertainty_mm"] if ten else None,
+        "endpoint_drop_ok": drop_ok,
+        "frame_cv_median": cv_median,
+        "tenengrad": ten,
+        "erf": {"usage": "仅参考", "z_peak": erf["z_peak"] if erf else None, "hyperbola": erf},
+    }
+
+
+def _build_z_grid(z_center: float, half_range: float, step: float, z_min: float, z_max: float) -> Iterator[float]:
+    """在允许范围内从高到低生成采样位置，包含两端。"""
+    lo = max(z_min, z_center - half_range)
+    hi = min(z_max, z_center + half_range)
+    index = 0
+    while hi - index * step > lo + 1e-7:
+        yield hi - index * step
+        index += 1
+    yield lo
+
+
+def _plc_z_bound(z: float, toward: float) -> float:
+    """取 PLC REAL32 可表示且在范围内的端点。"""
+    encoded = np.float32(z)
+    if (float(encoded) - z) * toward < 0:
+        encoded = np.nextafter(encoded, np.float32(math.copysign(math.inf, toward)))
+    return float(encoded)
 
 
 class ConeFocusScanSession:
-    """90 标定尖清晰度 Z 扫描状态机：居中 → 粗扫 → 细扫 → 拟合。"""
+    """从首个 90 实测位置开始搜峰，再中扫与细扫。"""
 
-    def __init__(self, calibration, config: ConeDepthConfig | dict | None = None) -> None:
-        self.calibration = calibration
+    def __init__(self, config: ConeDepthConfig | dict | None = None) -> None:
         self.cfg = ConeDepthConfig.from_mapping(config)
-        self.phase: str = "center"  # center -> coarse -> fine -> done | failed
-        self.center_xy: tuple[float, float] | None = None
+        self.phase = "detect"
+        self.initial_xy: tuple[float, float] | None = None
         self.initial_z: float | None = None
         self.roi_center_uv: tuple[float, float] | None = None
-        self.image_size: tuple[int, int] | None = None
-        self.queue: list[float] = []
         self.target_pose: tuple[float, float, float] | None = None
-        self.coarse_rows: list[dict] = []
+        self.rows: list[dict] = []
+        self.search_rows: list[dict] = []
+        self.medium_rows: list[dict] = []
         self.fine_rows: list[dict] = []
-        self.coarse_fit: dict | None = None
+        self.search_direction: int | None = None
+        self.medium_fit: dict | None = None
         self.fine_fit: dict | None = None
+        self.fine_expanded = False
+        self.fine_center: float | None = None
+        self.scan_targets: Iterator[float] = iter(())
+        self.z_min = _plc_z_bound(self.cfg.z_min_mm, 1)
+        self.z_max = _plc_z_bound(self.cfg.z_max_mm, -1)
+        self.exposure_tries = 0
+        self.exposure_us: float | None = None
+        self.saturated_fraction: float | None = None
+        self.exposure_warning: str | None = None
         self.z_cone_cam: float | None = None
         self.failure: str | None = None
 
-    def plan_center_move(
-        self,
-        actual_xyz: tuple[float, float, float],
-        tip_uv: tuple[float, float],
-        image_size: tuple[int, int],
-    ) -> tuple[float, float, float]:
-        """根据首个 90 识别到的锥尖像素，计算将锥尖移至画面中心的 XY（Z 不变）。"""
-        w, h = int(image_size[0]), int(image_size[1])
-        self.image_size = (w, h)
-        cu, cv = (w - 1) / 2.0, (h - 1) / 2.0
-        tip_xy = pixel_to_module(float(tip_uv[0]), float(tip_uv[1]), actual_xyz, self.calibration)[:2]
-        center_xy = pixel_to_module(cu, cv, actual_xyz, self.calibration)[:2]
-        next_x = float(actual_xyz[0] + (tip_xy[0] - center_xy[0]))
-        next_y = float(actual_xyz[1] + (tip_xy[1] - center_xy[1]))
-        z0 = float(actual_xyz[2])
-        self.center_xy = (next_x, next_y)
-        self.initial_z = z0
-        self.roi_center_uv = (cu, cv)
-        self.target_pose = (next_x, next_y, z0)
-        self.phase = "center_verify"
-        return self.target_pose
-
-    def start_coarse_after_center(
-        self,
-        actual_xyz: tuple[float, float, float],
-        refined_tip_uv: tuple[float, float] | None = None,
-    ) -> tuple[float, float, float]:
-        """居中到位后锁定 ROI 中心，生成粗扫 Z 队列并返回首个粗扫目标位姿。"""
-        if refined_tip_uv is not None:
-            self.roi_center_uv = (float(refined_tip_uv[0]), float(refined_tip_uv[1]))
-        self.center_xy = (float(actual_xyz[0]), float(actual_xyz[1]))
+    def start_search(self, actual_xyz, tip_uv, image_size):
+        """锁定首个 90 停稳的 XY，并在该位置采搜索基准点。"""
+        w, h = image_size
+        u, v = map(float, tip_uv)
+        margin = self.cfg.roi_radius_px + 40
+        if not (margin <= u <= w - 1 - margin and margin <= v <= h - 1 - margin):
+            raise GuardError(
+                "CONEDEPTH-CONE-DETECT",
+                "锥尖靠近画面边缘，请调整 PLC 90 拍照位置",
+                "90 标定锥尖识别",
+                f"请让锥尖距画面边缘至少 {margin} px。",
+            )
+        self.roi_center_uv = (u, v)
+        self.initial_xy = tuple(actual_xyz[:2])
         self.initial_z = float(actual_xyz[2])
-        self.queue = _build_z_grid(
-            self.initial_z,
-            self.cfg.coarse_half_range_mm,
-            self.cfg.coarse_step_mm,
-            self.cfg.z_min_mm,
-            self.cfg.z_max_mm,
-        )
-        self.phase = "coarse"
-        nxt_z = self.queue.pop(0)
-        self.target_pose = (self.center_xy[0], self.center_xy[1], nxt_z)
-        return self.target_pose
+        self.phase = "search"
+
+    def _fail(self, reason: str) -> str:
+        self.failure = reason
+        self.phase = "failed"
+        self.target_pose = None
+        return "failed"
+
+    def _move(self, z: float) -> str:
+        if len(self.rows) >= self.cfg.max_scan_steps:
+            return self._fail(f"清晰度扫描已达到最大步数 {self.cfg.max_scan_steps}")
+        self.target_pose = (*self.initial_xy, z)
+        return "move"
+
+    def _next_search(self) -> str:
+        cfg = self.cfg
+        start = self.search_rows[0]
+        lo, hi = self.z_min, self.z_max
+        bounds = {-1: lo, 1: hi}
+        if self.search_direction is None:
+            # 正反各探两步，边界较近时合并重复目标。
+            for direction in (1, -1):
+                for steps in (1, 2):
+                    z = min(hi, max(lo, self.initial_z + direction * steps * cfg.search_step_mm))
+                    if not any(abs(row["z_cmd"] - z) < 1e-7 for row in self.search_rows):
+                        return self._move(z)
+
+            def rise(direction):
+                side = [row for row in self.search_rows if direction * (row["z_actual"] - start["z_actual"]) > 1e-7]
+                if not side:
+                    return -math.inf
+                return max((row["tenengrad"] - start["tenengrad"]) /
+                           abs(row["z_actual"] - start["z_actual"]) for row in side)
+
+            rises = {direction: rise(direction) for direction in (1, -1)}
+            if max(rises.values()) > 0:
+                self.search_direction = max(rises, key=rises.get)
+            else:
+                # 起点已经在峰附近时，选可取得足够峰后点的一侧。
+                self.search_direction = max(bounds, key=lambda direction: direction * (bounds[direction] - self.initial_z))
+
+        peak_score = max(row["tenengrad"] for row in self.search_rows)
+        peak_zs = [row["z_actual"] for row in self.search_rows if row["tenengrad"] == peak_score]
+        limit = (1 - cfg.search_drop_ratio) * peak_score
+        # 先检查上升方向的峰后点，再检查峰前侧降幅。补扫发现新高点时重新夹峰。
+        for direction in (self.search_direction, -self.search_direction):
+            peak_edge = max(direction * z for z in peak_zs)
+            tail = [row for row in self.search_rows if direction * row["z_actual"] > peak_edge]
+            required = cfg.search_after_peak_steps if direction == self.search_direction else 1
+            if (len(tail) >= required
+                    and all(row["tenengrad"] < peak_score for row in tail)
+                    and min(row["tenengrad"] for row in tail) <= limit):
+                continue
+            edge = max((row["z_cmd"] for row in self.search_rows), key=lambda z: direction * z)
+            if abs(edge - bounds[direction]) < 1e-7:
+                label = "往上" if direction == 1 else "往下"
+                bound = cfg.z_max_mm if direction == 1 else cfg.z_min_mm
+                return self._fail(f"{OUT_OF_RANGE_MSG}（{label}），到达 {bound:g} mm 仍未夹住 Tenengrad 峰")
+            next_z = min(hi, max(lo, edge + direction * cfg.search_step_mm))
+            return self._move(next_z)
+        self.phase = "medium"
+        center = (min(peak_zs) + max(peak_zs)) / 2
+        self.scan_targets = _build_z_grid(center, cfg.medium_half_range_mm, cfg.medium_step_mm, lo, hi)
+        return self._move(next(self.scan_targets))
 
     def add_scan_sample(
         self,
         actual_xyz: tuple[float, float, float],
         metrics: dict[str, Any],
         *,
+        roi_center_uv: tuple[float, float],
+        track_ok: bool,
         raw_paths: Sequence[str | None] = (),
         overlay_path: str | None = None,
     ) -> str:
-        """记录一个粗扫或细扫 Z 点，返回 'move' / 'done' / 'failed'。"""
+        self.roi_center_uv = roi_center_uv
         row = {
             "pass": self.phase,
-            "z_cmd": float(self.target_pose[2]) if self.target_pose is not None else float(actual_xyz[2]),
+            "z_cmd": self.target_pose[2] if self.target_pose is not None else actual_xyz[2],
             "z_actual": float(actual_xyz[2]),
             "x_actual": float(actual_xyz[0]),
             "y_actual": float(actual_xyz[1]),
+            "roi_u": roi_center_uv[0],
+            "roi_v": roi_center_uv[1],
+            "track_ok": track_ok,
             "tenengrad": metrics.get("tenengrad"),
+            "frame_cv": metrics.get("frame_cv"),
+            "frame_count": metrics.get("frame_count"),
             "erf_width_px": metrics.get("erf_width_px"),
             "erf_sharpness": metrics.get("erf_sharpness"),
             "valid_profiles": metrics.get("valid_profiles", 0),
@@ -545,60 +589,52 @@ class ConeFocusScanSession:
             "raw_paths": list(raw_paths),
             "overlay_path": overlay_path,
         }
-        if self.phase == "coarse":
-            self.coarse_rows.append(row)
-        elif self.phase == "fine":
-            self.fine_rows.append(row)
-        else:
-            raise ValueError(f"非扫描阶段 {self.phase} 不能添加清晰度采样点")
+        phase_rows = {"search": self.search_rows, "medium": self.medium_rows, "fine": self.fine_rows}
+        phase_rows[self.phase].append(row)
+        self.rows.append(row)
+        score = row["tenengrad"]
+        if score is None or not math.isfinite(score) or score < 0:
+            return self._fail("Tenengrad 采样值无效")
+        if self.phase == "search":
+            return self._next_search()
+        z = next(self.scan_targets, None)
+        if z is not None:
+            return self._move(z)
 
-        if self.queue:
-            nxt_z = self.queue.pop(0)
-            self.target_pose = (self.center_xy[0], self.center_xy[1], nxt_z)
-            return "move"
-
-        if self.phase == "coarse":
-            self.coarse_fit = fit_cone_focus_curve(
-                self.coarse_rows,
-                z_min=self.cfg.z_min_mm,
-                z_max=self.cfg.z_max_mm,
-                boundary_margin_mm=self.cfg.boundary_margin_mm,
-                min_peak_valley_ratio=self.cfg.min_peak_valley_ratio,
-                where="标定尖清晰度粗扫",
-            )
-            if not self.coarse_fit["ok"]:
-                self.phase = "failed"
-                self.failure = self.coarse_fit["reason"]
-                self.target_pose = None
-                return "failed"
-            coarse_peak = float(self.coarse_fit["z_cone_cam"])
-            self.queue = _build_z_grid(
-                coarse_peak,
-                self.cfg.fine_half_range_mm,
-                self.cfg.fine_step_mm,
-                self.cfg.z_min_mm,
-                self.cfg.z_max_mm,
-            )
+        cfg = self.cfg
+        if self.phase == "medium":
+            raw_peak = max(self.medium_rows, key=lambda entry: entry["tenengrad"])["z_actual"]
+            # 只用峰顶附近的中扫点定位细扫窗口，避免较宽窗口的两翼拉偏顶点。
+            local = [entry for entry in self.medium_rows
+                     if abs(entry["z_actual"] - raw_peak) <= max(0.5, 2.1 * cfg.medium_step_mm)]
+            self.medium_fit = fit_tenengrad_peak(local)
+            self.fine_center = self.medium_fit["z_peak"] if self.medium_fit else raw_peak
             self.phase = "fine"
-            nxt_z = self.queue.pop(0)
-            self.target_pose = (self.center_xy[0], self.center_xy[1], nxt_z)
-            return "move"
+            self.scan_targets = _build_z_grid(self.fine_center, cfg.fine_half_range_mm, cfg.fine_step_mm,
+                                              self.z_min, self.z_max)
+            return self._move(next(self.scan_targets))
 
-        # fine 完成
-        self.fine_fit = fit_cone_focus_curve(
-            self.fine_rows,
-            z_min=self.cfg.z_min_mm,
-            z_max=self.cfg.z_max_mm,
-            boundary_margin_mm=self.cfg.boundary_margin_mm,
-            min_peak_valley_ratio=self.cfg.min_peak_valley_ratio,
-            where="标定尖清晰度细扫",
-        )
+        self.fine_fit = fit_cone_focus_curve(self.fine_rows, config=cfg, scan_rows=self.rows)
+        if not self.fine_fit["endpoint_drop_ok"] and not self.fine_expanded:
+            lo = min(row["z_cmd"] for row in self.fine_rows)
+            hi = max(row["z_cmd"] for row in self.fine_rows)
+            expanded_lo = max(self.z_min, self.fine_center - cfg.fine_expand_half_range_mm)
+            expanded_hi = min(self.z_max, self.fine_center + cfg.fine_expand_half_range_mm)
+            upper = _build_z_grid(self.fine_center, cfg.fine_expand_half_range_mm, cfg.fine_step_mm,
+                                  hi, expanded_hi)
+            lower = _build_z_grid(self.fine_center, cfg.fine_expand_half_range_mm, cfg.fine_step_mm,
+                                  expanded_lo, lo - cfg.fine_step_mm)
+            self.scan_targets = chain(
+                (z for z in upper if z > hi + 1e-7),
+                (z for z in lower if z < lo - 1e-7),
+            )
+            z = next(self.scan_targets, None)
+            if z is not None:
+                self.fine_expanded = True
+                return self._move(z)
         if not self.fine_fit["ok"]:
-            self.phase = "failed"
-            self.failure = self.fine_fit["reason"]
-            self.target_pose = None
-            return "failed"
-        self.z_cone_cam = float(self.fine_fit["z_cone_cam"])
+            return self._fail(self.fine_fit["reason"])
+        self.z_cone_cam = self.fine_fit["z_cone_cam"]
         self.phase = "done"
         self.target_pose = None
         return "done"
@@ -1051,19 +1087,23 @@ def compute_pick_z_summary(
 
 
 def write_cone_depth_curve_csv(directory: Path, rows: Sequence[dict]) -> Path:
-    """将全部粗扫/细扫清晰度曲线写入 focus_curve.csv。"""
+    """将搜峰、中扫和细扫清晰度曲线写入 focus_curve.csv。"""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "focus_curve.csv"
     fields = (
-        "pass", "z_cmd", "z_actual", "x_actual", "y_actual",
-        "tenengrad", "erf_width_px", "erf_sharpness",
+        "pass", "z_actual", "x_actual", "y_actual",
+        "tenengrad", "frame_cv", "frame_count", "erf_width_px", "erf_sharpness",
         "valid_profiles", "saturated_fraction", "roi_mean", "roi_p99",
+        "roi_u", "roi_v", "track_ok",
     )
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(fields)
         for row in rows:
-            writer.writerow(["" if row.get(k) is None else row[k] for k in fields])
+            writer.writerow([
+                str(row[k]).lower() if k == "track_ok" and row.get(k) is not None else row.get(k)
+                for k in fields
+            ])
     return path
 
 

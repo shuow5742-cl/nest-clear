@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class CameraCalibConfig:
+    travel: tuple[tuple[float, float], ...] = ((80.0, 180.0), (-10.0, 150.0), (-15.0, 0.0))
     solve_timeout_s: float = 60.0  # 异步 worker 应答时限
     start_xyz: tuple[float, float, float] | None = None
     cols: int = 21

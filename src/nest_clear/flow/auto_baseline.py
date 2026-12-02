@@ -408,8 +408,6 @@ class AutoBaseline(DeviceSampling):
         if res is None:
             return
         xyz = res.xyz
-        if self.session.search.initial is None:
-            self.session.search.set_initial(res.samples[0][1])
         window = [[round(t, 4), *p] for t, p in res.samples]
         self.arrival = {
             'status': 'timeout' if res.timed_out else 'ok',
@@ -420,6 +418,10 @@ class AutoBaseline(DeviceSampling):
         }
         task = self._blackboard.read('task_id')
         self.ctx.events.emit('auto_baseline_arrival', task_id=task, **self.arrival)
+        if not res.stable:
+            raise AutoBaselineFailed(f'PLC 实时坐标未稳定（{format_settle_diagnostic(res)}）')
+        if self.session.search.initial is None:
+            self.session.search.set_initial(xyz)
         self.session.search.check_position(xyz)
         if self.preparing:
             self.session.prepare_timings['arrival_s'] = res.wait_s
