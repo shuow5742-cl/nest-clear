@@ -1,7 +1,13 @@
 """工具偏移图像处理放在 worker 线程，不阻塞行为树时钟。"""
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, wait as wait_futures
 import inspect
+import logging
 import math
+import multiprocessing
+from multiprocessing import shared_memory
+import os
 from pathlib import Path
+import threading
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -11,9 +17,133 @@ from nest_clear.tooloffset.detection import detect
 from nest_clear.baseline.tip_display import HOLD_TEXT, TipDisplay, TipDisplayConfig, display_frames
 from nest_clear.record.live import write_live, write_tip_images
 
+logger = logging.getLogger(__name__)
+
+
+def _init_rings_process_worker() -> None:
+    """多进程同心纹检测 worker 初始化：限制 OpenCV/OpenBLAS 单线程避免多核自旋锁争用。"""
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+    os.environ.setdefault('OMP_NUM_THREADS', '1')
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+    try:
+        from nest_clear.tooloffset.ref_tip_top_rings import set_openblas_single_thread
+
+        set_openblas_single_thread()
+    except Exception:
+        pass
+
+
+def _detect_rings_shm(shm_name: str, shape: tuple[int, ...], dtype_str: str, roi, rings_cfg):
+    """在独立进程中通过共享内存零拷贝读取单帧图像并执行同心纹标定锥尖检测。"""
+    from nest_clear.tooloffset.ref_tip_top_rings import RefTipTopRingsDetector
+
+    shm = shared_memory.SharedMemory(name=shm_name)
+    try:
+        arr = np.ndarray(shape, dtype=np.dtype(dtype_str), buffer=shm.buf)
+        res = RefTipTopRingsDetector(rings_cfg).detect(arr, roi=roi)
+        frame_mean = float(np.mean(arr))
+        return res, frame_mean
+    finally:
+        shm.close()
+
 RING_COLOR = (60, 220, 60)       # BGR: 绿色圆环中心与拟合线
 CROSS_COLOR = (220, 30, 220)     # 紫色十字中心
 PRINCIPAL_COLOR = (255, 150, 0)  # 蓝色主点
+
+
+class _BoundedAsyncImageIO:
+    """有界异步图像写盘与叠加图后台执行器；写盘失败只记日志与计数，不影响测量。"""
+
+    def __init__(self, max_workers: int = 4, max_pending: int = 32) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix='tooloffset-io')
+        self._slots = threading.BoundedSemaphore(max(1, max_pending))
+        self._lock = threading.Lock()
+        self._pending: set[Future] = set()
+        self._submitted = 0
+        self._written = 0
+        self._dropped = 0
+        self._failed = 0
+        self._closed = False
+
+    def submit_fn(self, fn, *args, label: str = '', **kwargs) -> bool:
+        with self._lock:
+            if self._closed:
+                self._dropped += 1
+                logger.warning('工具偏移异步写盘已关闭，丢弃任务：%s', label)
+                return False
+        if not self._slots.acquire(blocking=False):
+            with self._lock:
+                self._dropped += 1
+            logger.warning('工具偏移异步写盘队列已满，丢弃任务：%s', label)
+            return False
+
+        def _run():
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                with self._lock:
+                    self._failed += 1
+                logger.exception('工具偏移后台图像任务失败：%s', label)
+            else:
+                with self._lock:
+                    self._written += 1
+
+        try:
+            future = self._executor.submit(_run)
+        except Exception:
+            self._slots.release()
+            with self._lock:
+                self._dropped += 1
+            logger.exception('提交工具偏移后台图像任务失败：%s', label)
+            return False
+
+        with self._lock:
+            self._submitted += 1
+            self._pending.add(future)
+
+        def _done(f: Future):
+            with self._lock:
+                self._pending.discard(f)
+            self._slots.release()
+
+        future.add_done_callback(_done)
+        return True
+
+    def submit_imwrite(self, path: Path, image: np.ndarray, *, params=None) -> bool:
+        def _write():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            ok = cv2.imwrite(str(path), image, params) if params is not None else cv2.imwrite(str(path), image)
+            if not ok:
+                raise OSError(f'保存图像失败：{path}')
+
+        return self.submit_fn(_write, label=str(path))
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                'submitted': self._submitted,
+                'written': self._written,
+                'dropped': self._dropped,
+                'failed': self._failed,
+                'pending': len(self._pending),
+            }
+
+    def flush(self, timeout: float | None = 30.0) -> dict[str, int]:
+        with self._lock:
+            pending = list(self._pending)
+        if pending:
+            wait_futures(pending, timeout=timeout)
+        return self.stats()
+
+    def close(self, timeout: float | None = 30.0) -> dict[str, int]:
+        st = self.flush(timeout=timeout)
+        with self._lock:
+            self._closed = True
+        self._executor.shutdown(wait=False)
+        return st
 
 
 def ellipse_points(target):
@@ -91,6 +221,85 @@ def render_crop(image, target, principal):
 class ToolOffsetWorker(AsyncRequestWorker):
     name = 'tooloffset'
 
+    def _get_io(self) -> _BoundedAsyncImageIO:
+        io = getattr(self, '_io', None)
+        if io is None:
+            io = self._io = _BoundedAsyncImageIO(max_workers=4, max_pending=32)
+        return io
+
+    def _get_detect_pool(self) -> ThreadPoolExecutor:
+        pool = getattr(self, '_detect_pool', None)
+        if pool is None:
+            workers = min(8, max(1, os.cpu_count() or 4))
+            pool = self._detect_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='tooloffset-det')
+        return pool
+
+    def _get_process_pool(self) -> ProcessPoolExecutor:
+        pool = getattr(self, '_process_pool', None)
+        if pool is None:
+            workers = min(8, max(2, os.cpu_count() or 4))
+            ctx = multiprocessing.get_context('spawn')
+            pool = self._process_pool = ProcessPoolExecutor(
+                max_workers=workers, mp_context=ctx, initializer=_init_rings_process_worker,
+            )
+        return pool
+
+    def _detect_rings_multiprocess(self, detector, images, roi):
+        pool = self._get_process_pool()
+        shms: list[shared_memory.SharedMemory] = []
+        try:
+            futs = []
+            for image in images:
+                arr = np.ascontiguousarray(image)
+                shm = shared_memory.SharedMemory(create=True, size=arr.nbytes)
+                shms.append(shm)
+                buf = np.ndarray(arr.shape, dtype=arr.dtype, buffer=shm.buf)
+                np.copyto(buf, arr)
+                futs.append(pool.submit(_detect_rings_shm, shm.name, arr.shape, arr.dtype.str, roi, detector.config))
+            return [f.result() for f in futs]
+        finally:
+            for shm in shms:
+                try:
+                    shm.close()
+                except Exception:
+                    pass
+                try:
+                    shm.unlink()
+                except Exception:
+                    pass
+
+    def flush_io(self, timeout: float | None = 30.0) -> dict[str, int]:
+        io = getattr(self, '_io', None)
+        if io is None:
+            return {'submitted': 0, 'written': 0, 'dropped': 0, 'failed': 0, 'pending': 0}
+        return io.flush(timeout=timeout)
+
+    def close(self, timeout: float | None = 30.0) -> dict[str, int]:
+        stats = {'submitted': 0, 'written': 0, 'dropped': 0, 'failed': 0, 'pending': 0}
+        io = getattr(self, '_io', None)
+        if io is not None:
+            stats = io.close(timeout=timeout)
+            self._io = None
+        pool = getattr(self, '_detect_pool', None)
+        if pool is not None:
+            pool.shutdown(wait=False)
+            self._detect_pool = None
+        ppool = getattr(self, '_process_pool', None)
+        if ppool is not None:
+            ppool.shutdown(wait=False, cancel_futures=True)
+            self._process_pool = None
+        return stats
+
+    def on_stop(self) -> None:
+        self.close()
+        super_stop = getattr(super(), 'on_stop', None)
+        if callable(super_stop):
+            super_stop()
+
+    def _save_image_async(self, path: Path, image: np.ndarray, events_root: Path) -> str:
+        self._get_io().submit_imwrite(path, image)
+        return str(path.relative_to(events_root))
+
     @staticmethod
     def _make_ref_tip_top_detector(cfg):
         if cfg['backend'] == 'rings':
@@ -133,9 +342,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
             if directory is None:
                 return None
             path = directory / f'{prefix}_{suffix}.png'
-            if not cv2.imwrite(str(path), image):
-                raise OSError(f'保存三角定位图像失败：{path}')
-            return str(path.relative_to(ctx.events.directory))
+            return self._save_image_async(path, image, ctx.events.directory)
 
         images = [item[0] if isinstance(item, tuple) else item for item in payload['frames']]
         raw_paths = [save_image(f'f{i}_raw', image) for i, image in enumerate(images, 1)]
@@ -169,16 +376,44 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 int(round((1.0 - margin) * h0)),
             )
 
-        accepts_roi = 'roi' in inspect.signature(detector.detect).parameters
-        results = [detector.detect(image, roi=roi) if accepts_roi else detector.detect(image) for image in images]
+        sig_params = inspect.signature(detector.detect).parameters
+        accepts_roi = 'roi' in sig_params
+
+        def _detect_one(image):
+            res = detector.detect(image, roi=roi) if accepts_roi else detector.detect(image)
+            return res, float(np.mean(image))
+
+        det_pairs = None
+        is_real_rings = False
+        if len(images) > 1 and backend == 'rings':
+            from nest_clear.tooloffset.ref_tip_top_rings import RefTipTopRingsDetector
+
+            detect_fn = getattr(type(detector), 'detect', None)
+            is_real_rings = (
+                type(detector) is RefTipTopRingsDetector
+                and getattr(detect_fn, '__module__', '') == 'nest_clear.tooloffset.ref_tip_top_rings'
+                and getattr(detect_fn, '__qualname__', '') == 'RefTipTopRingsDetector.detect'
+            )
+            if is_real_rings:
+                try:
+                    det_pairs = self._detect_rings_multiprocess(detector, images, roi)
+                except Exception:
+                    logger.warning('多进程同心纹检测回退至线程池', exc_info=True)
+                    det_pairs = None
+        if det_pairs is None:
+            if len(images) > 1 and (is_real_rings or backend != 'rings'):
+                pool = self._get_detect_pool()
+                futs = [pool.submit(_detect_one, image) for image in images]
+                det_pairs = [f.result() for f in futs]
+            else:
+                det_pairs = [_detect_one(image) for image in images]
+        results = [p[0] for p in det_pairs]
+        frame_means = [p[1] for p in det_pairs]
         max_jump_px = float(cfg_tri.get('frame_outlier_px', 10.0))
         anchor_uv = None
         frame_records = []
         success = []
-        frame_means = []
-        for idx, (image, res) in enumerate(zip(images, results)):
-            frame_mean = float(np.mean(image))
-            frame_means.append(frame_mean)
+        for idx, (res, frame_mean) in enumerate(zip(results, frame_means)):
             raw_ok = res.point_uv is not None and res.focused
             outlier = False
             diag = res.diagnostic
@@ -224,23 +459,34 @@ class ToolOffsetWorker(AsyncRequestWorker):
             rep_idx = success[int(np.argmin(np.linalg.norm(points - median_uv, axis=1)))]
 
         image, result = images[rep_idx], results[rep_idx]
-        if backend == 'rings':
-            from nest_clear.tooloffset.ref_tip_top_rings import render_ref_tip_top_rings_overlay
+        overlay_file = (directory / f'{prefix}_ovl.png') if directory is not None else None
+        overlay_path = str(overlay_file.relative_to(ctx.events.directory)) if overlay_file is not None else None
+        events_dir = ctx.events.directory
+        principal = None if backend == 'rings' else (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2]))
+        margin_frac = cfg_tri['center_margin_frac']
 
-            overlay = render_ref_tip_top_rings_overlay(
-                image, result, title=f'视角 {shot_idx} · 第 {attempt} 次', show_legacy=False, roi=roi,
-            )
-        else:
-            from nest_clear.tooloffset.ref_tip_top import render_ref_tip_top_overlay
+        def _render_and_save_tri_overlay():
+            if backend == 'rings':
+                from nest_clear.tooloffset.ref_tip_top_rings import render_ref_tip_top_rings_overlay
 
-            principal = (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2]))
-            overlay = render_ref_tip_top_overlay(
-                image, result, shot_index=shot_idx, principal=principal,
-                margin_frac=cfg_tri['center_margin_frac'],
-            )
-        overlay_path = save_image('ovl', overlay)
-        write_live(ctx.events.directory, 'tooloffset_latest', overlay)
-        write_live(ctx.events.directory, f'tooloffset_tri_{shot_idx}', overlay)
+                overlay = render_ref_tip_top_rings_overlay(
+                    image, result, title=f'视角 {shot_idx} · 第 {attempt} 次', show_legacy=False, roi=roi,
+                )
+            else:
+                from nest_clear.tooloffset.ref_tip_top import render_ref_tip_top_overlay
+
+                overlay = render_ref_tip_top_overlay(
+                    image, result, shot_index=shot_idx, principal=principal,
+                    margin_frac=margin_frac,
+                )
+            if overlay_file is not None:
+                overlay_file.parent.mkdir(parents=True, exist_ok=True)
+                if not cv2.imwrite(str(overlay_file), overlay):
+                    raise OSError(f'保存三角定位叠加图失败：{overlay_file}')
+            write_live(events_dir, 'tooloffset_latest', overlay)
+            write_live(events_dir, f'tooloffset_tri_{shot_idx}', overlay)
+
+        self._get_io().submit_fn(_render_and_save_tri_overlay, label=str(overlay_file or f'{prefix}_ovl'))
 
         reason = ''
         if len(success) < 5:
@@ -306,10 +552,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                             / session['directory']
                             / f'align_s{step_idx:02d}_{view}_f{f_idx}_raw.png'
                         )
-                        raw_file.parent.mkdir(parents=True, exist_ok=True)
-                        if not cv2.imwrite(str(raw_file), frame):
-                            raise OSError(f'保存对刀原图失败：{raw_file}')
-                        raw_rel = str(raw_file.relative_to(ctx.events.directory))
+                        raw_rel = self._save_image_async(raw_file, frame, ctx.events.directory)
                     raw_paths[view].append(raw_rel)
 
             if cone_depth_mode:
@@ -417,10 +660,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                     / session['directory']
                     / f'align_s{step_idx:02d}_{view}_ovl.png'
                 )
-                ovl_file.parent.mkdir(parents=True, exist_ok=True)
-                if not cv2.imwrite(str(ovl_file), ovl):
-                    raise OSError(f'保存对刀叠加图失败：{ovl_file}')
-                ovl_rel = str(ovl_file.relative_to(ctx.events.directory))
+                ovl_rel = self._save_image_async(ovl_file, ovl, ctx.events.directory)
             ovl_paths[view] = ovl_rel
             holds = {}
             for kind, uv in (('tool', t_uv), ('ref', r_uv)):
@@ -504,9 +744,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
             if directory is None:
                 return None
             path = directory / f'{prefix}_{suffix}.png'
-            if not cv2.imwrite(str(path), image):
-                raise OSError(f'保存标定尖清晰度图像失败：{path}')
-            return str(path.relative_to(ctx.events.directory))
+            return self._save_image_async(path, image, ctx.events.directory)
 
         images = [item[0] if isinstance(item, tuple) else item for item in payload['frames']]
         raw_paths = [save_image(f'f{i}_raw', img) for i, img in enumerate(images, 1)]
@@ -526,24 +764,30 @@ class ToolOffsetWorker(AsyncRequestWorker):
         )
         rep_idx = len(images) // 2
         rep = images[rep_idx]
-        ovl = cv2.cvtColor(rep, cv2.COLOR_GRAY2BGR) if rep.ndim == 2 else rep.copy()
-        box = metrics.get('roi_box')
-        if box:
-            cv2.rectangle(ovl, (box[0], box[1]), (box[2] - 1, box[3] - 1), (0, 220, 255), 2, cv2.LINE_AA)
-        cv2.drawMarker(
-            ovl, tuple(round(v) for v in centers_uv[rep_idx]),
-            (60, 220, 60), cv2.MARKER_CROSS, 24, 2,
-        )
+        h, w = rep.shape[:2]
+        overlay_file = (directory / f'{prefix}_ovl.png') if directory is not None else None
+        overlay_path = str(overlay_file.relative_to(ctx.events.directory)) if overlay_file is not None else None
+        events_dir = ctx.events.directory
+        box = list(metrics['roi_box']) if metrics.get('roi_box') else None
+        rep_center = tuple(round(v) for v in centers_uv[rep_idx])
         erf_txt = f"{metrics['erf_width_px']:.2f}px" if metrics.get('erf_width_px') is not None else '—'
         ten_txt = f"{metrics['tenengrad']:.4f}" if metrics.get('tenengrad') is not None else '—'
-        cv2.putText(
-            ovl, f"{pass_name} Z={z_actual:.3f}mm  ERF={erf_txt}  Ten={ten_txt}",
-            (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 220, 255), 2, cv2.LINE_AA,
-        )
-        overlay_path = save_image('ovl', ovl)
-        write_live(ctx.events.directory, 'tooloffset_latest', ovl)
-        write_live(ctx.events.directory, 'tooloffset_tri_1', ovl)
-        h, w = rep.shape[:2]
+        label_txt = f"{pass_name} Z={z_actual:.3f}mm  ERF={erf_txt}  Ten={ten_txt}"
+
+        def _render_and_save_focus_overlay():
+            ovl = cv2.cvtColor(rep, cv2.COLOR_GRAY2BGR) if rep.ndim == 2 else rep.copy()
+            if box:
+                cv2.rectangle(ovl, (box[0], box[1]), (box[2] - 1, box[3] - 1), (0, 220, 255), 2, cv2.LINE_AA)
+            cv2.drawMarker(ovl, rep_center, (60, 220, 60), cv2.MARKER_CROSS, 24, 2)
+            cv2.putText(ovl, label_txt, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 220, 255), 2, cv2.LINE_AA)
+            if overlay_file is not None:
+                overlay_file.parent.mkdir(parents=True, exist_ok=True)
+                if not cv2.imwrite(str(overlay_file), ovl):
+                    raise OSError(f'保存标定尖清晰度叠加图失败：{overlay_file}')
+            write_live(events_dir, 'tooloffset_latest', ovl)
+            write_live(events_dir, 'tooloffset_tri_1', ovl)
+
+        self._get_io().submit_fn(_render_and_save_focus_overlay, label=str(overlay_file or f'{prefix}_ovl'))
         return {
             'metrics': metrics,
             'roi_center_uv': center_uv,
@@ -591,10 +835,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                             / session['directory']
                             / f'approach_s{step_idx:02d}_{view}_f{f_idx}_raw.png'
                         )
-                        raw_file.parent.mkdir(parents=True, exist_ok=True)
-                        if not cv2.imwrite(str(raw_file), frame):
-                            raise OSError(f'保存逼近原图失败：{raw_file}')
-                        raw_rel = str(raw_file.relative_to(ctx.events.directory))
+                        raw_rel = self._save_image_async(raw_file, frame, ctx.events.directory)
                     raw_paths[view].append(raw_rel)
 
             tool_reps, tool_meas = measure_station_tip_frames(
@@ -667,10 +908,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                     / session['directory']
                     / f'approach_s{step_idx:02d}_{view}_ovl.png'
                 )
-                ovl_file.parent.mkdir(parents=True, exist_ok=True)
-                if not cv2.imwrite(str(ovl_file), ovl):
-                    raise OSError(f'保存逼近叠加图失败：{ovl_file}')
-                ovl_rel = str(ovl_file.relative_to(ctx.events.directory))
+                ovl_rel = self._save_image_async(ovl_file, ovl, ctx.events.directory)
             ovl_paths[view] = ovl_rel
             write_tip_images(ctx.events.directory, f'tooloffset_{view}_latest', ovl)
 
@@ -690,6 +928,12 @@ class ToolOffsetWorker(AsyncRequestWorker):
         }
 
     def execute(self, payload):
+        ctx = payload.get('context')
+        if ctx is not None and getattr(ctx, 'events', None) is not None:
+            try:
+                ctx.events.flush_tooloffset_io = self.flush_io
+            except Exception:
+                pass
         if payload.get('operation') == 'triangulate_shot':
             return self._execute_triangulate_shot(payload)
         if payload.get('operation') == 'align_step':
@@ -704,9 +948,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         raw = None
         if ctx.events.run_directory is not None:
             path = ctx.events.run_directory / session.get('kind', 'tooloffset') / session['directory'] / f"s{session['shots']:03d}_raw.png"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if not cv2.imwrite(str(path), image): raise OSError(f'保存工具偏移原图失败：{path}')
-            raw = str(path.relative_to(ctx.events.directory))
+            raw = self._save_image_async(path, image, ctx.events.directory)
         if session.get('kind') == 'pickacc' and session.get('sheet') in ('v3', 'v4'):
             targets = detect(image, sheet=session['sheet'])
         else:
