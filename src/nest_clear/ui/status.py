@@ -12,7 +12,7 @@ class MainStatus:
     def __init__(self, root):
         self.path = main_status_file(root); self.lock = threading.Lock(); self.last = 0; self.timer = None
         exp_state = load_depthcal_exposure(root)
-        self.data = {'pid':os.getpid(), 'mode':'空闲', 'task_id':None, 'request_func':None, 'last_reply_func':None, 'last_reply_time':None, 'recent_replies':[], 'picking':{}, 'camcal':{}, 'tooltip':{}, 'tooloffset':{}, 'pickacc':{}, 'depthcal':{'exposure_mode': exp_state['mode'], 'manual_exposure_us': exp_state['manual_exposure_us']}, 'baseline':{}, 'command_seq':0}
+        self.data = {'pid':os.getpid(), 'mode':'空闲', 'task_id':None, 'request_func':None, 'last_reply_func':None, 'last_reply_time':None, 'recent_replies':[], 'tray_id':None, 'tray_start_at':None, 'picking':{}, 'camcal':{}, 'tooltip':{}, 'tooloffset':{}, 'pickacc':{}, 'depthcal':{'exposure_mode': exp_state['mode'], 'manual_exposure_us': exp_state['manual_exposure_us']}, 'baseline':{}, 'command_seq':0}
         self.write()
     def write(self):
         try:
@@ -43,6 +43,11 @@ class MainStatus:
                     d['recent_replies'].insert(0, {'time': row.get('wall'), 'task_id': row.get('task_id'),
                         'request_func': row.get('request_func', d.get('request_func')), 'reply_func': reply})
                     del d['recent_replies'][5:]
+            if e == 'tray_start':
+                d['tray_id'] = row.get('tray_id')
+                d['tray_start_at'] = row.get('tray_start_at')
+                keep = {k: v for k, v in d['picking'].items() if k in ('total_views', 'total', 'views', 'grid', 'overlap')}
+                d['picking'] = {**keep, **{k: v for k, v in row.items() if k not in ('event', 'pid', 'mono')}}
             if e in ('work_cycle','detection','capture','scan_plan','tray_end'): d['picking'].update({k:v for k,v in row.items() if k not in ('event','pid','mono')})
             if e == 'camcal_start': d['camcal'] = {}
             if e == 'camcal_glare_warning':
@@ -99,7 +104,8 @@ class MainStatus:
                 if e in ('tooltip_detect','tooltip_offset','tooltip_reliability'): d['tooltip'].setdefault('history', []).append(dict(row))
             now = time.monotonic()
             urgent = (
-                (e == 'request' and row.get('plc_tool_id') is not None)
+                e == 'tray_start'
+                or (e == 'request' and row.get('plc_tool_id') is not None)
                 or (e == 'mode_change' and row.get('mode') == '对刀基准自动建立中')
                 or (e == 'auto_baseline_state' and row.get('phase') in ('prepare', 'failed', 'saved'))
             )

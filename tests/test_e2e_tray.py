@@ -135,7 +135,8 @@ def test_full_tray_and_wrap(running, monkeypatch):
     i = writes.index(plc.contract["pick1_x"].address)
     assert writes[i:i + 4] == [plc.contract[name].address for name in ("pick1_x", "pick2_x", "reply_func", "result_id")]
     assert plc.contract["pc_tool_id"].address not in writes
-    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 999
+    assert plc.wait_reply(plc.request(20), 5)["func_code"] == 999
+    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 1
 
 
 
@@ -219,12 +220,13 @@ def test_detector_failure_returns_999(running: tuple[FakePLC, Application, Seque
 
 
 def test_terminal_rejects_new_tray(running, monkeypatch):
-    """一盘结束后保持终态，直到 PLC 重启主程序。"""
+    """一盘回 9 结束后非 1 请求回 999，发 1 可直接开新盘（T141）。"""
     from nest_clear.workers.vision import VisionWorker
     plc, app, detector, directory = running
     monkeypatch.setattr(VisionWorker, "execute", lambda worker, payload: {"observations": []})
     assert plc.drive_tray(timeout_s=5)[-1]["func_code"] == 9
-    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 999
+    assert plc.wait_reply(plc.request(20), 5)["func_code"] == 999
+    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 1
 
 
 def test_run_record_end_to_end(running):

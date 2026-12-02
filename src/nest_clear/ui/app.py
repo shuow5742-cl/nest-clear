@@ -35,7 +35,7 @@ from .model import (EventTail, camcal_progress, command_timeout_message, decode_
                     depthcal_point_arrival_text, depthcal_arrival_summary_text, depthcal_exposure_display,
                     depthcal_skip_summary_text, depthcal_surface_text, depthcal_board_fit_text,
                     depthcal_point_position, cone_mode_block_reason,
-                    WAITING_IMAGE_TEXT, detect_plc_init_change, image_is_current)
+                    WAITING_IMAGE_TEXT, detect_plc_init_change, detect_tray_change, image_is_current)
 
 COLORS = {'green': '#168448', 'yellow': '#916300', 'red': '#b42318',
           'gray': '#85909f', 'blue': '#2563eb'}
@@ -582,6 +582,8 @@ class App:
         self._tip_hold_deadlines = []
         self._plc_init_seq = None
         self._plc_init_at = None
+        self._tray_id = None
+        self._tray_start_at = None
         self.tail = EventTail(root); self.pictures = []; self.all_pictures = []; self.cache = {}; self.events = []; self.files = {}
         initial_status = read_json(main_status_file(self.directory)) if page is not None else {}
         self.last_mode = initial_status.get('mode') if page is not None else None
@@ -645,7 +647,7 @@ class App:
     def picture(self, parent, name):
         widget = Picture(parent, live_image_file(self.directory, name), self.theme)
         widget.min_mtime_ns = self.started_at_ns
-        widget.plc_init_at = getattr(self, '_plc_init_at', None)
+        widget.plc_init_at = self._image_cutoff_at()
         widget.grid(row=0, column=0, sticky='nsew')
         self.pictures.append(widget)
         if not hasattr(self, 'all_pictures'):
@@ -683,6 +685,13 @@ class App:
             depth_zoom['draw_sig'] = None
             self._refresh_depth_zoom(reschedule=False)
 
+    def _image_cutoff_at(self):
+        values = [
+            v for v in (getattr(self, '_plc_init_at', None), getattr(self, '_tray_start_at', None))
+            if v is not None
+        ]
+        return max(values) if values else None
+
     def check_plc_init(self, supervisor):
         triggered, next_seq, next_at = detect_plc_init_change(
             supervisor,
@@ -692,7 +701,22 @@ class App:
         self._plc_init_seq = next_seq
         self._plc_init_at = next_at
         if triggered:
-            self.clear_all_images(next_at)
+            self.clear_all_images(self._image_cutoff_at())
+        return triggered
+
+    def check_tray_change(self, main):
+        triggered, next_id, next_at = detect_tray_change(
+            main,
+            getattr(self, '_tray_id', None),
+            getattr(self, '_tray_start_at', None),
+        )
+        self._tray_id = next_id
+        if next_at is not None:
+            self._tray_start_at = next_at
+        elif triggered:
+            self._tray_start_at = time.time()
+        if triggered:
+            self.clear_all_images(self._image_cutoff_at())
         return triggered
 
     def watch_tip_hold(self, picture, metadata):
@@ -1273,7 +1297,7 @@ class App:
             # Place ignores the photo's requested size when sizing the viewport.
             pic = Picture(viewport, live_image_file(self.directory, 'baseline_'+name), self.theme)
             pic.min_mtime_ns = self.started_at_ns
-            pic.plc_init_at = getattr(self, '_plc_init_at', None)
+            pic.plc_init_at = self._image_cutoff_at()
             pic.config(borderwidth=0, highlightthickness=0, padx=0, pady=0)
             self.pictures.append(pic)
             if not hasattr(self, 'all_pictures'):
@@ -2567,7 +2591,7 @@ class App:
     def _depth_zoom_source(self, mode):
         """解析放大窗口要显示的图片源路径、内存图回退与状态键。"""
         data = (getattr(self, '_last_main', None) or {}).get('depthcal') or {}
-        plc_init_at = getattr(self, '_plc_init_at', None)
+        plc_init_at = self._image_cutoff_at()
         if mode == 'center':
             candidates = []
             raw_path = data.get('center_image_path')
@@ -2678,7 +2702,7 @@ class App:
                 dim_txt = f'{iw}×{ih}'
             else:
                 canvas.image = None
-                if getattr(self, '_plc_init_at', None) is not None:
+                if self._image_cutoff_at() is not None:
                     msg = WAITING_IMAGE_TEXT
                 else:
                     msg = '暂无最近一次整幅居中图，等待测点居中采图…' if mode == 'center' else '暂无 ROI 图像，等待采图…'
@@ -3328,6 +3352,7 @@ class App:
         supervisor = self.file_data(supervisor_state_file(self.directory))
         main = self.file_data(main_status_file(self.directory))
         self.check_plc_init(supervisor)
+        self.check_tray_change(main)
         try:
             supervisor_age = max(0, time.time() - supervisor_state_file(self.directory).stat().st_mtime)
         except OSError:

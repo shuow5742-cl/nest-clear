@@ -709,3 +709,5 @@ class CommitReply(Instant):
                 logger.exception("清理菲林盘状态失败")
         if func in (9, 10):
             self.events.emit("tray_end", task_id=bb.read("task_id"), scans=bb.read("next_index"))
+            if cycle is not None:
+                cycle.tray_ended = True
