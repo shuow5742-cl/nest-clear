@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 A4 料盘专用 V5 标定纸（257x127 直角，目标区距纸边 15/25/25/25，44 点），600 dpi 渲染并自检。"""
+"""生成 A4 料盘专用 V5 标定纸（255x125 直角，相对 257x127 内腔每边内缩 1 mm，目标区距内腔边 15/25/25/25，44 点），600 dpi 渲染并自检。"""
 import argparse
 from pathlib import Path
 import re
@@ -15,6 +15,7 @@ from reportlab.pdfgen import canvas
 from nest_clear.pickaccuracy.layout import (
     V5_DATE,
     V5_PAPER_LENGTH_MM,
+    V5_PAPER_OFFSET_MM,
     V5_PAPER_WIDTH_MM,
     V5_TARGET_ZONE_UV,
     v5_nominal_targets,
@@ -27,11 +28,14 @@ PAGE_W, PAGE_H = 297.0, 210.0
 DPI = 600
 NAME = '燕窝二代_挑取精度标定纸_V5_料盘44点_20261201'
 
-# 标定纸裁切框在 A4 横向页面上的原点（左下角 = C1）
-CUT_X0 = 25.0
-CUT_Y0 = 38.0
-CUT_W = V5_PAPER_LENGTH_MM  # 257.0 mm（沿模组 +Y / 纸面 u）
-CUT_H = V5_PAPER_WIDTH_MM   # 127.0 mm（沿模组 -X / 纸面 v）
+# 料盘内腔 C1 原点（u=0, v=0）在 A4 横向页面上的位置
+ORIGIN_X0 = 25.0
+ORIGIN_Y0 = 38.0
+# 标定纸裁切框相对内腔 C1 每边内缩 V5_PAPER_OFFSET_MM（1.0 mm），对应 u 1..256、v 1..126
+CUT_X0 = ORIGIN_X0 + V5_PAPER_OFFSET_MM  # 26.0 mm
+CUT_Y0 = ORIGIN_Y0 + V5_PAPER_OFFSET_MM  # 39.0 mm
+CUT_W = V5_PAPER_LENGTH_MM               # 255.0 mm（沿模组 +Y / 纸面 u）
+CUT_H = V5_PAPER_WIDTH_MM                # 125.0 mm（沿模组 -X / 纸面 v）
 
 # 校验尺在 A4 页面上的起点（位于裁切框外余白）
 H_RULER_X0, H_RULER_Y0 = 98.5, 16.0
@@ -79,7 +83,7 @@ def ruler(pdf, x, y, vertical=False):
 
 
 def draw_target_zone_and_axes(pdf):
-    """在 257x127 纸面内绘制目标区框（距纸边 15/25/25/25）、C1 标记与 +X/+Y 箭头（无中文、无模组推算框）。"""
+    """在 255x125 纸面内绘制目标区框（距内腔边 15/25/25/25，即距纸边 14/24/24/24）、C1 标记与 +X/+Y 箭头（无中文、无模组推算框）。"""
     u_min, u_max, v_min, v_max = V5_TARGET_ZONE_UV
 
     # 目标区框（u: 25..232, v: 25..112）
@@ -88,8 +92,8 @@ def draw_target_zone_and_axes(pdf):
     pdf.setLineWidth(0.2 * mm)
     pdf.setDash([2.5 * mm, 1.5 * mm])
     pdf.rect(
-        (CUT_X0 + u_min) * mm,
-        (CUT_Y0 + v_min) * mm,
+        (ORIGIN_X0 + u_min) * mm,
+        (ORIGIN_Y0 + v_min) * mm,
         (u_max - u_min) * mm,
         (v_max - v_min) * mm,
         stroke=1,
@@ -97,22 +101,28 @@ def draw_target_zone_and_axes(pdf):
     )
     pdf.restoreState()
 
-    # C1 原点标记（左下角内侧）
+    # C1 原点标记（纸内左下角 C1 附近，标明内腔角在纸边外 1 mm）
     pdf.saveState()
     pdf.setFillColor(black)
     pdf.setFont('Helvetica-Bold', 2.6 * mm)
-    pdf.drawString((CUT_X0 + 3.0) * mm, (CUT_Y0 + 3.0) * mm, 'C1')
+    pdf.drawString((ORIGIN_X0 + 3.0) * mm, (ORIGIN_Y0 + 3.0) * mm, 'C1')
     pdf.setFillColor(COLOR_MUTED)
+    pdf.setFont('Helvetica', 1.7 * mm)
+    pdf.drawString(
+        (ORIGIN_X0 + 8.0) * mm,
+        (ORIGIN_Y0 + 3.1) * mm,
+        f'(tray corner, {V5_PAPER_OFFSET_MM:.0f} mm outside paper edge)',
+    )
     pdf.setFont('Helvetica', 1.8 * mm)
     pdf.drawString(
-        (CUT_X0 + u_min) * mm,
-        (CUT_Y0 + v_max + 2.0) * mm,
-        f'TARGET ZONE: u {u_min:.0f}..{u_max:.0f} mm, v {v_min:.0f}..{v_max:.0f} mm (X- 15, X+ 25, Y- 25, Y+ 25)',
+        (ORIGIN_X0 + u_min) * mm,
+        (ORIGIN_Y0 + v_max + 2.0) * mm,
+        f'TARGET ZONE: u {u_min:.0f}..{u_max:.0f} mm, v {v_min:.0f}..{v_max:.0f} mm (tray X- 15, X+ 25, Y- 25, Y+ 25 / paper 14, 24, 24, 24)',
     )
     pdf.restoreState()
 
     # +Y（向右）与 +X（向下）方向箭头，手性与 V4 一致（放在右下角目标区外空白处）
-    ax, ay = CUT_X0 + 238.0, CUT_Y0 + 18.0
+    ax, ay = ORIGIN_X0 + 238.0, ORIGIN_Y0 + 18.0
     line(pdf, ax, ay, ax + 13.0, ay, 0.35, color=black)
     line(pdf, ax + 13.0, ay, ax + 10.6, ay + 1.2, 0.35, color=black)
     line(pdf, ax + 13.0, ay, ax + 10.6, ay - 1.2, 0.35, color=black)
@@ -131,7 +141,7 @@ def draw_targets(pdf, paper_targets):
     """按 V4 样式绘制 44 个靶点（圆环 3.7 mm、十字 ±5 mm、4 mm ArUco 黑框 +5..+9 mm、T00–T43）。"""
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     for index, (u, v) in paper_targets.items():
-        x, y = CUT_X0 + float(u), CUT_Y0 + float(v)
+        x, y = ORIGIN_X0 + float(u), ORIGIN_Y0 + float(v)
         pdf.saveState()
         pdf.setStrokeColor(black)
         pdf.setFillColor(black)
@@ -153,7 +163,7 @@ def draw_targets(pdf, paper_targets):
 
 def draw(path, paper_targets):
     pdf = canvas.Canvas(str(path), pagesize=(PAGE_W * mm, PAGE_H * mm), pageCompression=1)
-    pdf.setTitle(f'Pick Accuracy Calibration Sheet V5 257x127 44 Targets {V5_DATE}')
+    pdf.setTitle(f'Pick Accuracy Calibration Sheet V5 255x125 44 Targets {V5_DATE}')
 
     # 裁切框外顶部英文信息（整份 PDF 不含任何中文）
     pdf.saveState()
@@ -177,7 +187,7 @@ def draw(path, paper_targets):
     draw_target_zone_and_axes(pdf)
     draw_targets(pdf, paper_targets)
 
-    # 标定纸外缘裁切线（257x127 mm，直角无倒角，0.1 mm 线宽）
+    # 标定纸外缘裁切线（255x125 mm，相对内腔每边内缩 1 mm，直角无倒角，0.1 mm 线宽）
     pdf.saveState()
     pdf.setStrokeColor(COLOR_CUT)
     pdf.setLineWidth(0.1 * mm)
@@ -221,10 +231,44 @@ def measure_ruler_mm(image, x0_mm, y0_mm, vertical=False):
     return (centers[0] - centers[1]) / px_per_mm
 
 
+def measure_cut_frame_mm(image):
+    """在 600 dpi 灰度图上测量裁切外框四条边中心位置，返回 (x0, y0, width, height)（mm）。"""
+    px_per_mm = DPI / 25.4
+    h, w = image.shape
+    # 左右竖线在 y ∈ [CUT_Y0 + 30, CUT_Y0 + 90] 干净带内取列均值求质心
+    row_lo = int(round((PAGE_H - (CUT_Y0 + 90.0)) * px_per_mm))
+    row_hi = int(round((PAGE_H - (CUT_Y0 + 30.0)) * px_per_mm))
+    xs_mm = []
+    for expected_x in (CUT_X0, CUT_X0 + CUT_W):
+        cx = expected_x * px_per_mm
+        c0, c1 = max(0, int(cx - 12)), min(w, int(cx + 13))
+        prof = 255.0 - image[row_lo:row_hi, c0:c1].mean(axis=0)
+        xs = np.arange(c0, c1, dtype=float)
+        mask = prof > prof.max() * 0.5
+        xs_mm.append((float(np.average(xs[mask], weights=prof[mask])) + 0.5) / px_per_mm)
+
+    # 上下横线在 x ∈ [CUT_X0 + 40, CUT_X0 + 210] 干净带内取行均值求质心
+    col_lo = int(round((CUT_X0 + 40.0) * px_per_mm))
+    col_hi = int(round((CUT_X0 + 210.0) * px_per_mm))
+    ys_mm = []
+    for expected_y in (CUT_Y0, CUT_Y0 + CUT_H):
+        cy = (PAGE_H - expected_y) * px_per_mm
+        r0, r1 = max(0, int(cy - 12)), min(h, int(cy + 13))
+        prof = 255.0 - image[r0:r1, col_lo:col_hi].mean(axis=1)
+        ys = np.arange(r0, r1, dtype=float)
+        mask = prof > prof.max() * 0.5
+        ys_mm.append(PAGE_H - (float(np.average(ys[mask], weights=prof[mask])) + 0.5) / px_per_mm)
+
+    return xs_mm[0], ys_mm[0], xs_mm[1] - xs_mm[0], ys_mm[1] - ys_mm[0]
+
+
 def verify(pdf, preview, paper_targets):
-    # 1. 目标区余量几何自检（整张靶卡 [-5, +9] x [-5, +9] 在目标区内且余量 >= 1 mm）
+    # 1. 目标区余量（>= 1 mm）与纸边余量（>= 2 mm）几何自检
     u_min, u_max, v_min, v_max = V5_TARGET_ZONE_UV
+    paper_u_min, paper_u_max = V5_PAPER_OFFSET_MM, V5_PAPER_OFFSET_MM + V5_PAPER_LENGTH_MM
+    paper_v_min, paper_v_max = V5_PAPER_OFFSET_MM, V5_PAPER_OFFSET_MM + V5_PAPER_WIDTH_MM
     min_margin = float('inf')
+    min_paper_margin = float('inf')
     for idx, (u, v) in paper_targets.items():
         margins = (
             (float(u) - 5.0) - u_min,
@@ -237,29 +281,44 @@ def verify(pdf, preview, paper_targets):
             raise ValueError(f'T{idx:02d} 靶卡距目标区边界余量不足 1 mm：{margins}')
         min_margin = min(min_margin, m)
 
+        paper_margins = (
+            (float(u) - 5.0) - paper_u_min,
+            paper_u_max - (float(u) + 9.0),
+            (float(v) - 5.0) - paper_v_min,
+            paper_v_max - (float(v) + 9.0),
+        )
+        pm = min(paper_margins)
+        if pm < 2.0 - 1e-9:
+            raise ValueError(f'T{idx:02d} 靶卡距纸边余量不足 2 mm：{paper_margins}')
+        min_paper_margin = min(min_paper_margin, pm)
+
     # 2. PDF 文本无中文自检
     txt = subprocess.run(['pdftotext', str(pdf), '-'], check=True, capture_output=True, text=True).stdout
     cjk_hits = CJK_RE.findall(txt)
     if cjk_hits:
         raise ValueError(f'PDF 文本中检出中文字符：{"".join(sorted(set(cjk_hits)))}')
 
-    # 3. 600 dpi 渲染 + OpenCV 识别 44 个 ArUco（DICT_4X4_50, ID 0..43）
+    # 3. 600 dpi 渲染 + 裁切外框实测（255.00 x 125.00，误差 < 0.05 mm）+ OpenCV 识别 44 个 ArUco
     subprocess.run(
         ['pdftocairo', '-png', '-r', str(DPI), '-singlefile', str(pdf), str(preview.with_suffix(''))],
         check=True,
     )
     image = cv2.imread(str(preview), cv2.IMREAD_GRAYSCALE)
+    cut_x0_meas, cut_y0_meas, cut_w_meas, cut_h_meas = measure_cut_frame_mm(image)
+    if abs(cut_w_meas - V5_PAPER_LENGTH_MM) >= 0.05 or abs(cut_h_meas - V5_PAPER_WIDTH_MM) >= 0.05:
+        raise ValueError(f'裁切外框尺寸偏差过大：{cut_w_meas:.4f} x {cut_h_meas:.4f} mm')
+
     targets = detect(image, sheet='v4')
     ids = sorted(t.index for t in targets)
     expected_ids = sorted(paper_targets)
     if ids != expected_ids:
         raise ValueError(f'识别 {len(ids)}/{len(expected_ids)}，缺少 ID {sorted(set(expected_ids) - set(ids))}')
 
-    # 4. 靶心反算模组坐标与 v5_nominal_targets 一致（< 0.05 mm）
+    # 4. 靶心反算模组坐标与 v5_nominal_targets 一致（< 0.05 mm），且相对裁切框左下角位置 = (u-1, v-1)
     measured_px = np.array([t.ring_uv for t in targets])
     page_x = (measured_px[:, 0] + 0.5) * (25.4 / DPI)
     page_y = PAGE_H - (measured_px[:, 1] + 0.5) * (25.4 / DPI)
-    uv = np.column_stack((page_x - CUT_X0, page_y - CUT_Y0))
+    uv = np.column_stack((page_x - ORIGIN_X0, page_y - ORIGIN_Y0))
     nominal_mod = v5_nominal_targets()
     mod_measured = np.array([v5_paper_to_module(u, v) for u, v in uv])
     mod_expected = np.array([nominal_mod[t.index] for t in targets])
@@ -268,6 +327,18 @@ def verify(pdf, preview, paper_targets):
     if errors[worst] >= 0.05:
         raise ValueError(f'{targets[worst].label} 反算模组坐标偏差 {errors[worst]:.5f} mm >= 0.05 mm')
 
+    rel_cut = np.column_stack((page_x - cut_x0_meas, page_y - cut_y0_meas))
+    rel_expected = np.array([
+        [paper_targets[t.index][0] - V5_PAPER_OFFSET_MM, paper_targets[t.index][1] - V5_PAPER_OFFSET_MM]
+        for t in targets
+    ])
+    rel_errors = np.linalg.norm(rel_cut - rel_expected, axis=1)
+    worst_rel = int(np.argmax(rel_errors))
+    if rel_errors[worst_rel] >= 0.05:
+        raise ValueError(
+            f'{targets[worst_rel].label} 相对裁切框左下角偏差 {rel_errors[worst_rel]:.5f} mm >= 0.05 mm'
+        )
+
     # 5. 100 mm 校验尺自检
     h_len = measure_ruler_mm(image, H_RULER_X0, H_RULER_Y0, vertical=False)
     v_len = measure_ruler_mm(image, V_RULER_X0, V_RULER_Y0, vertical=True)
@@ -275,10 +346,11 @@ def verify(pdf, preview, paper_targets):
         raise ValueError(f'校验尺偏差过大：横向 {h_len:.4f} mm，竖向 {v_len:.4f} mm')
 
     print(
-        f'{DPI} dpi：识别 {len(ids)}/{len(expected_ids)}；最大反算模组坐标偏差 '
-        f'{errors[worst]:.5f} mm（{targets[worst].label}）；'
-        f'目标区最小余量 {min_margin:.2f} mm；PDF 文本无中文；'
-        f'校验尺 横向 {h_len:.2f} mm / 竖向 {v_len:.2f} mm'
+        f'{DPI} dpi：裁切框 {cut_w_meas:.2f} x {cut_h_meas:.2f} mm；识别 {len(ids)}/{len(expected_ids)}；'
+        f'最大反算模组坐标偏差 {errors[worst]:.5f} mm（{targets[worst].label}）；'
+        f'相对裁切框 (u-1,v-1) 最大偏差 {rel_errors[worst_rel]:.5f} mm（{targets[worst_rel].label}）；'
+        f'目标区最小余量 {min_margin:.2f} mm；纸边最小余量 {min_paper_margin:.2f} mm；'
+        f'PDF 文本无中文；校验尺 横向 {h_len:.2f} mm / 竖向 {v_len:.2f} mm'
     )
 
 
