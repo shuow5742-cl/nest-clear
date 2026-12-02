@@ -159,7 +159,7 @@ def test_v3_reports_unreachable_required_points():
     engine.offsets = ((29.43, 24.16, 0), (29.94, -25.40, 0))
     assert engine._move_next() == 'failed'
     assert '目标不可达' in engine.failure
-    assert {s['target'] for s in engine.skipped} == {'T23', 'T50', 'T59'}
+    assert {s['target'] for s in engine.skipped} == {'T14', 'T23', 'T50', 'T59'}
 
 
 def test_paper_correction_respects_z_travel_without_committing_xy():

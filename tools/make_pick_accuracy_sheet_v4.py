@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 A4 料盘专用 V4 标定纸（55 点），508 dpi 渲染并用生产检测器与校验尺自检。"""
+"""生成 A4 料盘专用 V4 标定纸（44 点，255x125 裁切适配 257x127 内腔），508 dpi 渲染并自检。"""
 import argparse
 import itertools
 from pathlib import Path
@@ -23,6 +23,8 @@ from nest_clear.pickaccuracy.layout import (
     V4_PAPER_WIDTH_MM,
     V4_PICK_ZONE_X,
     V4_PICK_ZONE_Y,
+    V4_TOOL_ZONE_X,
+    V4_TOOL_ZONE_Y,
     V4_TRAY_CORNER_RADIUS_MM,
     V4_TRAY_LENGTH_MM,
     V4_TRAY_WIDTH_MM,
@@ -33,7 +35,7 @@ from nest_clear.tooloffset.detection import detect
 
 PAGE_W, PAGE_H = 297.0, 210.0
 DPI = 508
-NAME = '燕窝二代_挑取精度标定纸_V4_料盘55点_20261201'
+NAME = '燕窝二代_挑取精度标定纸_V4_料盘44点_20261201'
 DEFAULT_FONT = Path('/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf')
 
 # 标定纸裁切框在 A4 横向页面上的原点（左下角 = C1）
@@ -50,7 +52,7 @@ V_RULER_X0, V_RULER_Y0 = 11.0, 46.5
 # 配色
 COLOR_PICK_FILL = HexColor('#ECF8F0')
 COLOR_PICK_EDGE = HexColor('#15803D')
-COLOR_CAM = HexColor('#2563EB')
+COLOR_TOOL_EDGE = HexColor('#D97706')
 COLOR_TICK = HexColor('#475467')
 COLOR_CUT = black
 
@@ -169,7 +171,7 @@ def draw_tray_ticks_and_axes(pdf):
         1.65, align='left', color=HexColor('#344054'),
     )
 
-    # 模组坐标方向箭头（放在裁切框右下角空白处，远离所有测点）
+    # 模组坐标方向箭头（放在裁切框右下角空白处）
     ax, ay = CUT_X0 + 239.0, CUT_Y0 + 17.5
     line(pdf, ax, ay, ax + 12.0, ay, 0.35, color=black)
     line(pdf, ax + 12.0, ay, ax + 9.8, ay + 1.1, 0.35, color=black)
@@ -182,13 +184,13 @@ def draw_tray_ticks_and_axes(pdf):
 
 
 def draw_zones(pdf):
-    """在裁切区内绘制手动实测双工具可达区浅色填充、四边模组坐标及相机 X=75.65 下限线。"""
+    """在裁切区内绘制生产可挑区浅色填充、四边模组坐标及手测双工具范围细虚线。"""
     pdf.saveState()
     clip_path = pdf.beginPath()
     clip_path.roundRect(CUT_X0 * mm, CUT_Y0 * mm, CUT_W * mm, CUT_H * mm, CUT_R * mm)
     pdf.clipPath(clip_path, stroke=0, fill=0)
 
-    # 1. 手动实测双工具均可去范围（X 45.78~137.78, Y -11.67~195.33）
+    # 1. 生产可挑取区（X 75.65~137.78, Y -11.67~195.33）浅绿填充 + 实线边框
     px0, py1 = to_page(V4_PICK_ZONE_X[0], V4_PICK_ZONE_Y[0])
     px1, py0 = to_page(V4_PICK_ZONE_X[1], V4_PICK_ZONE_Y[1])
     pdf.setFillColor(COLOR_PICK_FILL)
@@ -197,46 +199,55 @@ def draw_zones(pdf):
     pdf.setLineWidth(0.28 * mm)
     pdf.rect(px0 * mm, py0 * mm, (px1 - px0) * mm, (py1 - py0) * mm, stroke=1, fill=0)
 
-    # 区域标题与四边模组坐标标注
+    # 2. 手测两把工具可去范围（X 45.78~137.78, Y -11.67~195.33）细虚线
+    tx0, ty1 = to_page(V4_TOOL_ZONE_X[0], V4_TOOL_ZONE_Y[0])
+    tx1, ty0 = to_page(V4_TOOL_ZONE_X[1], V4_TOOL_ZONE_Y[1])
+    pdf.saveState()
+    pdf.setStrokeColor(COLOR_TOOL_EDGE)
+    pdf.setLineWidth(0.22 * mm)
+    pdf.setDash([2.4 * mm, 1.4 * mm])
+    pdf.rect(tx0 * mm, ty0 * mm, (tx1 - tx0) * mm, (ty1 - ty0) * mm, stroke=1, fill=0)
+    pdf.restoreState()
+
+    # 文字与四边模组坐标标注（置于无测点区域，避免遮挡任何靶点）
     draw_mixed_text(
-        pdf, CUT_X0 + CUT_W / 2, py1 + 6.8,
-        f'工具1/工具2 均可去（手动实测，含余量）：X {V4_PICK_ZONE_X[0]:.2f}~{V4_PICK_ZONE_X[1]:.2f}，'
-        f'Y {V4_PICK_ZONE_Y[0]:.2f}~{V4_PICK_ZONE_Y[1]:.2f} mm（5x11=55点，间距 20 mm）',
+        pdf, CUT_X0 + CUT_W / 2, CUT_Y0 + 105.0,
+        f'工具可去范围（手测，X {V4_TOOL_ZONE_X[0]:.2f}~{V4_TOOL_ZONE_X[1]:.2f}），'
+        f'X<{V4_CAMERA_X_MIN_MM:.2f} 部分相机到不了，不能挑',
+        2.0, align='center', color=COLOR_TOOL_EDGE,
+    )
+    draw_mixed_text(pdf, CUT_X0 + 44.0, ty1 + 1.4, f'X={V4_TOOL_ZONE_X[0]:.2f}', 1.75, align='center', color=COLOR_TOOL_EDGE)
+
+    draw_mixed_text(
+        pdf, CUT_X0 + CUT_W / 2, CUT_Y0 + 95.5,
+        f'可挑取区（相机可到正上方 + 两把工具都可去）：X {V4_PICK_ZONE_X[0]:.2f}~{V4_PICK_ZONE_X[1]:.2f}，'
+        f'Y {V4_PICK_ZONE_Y[0]:.2f}~{V4_PICK_ZONE_Y[1]:.2f} mm（4x11=44点，间距 20 mm）',
         1.95, align='center', color=COLOR_PICK_EDGE,
     )
-    draw_mixed_text(pdf, CUT_X0 + 44.5, py1 + 1.2, f'X={V4_PICK_ZONE_X[0]:.2f}', 1.75, align='center', color=COLOR_PICK_EDGE)
+    draw_mixed_text(pdf, CUT_X0 + 244.0, py1 - 1.0, f'X={V4_PICK_ZONE_X[0]:.2f}', 1.75, align='center', color=COLOR_PICK_EDGE)
     draw_mixed_text(pdf, CUT_X0 + 136.0, py0 - 2.8, f'X={V4_PICK_ZONE_X[1]:.2f}', 1.75, align='center', color=COLOR_PICK_EDGE)
 
     pdf.saveState()
-    pdf.translate((px0 - 1.5) * mm, (CUT_Y0 + 66.0) * mm)
+    pdf.translate((px0 - 1.5) * mm, (CUT_Y0 + 100.0) * mm)
     pdf.rotate(90)
     draw_mixed_text(pdf, 0, 0, f'Y={V4_PICK_ZONE_Y[0]:.2f}', 1.75, align='center', color=COLOR_PICK_EDGE)
     pdf.restoreState()
 
     pdf.saveState()
-    pdf.translate((px1 + 2.8) * mm, (CUT_Y0 + 66.0) * mm)
+    pdf.translate((px1 + 2.8) * mm, (CUT_Y0 + 100.0) * mm)
     pdf.rotate(90)
     draw_mixed_text(pdf, 0, 0, f'Y={V4_PICK_ZONE_Y[1]:.2f}', 1.75, align='center', color=COLOR_PICK_EDGE)
     pdf.restoreState()
-
-    # 2. 相机可去下限线 X = 75.65（X<75.65 为标定斜视区）
-    _, cam_y = to_page(V4_CAMERA_X_MIN_MM, V4_C1_XY_MM[1])
-    line(pdf, CUT_X0, cam_y, CUT_X0 + CUT_W, cam_y, 0.30, color=COLOR_CAM, dash=(3.2, 1.6))
-    draw_mixed_text(
-        pdf, CUT_X0 + 244.0, cam_y - 2.4,
-        f'相机 X={V4_CAMERA_X_MIN_MM:.2f}',
-        1.7, align='center', color=COLOR_CAM,
-    )
     pdf.restoreState()
 
 
 def draw_legend(pdf):
-    """在裁切框上方绘制图例与斜视区说明。"""
-    y = 172.5
+    """在裁切框上方绘制图例。"""
+    y = 171.5
     items = [
-        (30.0, f'标定纸裁切线 ({CUT_W:.0f}x{CUT_H:.0f}, R{CUT_R:.1f}，适配 {V4_TRAY_LENGTH_MM:.0f}x{V4_TRAY_WIDTH_MM:.0f} 内腔)', COLOR_CUT, None, False),
-        (134.0, '工具1/工具2 均可去（手动实测，含余量）', COLOR_PICK_EDGE, None, True),
-        (216.0, f'相机可去下限 X={V4_CAMERA_X_MIN_MM:.2f}', COLOR_CAM, (3.2, 1.6), False),
+        (26.0, f'标定纸裁切线 ({CUT_W:.0f}x{CUT_H:.0f}, R{CUT_R:.1f}，适配 {V4_TRAY_LENGTH_MM:.0f}x{V4_TRAY_WIDTH_MM:.0f} 内腔)', COLOR_CUT, None, False),
+        (126.0, '可挑取区（相机正上方 + 双工具可去）', COLOR_PICK_EDGE, None, True),
+        (206.0, f'工具可去范围（手测，X<{V4_CAMERA_X_MIN_MM:.2f} 不可挑）', COLOR_TOOL_EDGE, (2.4, 1.4), False),
     ]
     for x, label, color, dash, filled in items:
         if filled:
@@ -248,20 +259,15 @@ def draw_legend(pdf):
             pdf.restoreState()
         else:
             line(pdf, x, y + 0.6, x + 7.5, y + 0.6, 0.35, color=color, dash=dash)
-        draw_mixed_text(pdf, x + 9.0, y - 0.3, label, 1.95, align='left', color=black)
-    draw_mixed_text(
-        pdf, PAGE_W / 2, 165.0,
-        f'相机可去下限 X={V4_CAMERA_X_MIN_MM:.2f}：X<{V4_CAMERA_X_MIN_MM:.2f} 的点相机无法移到正上方，标定时斜视拍摄；生产精定位目前到不了此区',
-        1.95, align='center', color=COLOR_CAM,
-    )
+        draw_mixed_text(pdf, x + 9.0, y - 0.3, label, 1.9, align='left', color=black)
 
 
 def draw_targets(pdf, paper_targets):
-    """按 V3 样式绘制 55 个靶点（圆环 3.7 mm、十字 10 mm、4 mm ArUco 黑框、T00–T54）。"""
-    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
+    """按 V3 样式绘制 44 个靶点（圆环 3.7 mm、十字 10 mm、4 mm ArUco 黑框、T00–T43）。"""
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     for index, (u, v) in paper_targets.items():
         x, y = CUT_X0 + float(u), CUT_Y0 + float(v)
-        # 在圆环与 ArUco 下铺纯白底，避免底色或线擦过边缘影响检测
+        # 在圆环与 ArUco 下铺纯白底，避免边界线靠近圆环外沿影响检测
         pdf.saveState()
         pdf.setFillColor(white)
         pdf.circle(x * mm, y * mm, 2.5 * mm, stroke=0, fill=1)
@@ -294,7 +300,7 @@ def draw(path, font_path, paper_targets):
     # 标题与说明（裁切线外上方）
     draw_mixed_text(
         pdf, PAGE_W / 2, 197.0,
-        f'燕窝二代挑取精度标定纸 V4 · 料盘专用 55 点（裁切 {CUT_W:.0f}x{CUT_H:.0f} mm，圆角 R{CUT_R:.1f} mm）',
+        f'燕窝二代挑取精度标定纸 V4 · 料盘专用 44 点（裁切 {CUT_W:.0f}x{CUT_H:.0f} mm，圆角 R{CUT_R:.1f} mm）',
         3.5, align='center',
     )
     draw_mixed_text(

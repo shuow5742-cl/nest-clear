@@ -5,7 +5,7 @@ V3_COLUMNS = 12
 V3_ROWS = 6
 V3_SPACING_MM = 20
 
-# V4 料盘专用标定纸（2026-12-01 实测料盘内腔 257x127 与手动实测双工具可达区）
+# V4 料盘专用标定纸（2026-12-01 实测料盘内腔 257x127、标定纸 255x125、生产可挑区 44 点）
 V4_TRAY_LENGTH_MM = 257.0   # 料盘内腔长边（沿模组 Y）
 V4_TRAY_WIDTH_MM = 127.0    # 料盘内腔短边（沿模组 X）
 V4_PAPER_LENGTH_MM = 255.0  # 标定纸裁切长边（沿模组 Y / 纸面 u，比内腔小约 2 mm）
@@ -15,15 +15,17 @@ V4_TRAY_CORNER_RADIUS_MM = 3.19  # 实测内腔圆角半径（标称 R3.0 mm）
 V4_PAPER_CORNER_RADIUS_MM = 3.7  # 标定纸裁切圆角半径（实测半径 + 约 0.5 mm 余量）
 V4_GLOBAL_TRAVEL = ((75.65, 170.0), (-39.2, 221.0), (-13.0, 0.0))
 V4_TOOL_OFFSETS_XY = ((29.349, 24.027), (29.996, -25.712))
-V4_CAMERA_X_MIN_MM = 75.65  # 相机可去 X 下限（X<75.65 的测点斜视拍摄）
-# 手动实测双工具均可去范围（距内腔边 X- 15, X+ 20, Y- 25, Y+ 25 mm，已含余量）
-V4_PICK_ZONE_X = (45.78, 137.78)
+V4_CAMERA_X_MIN_MM = 75.65  # 相机可到正上方 X 下限（X<75.65 不可挑）
+# 手动实测两把工具均可去范围（距内腔边 X- 15, X+ 20, Y- 25, Y+ 25 mm，已含余量）
+V4_TOOL_ZONE_X = (45.78, 137.78)
+V4_TOOL_ZONE_Y = (-11.67, 195.33)
+# 生产可挑区 = 手测两工具可去范围 ∩ 相机可到正上方
+V4_PICK_ZONE_X = (75.65, 137.78)
 V4_PICK_ZONE_Y = (-11.67, 195.33)
-V4_CENTER_XY_MM = (91.78, 91.83)
-V4_COLS_X = 5
+V4_CENTER_XY_MM = (106.715, 91.83)
+V4_COLS_X = 4
 V4_ROWS_Y = 11
 V4_SPACING_MM = 20.0
-V4_OBLIQUE_EDGE_MARGIN_PX = 300.0
 V4_DATE = '2026-12-01'
 
 
@@ -55,11 +57,11 @@ def v4_paper_to_module(u_mm, v_mm):
 
 
 def v4_nominal_targets():
-    """V4 55 个靶点在模组 XY 中的名义坐标（T00–T54）。
+    """V4 44 个靶点在模组 XY 中的名义坐标（T00–T43）。
 
-    编号规则：按模组 X 由小到大分 5 排（r=0..4，对应 X=51.78/71.78/91.78/111.78/131.78，
+    编号规则：按模组 X 由小到大分 4 排（r=0..3，对应 X=76.715/96.715/116.715/136.715，
     在横向打印纸上从上到下），每排按模组 Y 由小到大分 11 列（c=0..10，对应
-    Y=91.83+20*(c-5)，在横向打印纸上从左到右），编号 index = r * 11 + c（0..54）。
+    Y=91.83+20*(c-5)，在横向打印纸上从左到右），编号 index = r * 11 + c（0..43）。
     """
     cx, cy = V4_CENTER_XY_MM
     xs = [round(cx + (r - (V4_COLS_X - 1) / 2) * V4_SPACING_MM, 6) for r in range(V4_COLS_X)]
@@ -71,7 +73,7 @@ def v4_nominal_targets():
 
 
 def v4_paper_targets():
-    """V4 55 个靶点在纸面 (u, v) 坐标系中的名义坐标（mm，原点在 C1）。"""
+    """V4 44 个靶点在纸面 (u, v) 坐标系中的名义坐标（mm，原点在 C1）。"""
     return {
         i: np.array(v4_module_to_paper(xy[0], xy[1]), dtype=float)
         for i, xy in v4_nominal_targets().items()
@@ -102,14 +104,10 @@ def _extend(base, additions):
     return base + tuple(i for i in additions if i not in base)
 
 
-# V4 加密轮次：5 → 9 → 15 → 28 → 55，严格嵌套复用已测点。
-_V4_R1 = (_v4_pt(0, 0), _v4_pt(0, 10), _v4_pt(4, 0), _v4_pt(4, 10), _v4_pt(2, 5))
-_V4_R2 = _extend(_V4_R1, (_v4_pt(0, 5), _v4_pt(4, 5), _v4_pt(2, 0), _v4_pt(2, 10)))
-_V4_R3 = _extend(_V4_R2, (_v4_pt(0, 2), _v4_pt(2, 2), _v4_pt(4, 2), _v4_pt(0, 8), _v4_pt(2, 8), _v4_pt(4, 8)))
-_V4_R4 = _extend(
-    _V4_R3,
-    tuple(_v4_pt(r, c) for r in range(V4_COLS_X) for c in (0, 2, 5, 8, 10))
-    + (_v4_pt(1, 3), _v4_pt(2, 4), _v4_pt(3, 7)),
-)
+# V4 加密轮次：5 → 9 → 15 → 28 → 44，严格嵌套复用已测点。
+_V4_R1 = (_v4_pt(0, 0), _v4_pt(0, 10), _v4_pt(3, 0), _v4_pt(3, 10), _v4_pt(1, 5))
+_V4_R2 = _extend(_V4_R1, (_v4_pt(0, 5), _v4_pt(3, 5), _v4_pt(2, 0), _v4_pt(2, 10)))
+_V4_R3 = _extend(_V4_R2, (_v4_pt(0, 2), _v4_pt(1, 2), _v4_pt(3, 2), _v4_pt(0, 8), _v4_pt(2, 8), _v4_pt(3, 8)))
+_V4_R4 = _extend(_V4_R3, tuple(_v4_pt(r, c) for r in range(V4_COLS_X) for c in (0, 2, 3, 5, 7, 8, 10)))
 _V4_R5 = _extend(_V4_R4, tuple(_v4_pt(r, c) for r in range(V4_COLS_X) for c in range(V4_ROWS_Y)))
 V4_ROUNDS = (_V4_R1, _V4_R2, _V4_R3, _V4_R4, _V4_R5)

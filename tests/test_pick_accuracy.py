@@ -352,7 +352,7 @@ def test_field_reachable_constant(tool):
 
 
 def test_field_table_and_failure():
-    e=field_engine()
+    e=field_engine(verify_tol_mm=0.1)
     assert run(e,lambda x,y:(.002*(x-130),.001*(y-70)))=='confirm', e.failure
     assert set(e.plans['B']) == {f'T{i:02d}' for i in e.available}
     assert len(e.plans['repeat'])==3 and e.candidate['type']=='table'

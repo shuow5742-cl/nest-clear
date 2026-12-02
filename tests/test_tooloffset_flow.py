@@ -86,7 +86,7 @@ class Camera(AsyncRequestWorker):
             center = np.asarray(V4_CENTER_XY_MM)
             origin = center
             layout = {i: pt - center for i, pt in v4_nominal_targets().items()}
-            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         else:
             layout = nominal_targets()
             d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -124,7 +124,7 @@ def rig(tmp_path, request):
         tools=((29.349, 24.027, 0.), (29.996, -25.712, 0.)) if v4 else ((0., 0., 0.), (0., 0., 0.)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(directory)),
         travel=((0, 260), (-60, 200), (-15, 0)) if v3 else cfg.travel if v4 else ((80, 180), (-10, 150), (-15, 0)),
-        camera_calibration={**cfg.camera_calibration, 'start_xyz': [91.78, 91.83, -5.] if v4 else [130., 70., -5.], 'board_thickness_mm': 0.},
+        camera_calibration={**cfg.camera_calibration, 'start_xyz': [106.715, 91.83, -5.] if v4 else [130., 70., -5.], 'board_thickness_mm': 0.},
         tool_offset={**cfg.tool_offset, 'settle_window_s': .001},
         pick_accuracy={**cfg.pick_accuracy, 'sheet': 'v3' if v3 else 'v4' if v4 else cfg.pick_accuracy['sheet']},
     )
