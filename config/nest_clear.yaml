@@ -261,7 +261,7 @@ tool_offset:
     frame_std_max_px: 0.3
 
 pick_accuracy:
-  sheet: v3  # v2 使用旧菲林流程
+  sheet: v4  # v4 为料盘专用 44 点；v3/v2 仍可选
   sheet_long_axis: y  # V3 纸面长边平行模组 Y；x 为横放
   use_for_pick_z: false  # 生产启用 V3 Z，主流程菲林测试沿用原 Z
   paper_thickness_mm: 0.10  # 千分尺 5 点均值

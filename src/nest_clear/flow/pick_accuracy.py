@@ -92,7 +92,7 @@ class PickAccuracy(ToolOffset):
         s=self._blackboard.read('pickaccuracy_session',None); e=s.get('engine') if s else None
         fields={'phase':phase,'message':message,'tool':s.get('tool') if s else self._blackboard.read('plc_tool_id'),
                 'plc_tool_id':self._blackboard.read('plc_tool_id'),'command_seq':reader(self.ctx).last_seq,
-                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v3'),
+                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v4'),
                 'z_jitter_mm':getattr(self,'z_jitter_mm',None)}
         if s: fields['existing']=existing(self.ctx,s['path'],s['hash'])
         if e:

@@ -1826,7 +1826,7 @@ class App:
         self.pickacc_message.config(text=getattr(self, 'pickacc_command_message', '') or ('上一条命令处理中' if self.pickacc_pending else data.get('message')) or '等待 PLC 请求', fg=COLORS['red'] if getattr(self, 'pickacc_command_message', '') else COLORS['blue'] if phase=='z_step' else INK)
         self.pickacc_start.config(state='normal' if phase=='select' and tool in (1, 2) and not self.pickacc_pending else 'disabled')
         self.pickacc_calculate.config(state='normal' if phase=='tool_in_place' and not self.pickacc_pending else 'disabled')
-        v3 = data.get('sheet') == 'v3'
+        v3 = data.get('sheet') in ('v3', 'v4')
         if v3:
             self.pickacc_record_z.grid_remove()
         else:
@@ -1917,6 +1917,7 @@ class App:
         planned.add(data.get('target'))
         verification={x.get('target') for x in data.get('queue',[]) if x.get('stage')=='verify'}
         skipped={x.get('target') for x in data.get('skipped',[])}
+        planned.update(skipped)
         for label,xy in (data.get('predicted') or {}).items():
             if label not in planned or not (xmin<=xy[0]<=xmax and ymin<=xy[1]<=ymax): continue
             x,y=pos(*xy)
@@ -1935,10 +1936,14 @@ class App:
             if s.get('verification'): c.create_polygon(x,y-5,x+5,y,x,y+5,x-5,y,fill=color)
             else: c.create_oval(x-4,y-4,x+4,y+4,fill=color,outline=color)
             c.create_line(x,y,x+r[0]*multiplier*scale,y-r[1]*multiplier*scale,fill=color,width=2,arrow='last',arrowshape=(8,10,4))
-        for xval in range(80,181,20):
-            x,y=pos(xval,-10); c.create_line(x,y,x,y+4,fill=INK); c.create_text(x,y+6,text=str(xval),anchor='n',fill=INK,font=(self.theme.body[0],8))
-        for yval in range(-10,151,20):
-            x,y=pos(80,yval); c.create_line(x-4,y,x,y,fill=INK); c.create_text(x-7,y,text=str(yval),anchor='e',fill=INK,font=(self.theme.body[0],8))
+        x_start = int(math.ceil(xmin / 20.0) * 20)
+        x_end = int(math.floor(xmax / 20.0) * 20)
+        for xval in range(x_start, x_end + 1, 20):
+            x,y=pos(xval,ymin); c.create_line(x,y,x,y+4,fill=INK); c.create_text(x,y+6,text=str(xval),anchor='n',fill=INK,font=(self.theme.body[0],8))
+        y_start = int(math.ceil(ymin / 20.0) * 20)
+        y_end = int(math.floor(ymax / 20.0) * 20)
+        for yval in range(y_start, y_end + 1, 20):
+            x,y=pos(xmin,yval); c.create_line(x-4,y,x,y,fill=INK); c.create_text(x-7,y,text=str(yval),anchor='e',fill=INK,font=(self.theme.body[0],8))
         c.create_text(b[0]+20,a[1]+6,text='X mm',anchor='nw',fill=INK,font=(self.theme.body[0],8))
         c.create_text(a[0]-8,b[1]-2,text='Y mm',anchor='se',fill=INK,font=(self.theme.body[0],8))
         target=(data.get('predicted') or {}).get(data.get('target'))
@@ -1967,7 +1972,7 @@ class App:
             nodes=entry.get('z_nodes') or []; zs=[n['z'] for n in nodes if isinstance(n.get('z'),(int,float))]
             rng=f"{min(zs):.3f}~{max(zs):.3f} mm" if zs else '—'
             return f"Z 表 {len(nodes)} 节点 ({rng}, Z_ref={entry.get('z_ref',0.0):.3f})"
-        verification = '' if candidate.get('sheet') == 'v3' else f"\n验证：{len(valid)} 点通过，最大 {max(valid,default=0):.3f} mm"
+        verification = '' if candidate.get('sheet') in ('v3', 'v4') else f"\n验证：{len(valid)} 点通过，最大 {max(valid,default=0):.3f} mm"
         tk.Label(top,text=f"旧 XY：{pickacc_type(old.get('type'))} {prior or str(len(old.get('nodes',[])))+' 节点'}\n新 XY：{pickacc_type(candidate.get('type'))} {current or str(len(candidate.get('nodes',[])))+' 节点'}\n均值差：{delta}\n旧 Z：{z_desc(old)}\n新 Z：{z_desc(candidate)}{verification}",justify='left',font=self.theme.body,padx=25,pady=15).pack()
         row=tk.Frame(top); row.pack(); ttk.Button(row,text='覆盖保存',command=lambda:self.pickacc_command('pickacc_confirm',{'accept':True})).pack(side='left',padx=15,pady=10); ttk.Button(row,text='不保存',command=lambda:self.pickacc_command('pickacc_confirm',{'accept':False})).pack(side='left',padx=15,pady=10)
         top.protocol('WM_DELETE_WINDOW',lambda:self.pickacc_command('pickacc_confirm',{'accept':False}))

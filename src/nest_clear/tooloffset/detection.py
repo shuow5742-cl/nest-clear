@@ -25,7 +25,7 @@ class Target:
 def detect(image, *, sheet="v2"):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     dictionary_id = cv2.aruco.DICT_4X4_100 if sheet == "v3" else cv2.aruco.DICT_4X4_50
-    valid_ids = range(1, 73) if sheet == "v3" else range(32)
+    valid_ids = range(1, 73) if sheet == "v3" else range(44) if sheet == "v4" else range(32)
     dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
     corners, ids, _ = cv2.aruco.ArucoDetector(dictionary).detectMarkers(gray)
     if ids is None:

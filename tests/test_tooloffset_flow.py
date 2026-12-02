@@ -81,6 +81,12 @@ class Camera(AsyncRequestWorker):
             from nest_clear.pickaccuracy.layout import v3_nominal_targets
             layout = v3_nominal_targets('x')
             d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
+        elif self.sheet == 'v4':
+            from nest_clear.pickaccuracy.layout import V4_CENTER_XY_MM, v4_nominal_targets
+            center = np.asarray(V4_CENTER_XY_MM)
+            origin = center
+            layout = {i: pt - center for i, pt in v4_nominal_targets().items()}
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         else:
             layout = nominal_targets()
             d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -110,15 +116,17 @@ def rig(tmp_path, request):
     camera_path = directory / 'camera.yaml'
     camera_state = getattr(request, 'param', 'ready')
     v3 = camera_state == 'v3'
+    v4 = camera_state == 'v4'
     if camera_state != 'missing':
         camera_path.write_text('test')
     cfg = replace(
         cfg,
         tools=((0., 0., 0.), (0., 0., 0.)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(directory)),
-        travel=((0, 260), (-60, 200), (-15, 0)) if v3 else ((80, 180), (-10, 150), (-15, 0)),
-        camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., -5.], 'board_thickness_mm': 0.},
+        travel=((0, 260), (-60, 200), (-15, 0)) if v3 else cfg.travel if v4 else ((80, 180), (-10, 150), (-15, 0)),
+        camera_calibration={**cfg.camera_calibration, 'start_xyz': [107.825, 91.74, -5.] if v4 else [130., 70., -5.], 'board_thickness_mm': 0.},
         tool_offset={**cfg.tool_offset, 'settle_window_s': .001},
+        pick_accuracy={**cfg.pick_accuracy, 'sheet': 'v3' if v3 else 'v4' if v4 else cfg.pick_accuracy['sheet']},
     )
     cal = Calibration(np.array([[2000., 0, 2000], [0, 2000., 1500], [0, 0, 1]]), np.zeros(5), np.diag([1., -1., -1.]), np.zeros(3), -105., placeholder=camera_state == 'placeholder')
     events = EventRecorder(tmp_path, run=True)
@@ -129,6 +137,8 @@ def rig(tmp_path, request):
     if v3:
         camera.sheet = 'v3'
         camera.angle += math.pi / 2
+    elif v4:
+        camera.sheet = 'v4'
     for w in (plc, camera, ToolOffsetWorker()):
         clock.attach_worker(w)
     batch = build_batch(board, cfg, [], RequestTracker(0), events, calibration=cal, calibration_path=camera_path)

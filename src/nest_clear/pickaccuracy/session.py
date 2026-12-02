@@ -6,13 +6,13 @@ import numpy as np
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.geometry import pixel_to_module
-from .layout import V3_ROUNDS, v3_nominal_targets
+from .layout import V3_ROUNDS, V4_ROUNDS, v3_nominal_targets, v4_nominal_targets
 from .store import evaluate
 
 DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
-                sheet='v3', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
+                sheet='v4', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
                 z_flat_tol_mm=.1, z_settle_samples=6, z_settle_window_s=.5,
@@ -23,9 +23,11 @@ class Session(OffsetSession):
     def __init__(self, calibration, start, travel, config, tool, offsets, fine_half, board_thickness_mm=0., prior=None):
         super().__init__(calibration, start, travel, config, 'center', tool, board_thickness_mm)
         self.cfg = {**self.cfg, **DEFAULTS, **config}
-        self.is_v3 = self.cfg['sheet'] == 'v3'
+        self.is_v4 = self.cfg['sheet'] == 'v4'
+        self.is_v3 = self.cfg['sheet'] in ('v3', 'v4')
+        self.rounds = V4_ROUNDS if self.is_v4 else V3_ROUNDS
         if self.is_v3:
-            self.nominal = v3_nominal_targets(self.cfg['sheet_long_axis'])
+            self.nominal = v4_nominal_targets() if self.is_v4 else v3_nominal_targets(self.cfg['sheet_long_axis'])
             self.cal = film_calibration(calibration, self.cfg['paper_thickness_mm'], board_thickness_mm)
         self.round_number = 0
         self.z_result = {}
@@ -304,15 +306,22 @@ class Session(OffsetSession):
     def _plan_v3_round(self):
         self.round_number += 1
         stage = f'round{self.round_number}'
-        targets = V3_ROUNDS[self.round_number - 1]
+        targets = self.rounds[self.round_number - 1]
         measured = {int(s['target'][1:]) for s in self._fit_samples()}
         needed = [i for i in targets if i not in measured]
-        self.plans[stage] = [f'T{i:02d}' for i in needed]
-        unreachable = [f'T{i:02d}' for i in needed if self._reachable(i, stage) is None]
-        if unreachable:
+        reachable = []
+        unreachable = []
+        for i in needed:
+            if self._reachable(i, stage) is None:
+                unreachable.append(f'T{i:02d}')
+            else:
+                reachable.append(i)
+        if unreachable and not self.is_v4:
+            self.plans[stage] = [f'T{i:02d}' for i in needed]
             self._fail(f'第 {self.round_number} 轮目标不可达：' + '、'.join(unreachable))
             return
-        self._queue(needed, stage)
+        self.plans[stage] = [f'T{i:02d}' for i in reachable]
+        self._queue(reachable, stage)
 
     def progress(self):
         if not self.is_v3 or not self.round_number:
@@ -320,28 +329,35 @@ class Session(OffsetSession):
         return {
             'round_number': self.round_number,
             'measured_count': len(self._fit_samples()),
-            'planned_count': len(V3_ROUNDS[self.round_number - 1]),
+            'planned_count': len(self.rounds[self.round_number - 1]),
             'next_target': f'T{self.current:02d}' if self.phase not in ('confirm', 'failed') and self.current is not None else None,
         }
 
     def _advance_v3(self):
         rows = self._fit_samples()
-        targets = V3_ROUNDS[self.round_number - 1]
-        missing = {f'T{i:02d}' for i in targets} - {s['target'] for s in rows}
-        if missing:
-            return self._fail('本轮目标未测得：' + '、'.join(sorted(missing)))
+        targets = self.rounds[self.round_number - 1]
+        measured_labels = {s['target'] for s in rows}
+        if not self.is_v4:
+            missing = {f'T{i:02d}' for i in targets} - measured_labels
+            if missing:
+                return self._fail('本轮目标未测得：' + '、'.join(sorted(missing)))
+        last_round = self.round_number == len(self.rounds)
+        if not rows:
+            if not last_round:
+                self._plan_v3_round()
+                return self._move_next()
+            return self._fail('无可达测点')
         mean, fixed = self._constant(rows)
         self.decision['fixed'] = fixed
         self.z_result = self._classify_v3_z(rows)
         planar = self.z_result['z_decision']['planar']
-        last_round = self.round_number == len(V3_ROUNDS)
         if not (fixed and planar) and not last_round:
             self._plan_v3_round()
             return self._move_next()
         if fixed:
             self.candidate = {'type': 'constant', 'constant_xy': mean.tolist()}
         else:
-            self.b_nodes = targets
+            self.b_nodes = [i for i in targets if f'T{i:02d}' in measured_labels] if self.is_v4 else targets
             try:
                 self.candidate = self._table()
             except ValueError as exc:
@@ -375,7 +391,7 @@ class Session(OffsetSession):
         result = {'z_decision': decision}
         if decision['planar']:
             result.update(z_type='plane', z_plane=decision['plane'])
-        elif self.round_number == len(V3_ROUNDS):
+        elif self.round_number == len(self.rounds):
             result.update(z_type='table', z_nodes=[
                 {'target': s['target'], 'x': float(x), 'y': float(y), 'z': float(value), 'n': 1}
                 for s, (x, y), value in zip(rows, xy, z)

@@ -307,7 +307,7 @@ class Application:
             from nest_clear.flow.pick_accuracy import existing as accuracy_existing
             accuracy = accuracy_existing(SimpleNamespace(config=config), Path(config.tool_calibration.directory) / 'pick_compensation.yaml', metadata['calibration_sha256'])
             self.events.emit('pickacc_state', phase='idle', message='等待 PLC 请求', existing=accuracy,
-                             sheet=config.pick_accuracy.get('sheet', 'v3'),
+                             sheet=config.pick_accuracy.get('sheet', 'v4'),
                              use_for_pick_z=config.pick_accuracy.get('use_for_pick_z', False))
             from nest_clear.depthcal.exposure import load_depthcal_exposure
             depth_exp = load_depthcal_exposure(self.events.directory, config.depth_calibration)

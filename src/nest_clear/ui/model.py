@@ -262,7 +262,7 @@ def pickacc_z_summary_text(data):
     z_src = candidate if candidate.get('z_type') else z_summary
     z_type = z_src.get('z_type')
     z_decision = z_src.get('z_decision') or {}
-    if data.get('sheet') == 'v3':
+    if data.get('sheet') in ('v3', 'v4'):
         if z_decision:
             plane = z_decision.get('plane')
             mode = '通过，采用平面' if z_decision.get('planar') else '未通过，采用 Z 表' if z_type == 'table' else '未通过，继续加点'

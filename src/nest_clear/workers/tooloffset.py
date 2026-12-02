@@ -707,8 +707,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
             path.parent.mkdir(parents=True, exist_ok=True)
             if not cv2.imwrite(str(path), image): raise OSError(f'保存工具偏移原图失败：{path}')
             raw = str(path.relative_to(ctx.events.directory))
-        if session.get('kind') == 'pickacc' and session.get('sheet') == 'v3':
-            targets = detect(image, sheet='v3')
+        if session.get('kind') == 'pickacc' and session.get('sheet') in ('v3', 'v4'):
+            targets = detect(image, sheet=session['sheet'])
         else:
             targets = detect(image)
         principal = (float(ctx.calibration.K[0,2]), float(ctx.calibration.K[1,2]))
