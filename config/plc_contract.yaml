@@ -18,7 +18,12 @@ registers:
   address: 40905
   type: UINT16
   direction: PLC→PC
-  description: 90–131 中 1 为工具偏移标定、2 为换针对刀。150–156 中为工具号 1 或 2
+  description: 90–131 中 1 为工具偏移标定、2 为换针对刀。150–156 中原样回显到 40935
+- name: plc_pickacc_tool_id
+  address: 40906
+  type: UINT16
+  direction: PLC→PC
+  description: 挑取精度标定工具号，仅 150–156 使用，1 为工具1，2 为工具2
 - name: actual_x
   address: 40911
   type: REAL32

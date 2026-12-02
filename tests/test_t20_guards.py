@@ -62,7 +62,7 @@ def test_task_double_read_retries():
     class IO:
         values = iter([1, 20, 2, 2, 60, 2])
         def read_u16(self, address): return next(self.values)
-    assert Handshake(IO(), contract).read_request() == (2, 60, None)
+    assert Handshake(IO(), contract).read_request() == (2, 60, None, None)
 
 def test_exposure_readback_mismatch():
     class BadCamera(Camera):

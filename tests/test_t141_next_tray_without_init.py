@@ -89,7 +89,7 @@ class _FakePlcWorker(AsyncRequestWorker):
     def execute(self, payload: dict[str, Any]) -> Any:
         op = payload["operation"]
         if op == "request":
-            return self.pending_request
+            return (*self.pending_request, None)
         if op == "actual":
             return self.actual_pose
         if op == "reply":

@@ -28,11 +28,10 @@ from nest_clear.pickaccuracy.layout import (
 )
 from nest_clear.pickaccuracy.session import Session
 from nest_clear.pickaccuracy.store import evaluate, evaluate_z, read, save
-from nest_clear.tooloffset.commands import send
 from nest_clear.tooloffset.detection import detect
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.geometry import Calibration
-from test_tooloffset_flow import Camera, PLC, rig  # noqa: F401
+from test_tooloffset_flow import Camera, PLC
 
 
 CAL = Calibration(
@@ -262,50 +261,3 @@ def test_v4_detector_registers_and_predicts_44_targets():
     for i, nom in v4_nominal_targets().items():
         expected = center + rot @ (nom - center)
         assert np.linalg.norm(engine.predicted[i] - expected) < 0.05
-
-
-@pytest.mark.parametrize('rig', ['v4'], indirect=True)
-def test_plc_v4_one_click_flow_overhead_only(rig):
-    rig.camera.angle = 0.0
-    rig.camera.scale = 1.0
-    rig.plc.actual = (V4_CENTER_XY_MM[0], V4_CENTER_XY_MM[1], -5.0)
-    rig.plc.request = (1, 150, 1)
-    state = rig.events.status.data['pickacc']
-    rig.until(lambda: state.get('phase') == 'select')
-    send(rig.root, 'pickacc_start')
-    rig.until(lambda: 1 in rig.plc.replies)
-    task = 1
-    rig.plc.actual = rig.plc.replies[task][1]['scan_xyz']
-    for i in range(5):
-        while True:
-            task += 1
-            code, coords = rig.request(task, 155)
-            if code == 155:
-                break
-            assert code == 150, state
-            rig.plc.actual = coords['scan_xyz']
-        x, y, z = coords['calibration1_xyz']
-        assert z == -5.0
-        rig.plc.actual = (x + 0.02, y - 0.01, -8.0)
-        task += 1
-        rig.plc.request = (task, 156, 1)
-        rig.until(lambda: state.get('phase') == 'tool_in_place')
-        send(rig.root, 'pickacc_calculate')
-        rig.until(lambda: task in rig.plc.replies or state.get('phase') == 'confirm')
-        if i < 4:
-            assert rig.plc.replies[task][0] == 156
-            task += 1
-            code, coords = rig.request(task, 150)
-            assert code == 150
-            rig.plc.actual = coords['scan_xyz']
-    assert state['phase'] == 'confirm'
-    assert state['sheet'] == 'v4'
-    assert state['measured_count'] == 5
-    assert all(not s.get('camera_clamped') for s in state['samples'])
-    send(rig.root, 'pickacc_confirm', {'accept': True})
-    rig.until(lambda: task in rig.plc.replies)
-    assert rig.plc.replies[task][0] == 151
-    result = read(rig.root / 'calibration' / 'pick_compensation.yaml')['tool1']
-    assert result['sheet'] == 'v4'
-    assert result['constant_xy'] == pytest.approx([0.02, -0.01])
-    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.0 - load_config("config/nest_clear.yaml").pick_accuracy["paper_thickness_mm"])

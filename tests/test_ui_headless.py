@@ -235,16 +235,17 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         ui.update_offset({'plc_tool_id': 1, 'tooloffset': {'phase': 'failed', 'tool': 1, 'plc_tool_id': 1, 'message': '会碰到标定尖', 'failure_code': 'TOOLOFFSET-COLLISION', 'failure_what': '预测间隙 0.7mm', 'failure_where': '防撞', 'failure_hint': '抬高 Z'}, 'command_seq': 0})
         assert ui.offset_abort.options['state'] == 'disabled'
         assert 'TOOLOFFSET-COLLISION' in ui.offset_failure_detail.options['text']
-        ui.update_pickacc({'pickacc':{'phase':'select'},'command_seq':0})
-        assert ui.pickacc_start.options['state'] == 'disabled'
+        ui.update_pickacc({'pickacc':{'phase':'idle'},'command_seq':0})
+        assert ui.pickacc_plc_id.options['text'] == '40906=—'
+        assert not hasattr(ui, 'pickacc_start')
         assert not hasattr(ui, 'pickacc_buttons')
-        ui.update_pickacc({'pickacc':{'phase':'select','tool':2,'plc_tool_id':2},'command_seq':0})
+        ui.update_pickacc({'pickacc':{'phase':'moving','tool':2,'pickacc_tool_id':2},'command_seq':0})
         assert ui.pickacc_heading.options['text'] == '当前：工具2（PLC 指定）'
-        assert ui.pickacc_plc_id.options['text'] == '40905=2'
+        assert ui.pickacc_plc_id.options['text'] == '40906=2'
         ui.update_tip({'phase':'confirm_move','tool':1,'plc_tool_id':2})
         assert ui.tip_heading.options['text'] == '当前：工具1（PLC 功能码指定）'
         assert ui.tip_plc_id.options['text'] == '40905=2'
-        assert ui.pickacc_start.options['state'] == 'normal'
+        assert ui.pickacc_abort.options['state'] == 'normal'
         ui.update_pickacc({'pickacc':{'phase':'tool_in_place','tool':2,'target':'T12','predicted':{'T12':[100,50]},'samples':[{'target':'T12','target_xy_mm':[100,50],'residual_xy_mm':[.02,.01]}]},'command_seq':0})
         assert ui.pickacc_calculate.options['state'] == 'normal'
         assert ui.pickacc_record_z.options['state'] == 'disabled'
@@ -931,7 +932,7 @@ def test_exposure_sweep_ack_matches_request(monkeypatch):
     assert not ui.sweep_pending
 
 
-def test_pick_z_banner_warns_when_uncalibrated(tmp_path, monkeypatch):
+def test_pick_z_banner_shows_fallback_when_idle(tmp_path, monkeypatch):
     import sys
     for module in ('cv2', 'numpy', 'yaml'):
         monkeypatch.setitem(sys.modules, module, None)
@@ -961,7 +962,7 @@ def test_pick_z_banner_warns_when_uncalibrated(tmp_path, monkeypatch):
     ui.file_data = lambda path: ({'mode':'空闲','pickacc':{'existing':{'tool1':{'type':'constant'},'tool2':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True}}}} if path.name == 'main_status.json' else original_fd(path))
     ui.refresh()
     assert ui.pick_z_banner.visible
-    assert '工具1 未做下针深度标定' in ui.pick_z_banner.options['text']
+    assert ui.pick_z_banner.options['text'] == '提示：工具1 尚无挑取精度标定的下针 Z，主流程暂用 pick_depth_z'
     ui.file_data = lambda path: ({'mode':'空闲','pickacc':{'existing':{'tool1':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True},'tool2':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True}}}} if path.name == 'main_status.json' else original_fd(path))
     ui.refresh()
     assert not ui.pick_z_banner.visible

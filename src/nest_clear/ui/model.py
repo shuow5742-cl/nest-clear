@@ -6,7 +6,8 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
-from nest_clear.display import format_number
+from nest_clear.display import format_number, pick_z_fallback_notice
+from nest_clear.flow.modes import Mode
 from nest_clear.paths import tooltip_preview_file
 from nest_clear.baseline.focus_rules import (
     BASELINE_RULE,
@@ -294,6 +295,15 @@ def pickacc_z_missing_tools(existing, *, use_for_pick_z=False):
         if not (legacy or (use_for_pick_z and calibrated)):
             missing.append(tool)
     return missing
+
+
+def pickacc_z_banner_text(mode, accuracy):
+    if mode == Mode.PICK_ACCURACY.value:
+        return ''
+    existing = accuracy.get('existing') or {}
+    missing = pickacc_z_missing_tools(existing, use_for_pick_z=accuracy.get('use_for_pick_z', False))
+    return '；'.join(pick_z_fallback_notice(tool, calibrated=existing[f'tool{tool}'].get('z_calibrated'))
+                    for tool in missing)
 
 
 def pickacc_stage(value):

@@ -179,8 +179,6 @@ def test_paper_correction_respects_z_travel_without_committing_xy():
 def test_plc_v3_one_click_reads_stable_xyz_and_saves(rig):
     rig.plc.request = (1, 150, 1)
     state = rig.events.status.data['pickacc']
-    rig.until(lambda: state.get('phase') == 'select')
-    send(rig.root, 'pickacc_start')
     rig.until(lambda: 1 in rig.plc.replies)
     task = 1
     rig.plc.actual = rig.plc.replies[task][1]['scan_xyz']

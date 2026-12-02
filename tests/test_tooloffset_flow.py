@@ -12,6 +12,7 @@ from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker import AsyncRequestWorker
 from autoweaver.worker.clock import BTClock
 
+from nest_clear.comm.function_codes import uses_pickacc_tool_id
 from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
 from nest_clear.flow.context import RequestTracker
@@ -40,7 +41,9 @@ class PLC(AsyncRequestWorker):
     def execute(self, payload):
         op = payload['operation']
         if op == 'request':
-            return self.request
+            task, code, tool_id, *pickacc = self.request
+            pickacc_tool_id = tool_id if uses_pickacc_tool_id(code) else None
+            return task, code, tool_id, pickacc[0] if pickacc else pickacc_tool_id
         if op == 'actual':
             self.reads += 1
             delta = self.jitter * (1 if self.reads % 2 else -1)
@@ -154,12 +157,12 @@ def rig(tmp_path, request):
             time.sleep(.001)
         raise AssertionError('等待超时')
 
-    def submit_request(task, code, tool_id=1):
-        plc.request = (task, code, tool_id)
+    def submit_request(task, code, tool_id=1, *, pickacc_tool_id=None):
+        plc.request = (task, code, tool_id) if pickacc_tool_id is None else (task, code, tool_id, pickacc_tool_id)
         until(lambda: task in plc.replies)
         return plc.replies[task]
 
-    yield SimpleNamespace(plc=plc, camera=camera, batch=batch, events=events, until=until, request=submit_request, root=tmp_path, cfg=cfg)
+    yield SimpleNamespace(plc=plc, camera=camera, clock=clock, batch=batch, events=events, until=until, request=submit_request, root=tmp_path, cfg=cfg)
     clock.shutdown()
 
 

@@ -160,21 +160,16 @@ def test_production_and_picking_enforce_new_global_travel(tmp_path: Path) -> Non
 
 def test_pick_accuracy_uses_new_global_travel(pickacc_rig) -> None:
     """c) pick_accuracy 使用新全局行程（不再与旧 80..180/-10..150/-15..0 取交集）。"""
-    from nest_clear.tooloffset.commands import send
-
     cfg = load_config(ROOT / "config/nest_clear.yaml", require_tools=False)
     object.__setattr__(pickacc_rig.cfg, "travel", cfg.travel)
     # 起始点设在新全局内、旧安全行程外（X=76.5 < 80, Y=200 > 150）
     pickacc_rig.cfg.camera_calibration["start_xyz"] = [76.5, 200.0, -3.0]
 
     pickacc_rig.plc.request = (1, 150, 1)
-    pickacc_rig.until(lambda: pickacc_rig.events.status.data["pickacc"].get("phase") == "select")
+    pickacc_rig.until(lambda: 1 in pickacc_rig.plc.replies)
     session = pickacc_rig.batch.blackboard.read("pickaccuracy_session")
     assert session["travel"] == NEW_GLOBAL_TRAVEL
 
-    # 启动后下发起点成功
-    send(pickacc_rig.root, "pickacc_start")
-    pickacc_rig.until(lambda: 1 in pickacc_rig.plc.replies)
     assert pickacc_rig.plc.replies[1][0] == 150
     assert pickacc_rig.plc.replies[1][1]["scan_xyz"] == (76.5, 200.0, -3.0)
 

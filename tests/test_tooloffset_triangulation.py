@@ -309,7 +309,7 @@ class _SimPLC(AsyncRequestWorker):
     def execute(self, payload):
         op = payload["operation"]
         if op == "request":
-            return self.request
+            return (*self.request, None)
         if op == "actual":
             actual = self.first_actual or self.actual
             self.first_actual = None

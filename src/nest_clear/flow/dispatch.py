@@ -101,8 +101,12 @@ class CheckToolID(Instant):
 
     def perform(self) -> None:
         bb = self._blackboard
-        func, tool_id, mode = (bb.read(key) for key in ("request_func", "plc_tool_id", "mode"))
-        if func in (150, 155, 156):
+        func, mode = (bb.read(key) for key in ("request_func", "mode"))
+        pickacc = func in (150, 155, 156)
+        tool_key = "pickacc_tool_id" if pickacc else "plc_tool_id"
+        address = 40906 if pickacc else 40905
+        tool_id = bb.read(tool_key)
+        if pickacc:
             session = bb.read("pickaccuracy_session", None)
             expected = session["tool"] if session else None
             page = "pickacc_state"
@@ -115,9 +119,10 @@ class CheckToolID(Instant):
         valid_ids = (1, 2, 3) if func in (100, 110, 130) else (1, 2)
         if tool_id not in valid_ids:
             choices = "1、2 或 3" if 3 in valid_ids else "1 或 2"
-            reason = f"40905={tool_id} 非法，必须为 {choices}"
+            reason = (f"PLC 40906={tool_id} 非法，挑取精度标定要求 1 或 2" if pickacc
+                      else f"40905={tool_id} 非法，必须为 {choices}")
         elif expected is not None and tool_id != expected:
-            reason = f"流程中 40905 从 {expected} 变为 {tool_id}"
+            reason = f"流程中 {address} 从 {expected} 变为 {tool_id}"
         elif func == 90 and tool_id != 1:
             reason = f"工具偏移标定要求 40905=1，实际为 {tool_id}"
         elif func in (100, 110, 130) and tool_id == 1 and not bb.read("tooloffset_session", None):
@@ -126,11 +131,11 @@ class CheckToolID(Instant):
             return
         fields = {"phase": "protocol_error" if page == "pickacc_state" and session else
                            "fail" if page == "tooltip_state" else "failed",
-                  "message": reason, "plc_tool_id": tool_id}
+                  "message": reason, tool_key: tool_id}
         if page != "tooloffset_state":
             fields["tool"] = tool if tool in (1, 2) else None
         self.events.emit(page, **fields)
-        raise GuardError("PLC-TOOL-ID", reason, "PLC 地址 40905", "检查工具 ID 及当前标定会话。")
+        raise GuardError("PLC-TOOL-ID", reason, f"PLC 地址 {address}", "检查工具 ID 及当前标定会话。")
 
 
 def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = None) -> TreeNode:

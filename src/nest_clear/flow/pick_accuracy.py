@@ -135,8 +135,8 @@ class PickAccuracy(ToolOffset):
 
     def publish(self,phase,message='',**extra):
         s=self._blackboard.read('pickaccuracy_session',None); e=s.get('engine') if s else None
-        fields={'phase':phase,'message':message,'tool':s.get('tool') if s else self._blackboard.read('plc_tool_id'),
-                'plc_tool_id':self._blackboard.read('plc_tool_id'),'command_seq':reader(self.ctx).last_seq,
+        fields={'phase':phase,'message':message,'tool':s.get('tool') if s else self._blackboard.read('pickacc_tool_id'),
+                'pickacc_tool_id':self._blackboard.read('pickacc_tool_id'),'command_seq':reader(self.ctx).last_seq,
                 'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v5'),
                 'z_jitter_mm':getattr(self,'z_jitter_mm',None)}
         if s: fields['existing']=existing(self.ctx,s['path'],s['hash'])
@@ -150,8 +150,7 @@ class PickAccuracy(ToolOffset):
                           queue=[{'target':f'T{i:02d}','stage':st} for i,st,_ in e.queue],
                           pending_sample=e.pending_sample, z_points=z_points, z_summary=e.z_summary(),
                           last_z_mm=z_points[-1]['pick_z_mm'] if z_points else None)
-            if e.is_v3:
-                fields['travel'] = [list(bounds) for bounds in e.travel[:2]]
+            fields['travel'] = [list(bounds) for bounds in e.travel[:2]] if e.is_v3 else None
         fields.update(extra); self.ctx.events.emit('pickacc_state',**fields)
 
     def settle_measurement(self, cfg, simultaneous):
@@ -209,15 +208,25 @@ class PickAccuracy(ToolOffset):
                 if ctx.calibration is None or getattr(ctx.calibration,'placeholder',False) or not path.is_file(): raise ValueError('相机标定文件不存在或未完成标定')
                 travel=ctx.config.travel
                 if any(not lo<=v<=hi for v,(lo,hi) in zip(start,travel)): raise ValueError('起始坐标超出行程')
-                now=ctx.events.clock(); s=dict(phase='select',tool=bb.read('plc_tool_id'),engine=None,start=tuple(start),travel=travel,
+                now=ctx.events.clock(); s=dict(tool=bb.read('pickacc_tool_id'),engine=None,start=tuple(start),travel=travel,
                     path=Path(ctx.config.tool_calibration.directory)/'pick_compensation.yaml',hash=hashlib.sha256(path.read_bytes()).hexdigest(),shots=0,commands=[],
                     start_time=now.isoformat(),directory=now.strftime('%Y%m%d_%H%M%S_%f'),requests=[{'task_id':bb.read('task_id'),'func':func}],kind='pickacc')
                 bb.write('pickaccuracy_session',s,self.name); change_mode(bb,ctx,Mode.PICK_ACCURACY,self.name)
                 ctx.events.abort_pickaccuracy=lambda reason: finish(ctx,bb,'aborted',reason)
-                self.stage='select'; self.z_jitter_mm=None
-                self.publish('select','请按【开始】', round_number=0, samples=[], skipped=[], decision={},
-                             candidate=None, z_summary={}, predicted={}, queue=[], target=None, travel=None)
-                return Status.RUNNING
+                self.z_jitter_mm=None
+                tool=s['tool']
+                tools_path = s['path'].with_name('tools.yaml')
+                s.update(tools_path=tools_path, tools_file_version=_tools_file_version(tools_path))
+                offsets = current_tools_offsets(ctx.config)
+                _check_tools_snapshot(s)
+                prior=read(s['path']).get('tool1') if tool==2 else None
+                if is_stale(ctx, prior, 1, s['hash']):
+                    prior = None
+                cfg={**ctx.config.tool_offset,**ctx.config.pick_accuracy}
+                engine = Session(ctx.calibration,s['start'],s['travel'],cfg,tool,offsets,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior)
+                detect_sheet = 'v4' if engine.cfg['sheet'] == 'v5' else engine.cfg['sheet']
+                s.update(engine=engine, sheet=detect_sheet, phase='wait155', tool_offset_digest=offset_digest(ctx, tool))
+                self.publish('moving','相机移动至起始位置'); return self.set_reply(150,{'scan_xyz':s['start']})
             if s is None: raise ValueError('无挑取精度会话')
             s['requests'].append({'task_id':bb.read('task_id'),'func':func})
             if s['engine'] is not None:
@@ -266,24 +275,9 @@ class PickAccuracy(ToolOffset):
         try:
             if s['engine'] is not None:
                 _check_tools_snapshot(s)
-            allowed={'select':{'pickacc_start'},'tool':{'pickacc_calculate','pickacc_discard'},'z_step':{'pickacc_record_z','pickacc_discard'},'confirm':{'pickacc_confirm'}}.get(self.stage,set())
+            allowed={'tool':{'pickacc_calculate','pickacc_discard'},'z_step':{'pickacc_record_z','pickacc_discard'},'confirm':{'pickacc_confirm'}}.get(self.stage,set())
             cmd=self.command(allowed)
             if cmd and cmd[0]=='abort': return self.fail('用户放弃')
-            if self.stage=='select':
-                if not cmd: return Status.RUNNING
-                tool=s['tool']
-                tools_path = s['path'].with_name('tools.yaml')
-                s.update(tools_path=tools_path, tools_file_version=_tools_file_version(tools_path))
-                offsets = current_tools_offsets(ctx.config)
-                _check_tools_snapshot(s)
-                prior=read(s['path']).get('tool1') if tool==2 else None
-                if is_stale(ctx, prior, 1, s['hash']):
-                    prior = None
-                cfg={**ctx.config.tool_offset,**ctx.config.pick_accuracy}
-                engine = Session(ctx.calibration,s['start'],s['travel'],cfg,tool,offsets,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior)
-                detect_sheet = 'v4' if engine.cfg['sheet'] == 'v5' else engine.cfg['sheet']
-                s.update(engine=engine, sheet=detect_sheet, phase='wait155', tool_offset_digest=offset_digest(ctx, tool))
-                self.publish('moving','相机移动至起始位置'); return self.set_reply(150,{'scan_xyz':s['start']})
             if self.stage=='settle_z':
                 e=s['engine']
                 actual,z_range=self.settle_measurement(e.cfg, e.is_v3)

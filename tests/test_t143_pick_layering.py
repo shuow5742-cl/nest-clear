@@ -30,8 +30,6 @@ PAPER_Z = -8.
 def start_calibration(rig, task=1, tool=1):
     state = rig.events.status.data['pickacc']
     rig.plc.request = (task, 150, tool)
-    rig.until(lambda: state.get('phase') == 'select')
-    send(rig.root, 'pickacc_start')
     rig.until(lambda: task in rig.plc.replies)
     code, coords = rig.plc.replies[task]
     assert code == 150

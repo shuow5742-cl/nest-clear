@@ -130,10 +130,12 @@ class FakePLC:
         words = [word for value in xyz for word in encode_real32(value)]
         self._set_registers(self.contract[f"calibration{tool}_feedback_x"].address, words)
 
-    def request(self, func: int, tool_id: int | None = None) -> int:
+    def request(self, func: int, tool_id: int | None = None, *, pickacc_tool_id: int | None = None) -> int:
         """先写工具 ID 和功能码再递增任务编号，让编号变化成为请求信号。"""
         if tool_id is not None:
             self._set_registers(self.contract["plc_tool_id"].address, [encode_u16(tool_id)])
+        if pickacc_tool_id is not None:
+            self._set_registers(self.contract["plc_pickacc_tool_id"].address, [encode_u16(pickacc_tool_id)])
         self.task_id = self.task_id % self.wrap + 1
         self._set_registers(self.contract["request_func"].address, [encode_u16(func)])
         self._set_registers(self.contract["task_id"].address, [encode_u16(self.task_id)])

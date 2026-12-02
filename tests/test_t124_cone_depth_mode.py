@@ -281,7 +281,7 @@ class FakePLC(AsyncRequestWorker):
     def execute(self, payload):
         op = payload["operation"]
         if op == "request":
-            return self.request
+            return (*self.request, None)
         if op == "actual":
             return next(self.transient, self.actual)
         if op == "reply":

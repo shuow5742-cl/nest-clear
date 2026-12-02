@@ -22,7 +22,7 @@ from nest_clear.paths import live_image_file, main_alive_file, main_status_file,
 from .auto_baseline import AutoBaselinePanel, auto_session_key
 from .model import (EventTail, camcal_progress, command_timeout_message, decode_status, display_time, duration,
                     read_json, status_indicators, parent_process_row, child_process_row, tooltip_progress, preview_controls, edge_corner_label,
-                    pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_missing_tools, pickacc_plane_text,
+                    pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_banner_text, pickacc_plane_text,
                     pickacc_stage, pickacc_note, pickacc_infield,
                     tooltip_vector, tooltip_deviation, tooltip_pixels, tooltip_quality, tooltip_time, tooltip_camera_drift,
                     page_for_mode, depthcal_session_key, next_auto_page,
@@ -578,7 +578,7 @@ class App:
                                     bg='#b00020', fg='white', font=self.theme.status, anchor='center', padx=8, pady=5)
         self.cone_depth_banner = tk.Label(self.root, text='标定尖下针标定模式已开启（仅记录显示，不写生产）',
                                           bg='#b45309', fg='white', font=self.theme.status, anchor='center', padx=8, pady=5)
-        self.pick_z_banner = tk.Label(self.root, text='', bg='#fef0c7', fg='#b42318', font=self.theme.title, anchor='center', padx=8, pady=4)
+        self.pick_z_banner = tk.Label(self.root, text='', bg='#eef2f6', fg=INK, font=self.theme.title, anchor='center', padx=8, pady=4)
         self._tip_hold_deadlines = []
         self._plc_init_seq = None
         self._plc_init_at = None
@@ -1906,11 +1906,10 @@ class App:
         self.pickacc_heading = tk.Label(bar, text='当前：等待 PLC 指定', bg='#667085', fg=WHITE, font=(self.theme.title[0],20,'bold'), padx=12)
         self.pickacc_heading.grid(row=0,column=0,padx=4)
         self.pickacc_message = tk.Label(bar, text='等待 PLC 请求', bg=WHITE, fg=INK, font=(self.theme.title[0],16), anchor='w')
-        self.pickacc_plc_id = tk.Label(bar, text='40905=—', bg=WHITE, fg=INK, font=self.theme.body)
+        self.pickacc_plc_id = tk.Label(bar, text='40906=—', bg=WHITE, fg=INK, font=self.theme.body)
         self.pickacc_plc_id.grid(row=0, column=1, padx=8)
         self.pickacc_message.grid(row=0,column=2,sticky='ew',padx=8)
         controls=tk.Frame(head,bg=WHITE); controls.grid(row=1,column=0,sticky='ew'); controls.columnconfigure(4,weight=1)
-        self.pickacc_start=ttk.Button(controls,text='开始',command=lambda:self.pickacc_command('pickacc_start')); self.pickacc_start.grid(row=0,column=0,padx=4)
         self.pickacc_calculate=ttk.Button(controls,text='计算补偿',style='OffsetPlace.TButton',command=lambda:self.pickacc_command('pickacc_calculate')); self.pickacc_calculate.grid(row=0,column=5,padx=4)
         self.pickacc_record_z=ttk.Button(controls,text='记录下针 Z',style='OffsetPlace.TButton',command=lambda:self.pickacc_command('pickacc_record_z')); self.pickacc_record_z.grid(row=0,column=6,padx=4)
         self.pickacc_discard=ttk.Button(controls,text='本点作废重测',command=lambda:self.pickacc_command('pickacc_discard')); self.pickacc_discard.grid(row=0,column=7,padx=4)
@@ -1937,10 +1936,10 @@ class App:
         data=main.get('pickacc') or {}; phase=data.get('phase'); self.pickacc_ack=main.get('command_seq',0)
         self._check_page_command('pickacc', self.pickacc_ack)
         tool=data.get('tool')
-        self.pickacc_plc_id.config(text=f"40905={data.get('plc_tool_id', '—')}")
+        raw_tool = data.get('pickacc_tool_id')
+        self.pickacc_plc_id.config(text=f"40906={raw_tool if raw_tool is not None else '—'}")
         self.pickacc_heading.config(text=f'当前：工具{tool}（PLC 指定）' if tool in (1, 2) else '当前：等待 PLC 指定',bg='#2563eb' if tool==1 else '#d56713' if tool==2 else '#667085')
         self.pickacc_message.config(text=getattr(self, 'pickacc_command_message', '') or ('上一条命令处理中' if self.pickacc_pending else data.get('message')) or '等待 PLC 请求', fg=COLORS['red'] if getattr(self, 'pickacc_command_message', '') else COLORS['blue'] if phase=='z_step' else INK)
-        self.pickacc_start.config(state='normal' if phase=='select' and tool in (1, 2) and not self.pickacc_pending else 'disabled')
         self.pickacc_calculate.config(state='normal' if phase=='tool_in_place' and not self.pickacc_pending else 'disabled')
         v3 = data.get('sheet') in ('v3', 'v4', 'v5')
         if v3:
@@ -1961,7 +1960,7 @@ class App:
             elif z_type=='plane':
                 z_label='Z=平面'
             else:
-                z_label=f"⚠ 工具{i} 未做下针深度标定"
+                z_label='Z=—'
             summaries.append(f"工具{i}：{pickacc_type(old.get('type'))} {z_label} {display_time(old.get('time'))} 验证 {len(old.get('verification',[]))}点" + (f'　工具{i} 的工具偏移标定（90）或相机标定与挑取记录不一致，请重新标定挑取精度' if old.get('stale') else ''))
         self.pickacc_existing.config(text='　｜　'.join(summaries))
         jitter=data.get('z_jitter_mm')
@@ -3369,14 +3368,9 @@ class App:
             self.film_banner.grid(row=0, column=0, sticky='ew', padx=6, pady=(4, 0))
         else:
             self.film_banner.grid_remove()
-        accuracy = main.get('pickacc') or {}
-        existing_z = accuracy.get('existing') or {}
-        missing_z = pickacc_z_missing_tools(existing_z,
-                                           use_for_pick_z=accuracy.get('use_for_pick_z', False))
-        if missing_z:
-            reasons = [f'工具{t} 的 V3 下针 Z 未启用' if existing_z[f'tool{t}'].get('z_calibrated')
-                       else f'工具{t} 未做下针深度标定' for t in missing_z]
-            self.pick_z_banner.config(text='⚠ ' + '；'.join(reasons) + '（当前模式使用配置 pick_depth_z）')
+        z_notice = pickacc_z_banner_text(main.get('mode'), main.get('pickacc') or {})
+        if z_notice:
+            self.pick_z_banner.config(text=z_notice)
             self.pick_z_banner.grid(row=3, column=0, sticky='ew', padx=6, pady=(0, 4))
         else:
             self.pick_z_banner.grid_remove()

@@ -73,7 +73,7 @@ def pickacc_demo(state, stamp):
         pending=(); current=12
     else:
         pending=first; current=None
-    phases={'select':('select','请按【开始】'), 'wait_tool':('wait_tool','请等待工具前往'),
+    phases={'moving':('moving','相机移动至起始位置'), 'wait_tool':('wait_tool','请等待工具前往'),
             'tool_in_place':('tool_in_place','工具已到位，调整好后按【计算补偿】'),
             'z_step':('z_step','XY 已记录；请放 0.05mm 塞尺并点动工具尖刚好压住塞尺，按【记录下针 Z】'),
             'constant':('done','保存成功（全盘下针 Z 最大值）'),
@@ -105,7 +105,7 @@ def pickacc_demo(state, stamp):
     existing_tool2 = {'type':'table','time':stamp,'verification':[{}],'stale':True}
     if state != 'z_step':
         existing_tool2.update(z_type='constant', z_mm=-10.050, z_calibrated=True, z_ref=0.0)
-    return {'phase':phase, 'tool':tool, 'plc_tool_id':tool, 'message':message,
+    return {'phase':phase, 'tool':tool, 'pickacc_tool_id':tool, 'message':message,
             'target':f'T{current:02d}' if current is not None else None,
             'predicted':{f'T{i:02d}':position(i) for i in set(table) | set(simple)},
             'queue':[{'target':f'T{i:02d}','stage':'simple' if tool==2 else 'A'} for i in pending],
@@ -1004,7 +1004,7 @@ def generate(root):
 
 def main():
     from .__main__ import add_view_arguments, validate_view_arguments
-    parser = argparse.ArgumentParser(); parser.add_argument('--root', required=True); parser.add_argument('--preview-state', choices=('on', 'off', 'blocked'), default='on'); parser.add_argument('--offset-state', choices=('triangulate','align','done','failed')); parser.add_argument('--pickacc-state', choices=('select','wait_tool','tool_in_place','z_step','constant','table','confirm')); parser.add_argument('--baseline-state', choices=('select','live','success','fail','confirm','prepare','prepare_error','prepare_unassigned')); parser.add_argument('--tooltip-state', choices=('idle','probe','confirm_move','in_range','done','fail')); add_view_arguments(parser)
+    parser = argparse.ArgumentParser(); parser.add_argument('--root', required=True); parser.add_argument('--preview-state', choices=('on', 'off', 'blocked'), default='on'); parser.add_argument('--offset-state', choices=('triangulate','align','done','failed')); parser.add_argument('--pickacc-state', choices=('moving','wait_tool','tool_in_place','z_step','constant','table','confirm')); parser.add_argument('--baseline-state', choices=('select','live','success','fail','confirm','prepare','prepare_error','prepare_unassigned')); parser.add_argument('--tooltip-state', choices=('idle','probe','confirm_move','in_range','done','fail')); add_view_arguments(parser)
     parser.add_argument('--film-mode', action='store_true')
     parser.add_argument('--temporary-exposure', action='store_true')
     parser.add_argument('--wb-state', choices=('running','success','fail'), default=None)

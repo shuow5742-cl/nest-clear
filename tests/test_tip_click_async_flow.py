@@ -40,7 +40,7 @@ class MemoryPLC(AsyncRequestWorker):
         self.heartbeats = []
     def execute(self, payload):
         op = payload['operation']
-        if op == 'request': return self.request
+        if op == 'request': return (*self.request, None)
         if op == 'actual': return (0., 0., 0.)
         if op == 'reply':
             self.replies[payload['task_id']] = payload['func']

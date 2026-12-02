@@ -30,7 +30,7 @@ class PLC(AsyncRequestWorker):
         self.replies = {}
     def execute(self, payload):
         op = payload['operation']
-        if op == 'request': return self.request
+        if op == 'request': return (*self.request, None)
         if op == 'actual': return self.actual
         if op == 'actual_probe': return [{'xyz': list(self.actual), 'words': [0]*6} for _ in range(payload.get('count', 1))]
         if op == 'reply': self.replies[payload['task_id']] = (payload['func'], payload['coordinates'])

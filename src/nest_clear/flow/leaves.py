@@ -227,7 +227,7 @@ class WaitRequest(CallWorker):
             self.events.plc("plc_restored", failures=self.failures, duration_s=self.clock() - self.failure_since)
             self.failure_since = None
             self.failures = 0
-        task, func, tool_id = self._blackboard.read("poll_result")
+        task, func, tool_id, pickacc_tool_id = self._blackboard.read("poll_result")
         previous = self.tracker.observed
         self.tracker.observed = task
         if task == 0 or task == previous or task == self.tracker.processed:
@@ -241,6 +241,7 @@ class WaitRequest(CallWorker):
         self._blackboard.write("depth_request", False, self.name)
         self._blackboard.write("auto_baseline_record", None, self.name)
         self._blackboard.write("plc_tool_id", tool_id, self.name)
+        self._blackboard.write("pickacc_tool_id", pickacc_tool_id, self.name)
         self._blackboard.write("raw_path", None, self.name)
         self._blackboard.write("fine_render_data", None, self.name)
         self._blackboard.write("capture_id", None, self.name)
@@ -251,8 +252,11 @@ class WaitRequest(CallWorker):
         self._blackboard.write("error_diagnostic", None, self.name)
         self._blackboard.write("reply_diagnostic", None, self.name)
         self.events.begin_request(task, func)
-        self.events.plc("request", task_id=task, request_func=func, plc_tool_id=tool_id)
-        self.events.emit("request", task_id=task, func=func, plc_tool_id=tool_id, name=REQUEST_NAMES.get(func, "未知功能码"))
+        tool_fields = {"plc_tool_id": tool_id}
+        if pickacc_tool_id is not None:
+            tool_fields["pickacc_tool_id"] = pickacc_tool_id
+        self.events.plc("request", task_id=task, request_func=func, **tool_fields)
+        self.events.emit("request", task_id=task, func=func, name=REQUEST_NAMES.get(func, "未知功能码"), **tool_fields)
         return Status.SUCCESS
 
 

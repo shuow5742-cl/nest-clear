@@ -69,12 +69,7 @@ def test_repeat_fail_and_simple(tmp_path):
 def test_wrong_order(rig):
     assert rig.request(1,155)[0]==999
     assert rig.request(2,156)[0]==999
-    rig.plc.request=(3,150,1)
-    rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='select')
-    from nest_clear.tooloffset.commands import send
-    send(rig.root,'pickacc_start')
-    rig.until(lambda:3 in rig.plc.replies)
-    assert rig.plc.replies[3][0]==150
+    assert rig.request(3,150)[0]==150
     assert rig.request(4,156)[0]==999
 
 
@@ -82,8 +77,7 @@ def test_wrong_order(rig):
 def test_plc_normal_cycle(rig, accept):
     from nest_clear.tooloffset.commands import send
     rig.cfg.pick_accuracy['z_settle_window_s'] = .001
-    rig.plc.request=(1,150,1); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='select')
-    send(rig.root,'pickacc_start'); rig.until(lambda:1 in rig.plc.replies)
+    rig.plc.request=(1,150,1); rig.until(lambda:1 in rig.plc.replies)
     task=1; assert rig.plc.replies[task][0]==150
     assert 'scan_xyz' in rig.plc.replies[task][1] and rig.plc.replies[task][1]['pc_tool_id'] == 1
     for _ in range(80):
@@ -145,11 +139,10 @@ def test_center_retry(tmp_path):
 
 def test_discard_and_abort(rig):
     from nest_clear.tooloffset.commands import send
-    rig.plc.request=(1,150,1); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='select')
-    send(rig.root,'abort'); rig.until(lambda:1 in rig.plc.replies)
-    assert rig.plc.replies[1][0]==152
-    rig.plc.request=(2,150,2); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='select')
-    send(rig.root,'pickacc_start'); rig.until(lambda:2 in rig.plc.replies)
+    assert rig.request(1,150,1)[0]==150
+    send(rig.root,'abort')
+    rig.until(lambda:rig.batch.blackboard.read('pickaccuracy_session') is None)
+    assert rig.request(2,150,2)[0]==150
     code,coords=rig.request(3,155,2); assert code==150
     rig.plc.actual=coords['scan_xyz']
     code,coords=rig.request(4,155,2); assert code==155 and list(coords)==['calibration2_xyz', 'pc_tool_id'] and coords['pc_tool_id']==2 and coords['calibration2_xyz'][2]==-10
@@ -237,8 +230,7 @@ def test_plc_table_simple_and_constant(rig, scenario):
             xy=np.array([130.,70.])+matrix@nominal_targets()[i]; dx,dy=gradient(*xy)
             nodes.append(dict(target=f'T{i:02d}',x=float(xy[0]),y=float(xy[1]),dx=float(dx),dy=float(dy),n=1))
         save(rig.root/'calibration'/'pick_compensation.yaml',1,{'type':'table','nodes':nodes,'camera_calibration_sha256':hashlib.sha256(b'test').hexdigest(),'tool_offset_xy':list(rig.cfg.tools[0][:2]),'tool_offset_result_sha256':offset_digest(SimpleNamespace(config=rig.cfg),1)})
-    rig.plc.request=(1,150,tool); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='select')
-    send(rig.root,'pickacc_start'); rig.until(lambda:1 in rig.plc.replies)
+    rig.plc.request=(1,150,tool); rig.until(lambda:1 in rig.plc.replies)
     task=1
     for _ in range(100):
         task+=1; rig.plc.request=(task,155,tool); rig.until(lambda:task in rig.plc.replies,timeout=35)
@@ -272,9 +264,7 @@ def test_plc_table_simple_and_constant(rig, scenario):
 
 
 def test_arrival_outside_and_motion_unstable(rig):
-    from nest_clear.tooloffset.commands import send
-    rig.plc.request=(1,150,1); rig.until(lambda:rig.events.status.data['pickacc'].get('phase')=='select')
-    send(rig.root,'pickacc_start'); rig.until(lambda:1 in rig.plc.replies)
+    rig.plc.request=(1,150,1); rig.until(lambda:1 in rig.plc.replies)
     rig.plc.actual=(140,70,-5)
     assert rig.request(2,155)[0]==999
     assert rig.batch.blackboard.read('pickaccuracy_session') is None
@@ -370,7 +360,7 @@ def test_table_rejects_collinear_nodes():
         e._table()
 
 
-@pytest.mark.parametrize("code", [90, 100, 110, 130, 150, 155, 156])
+@pytest.mark.parametrize("code", [90, 100, 110, 130])
 def test_invalid_plc_tool_id_gets_999_with_raw_echo(rig, code):
     rows = []
     rig.events.listener = rows.append
@@ -378,22 +368,17 @@ def test_invalid_plc_tool_id_gets_999_with_raw_echo(rig, code):
     assert any(row.get("event") == "error" and "40905=65535 非法" in row.get("reason", "") for row in rows)
 
 
-def test_request_tool_is_snapshotted_and_session_tool_is_locked(rig):
-    from nest_clear.tooloffset.commands import send
-
-    rig.plc.request = (1, 150, 1)
-    rig.until(lambda: rig.events.status.data["pickacc"].get("phase") == "select")
-    assert rig.events.status.data["pickacc"]["tool"] == 1
-    rig.plc.request = (1, 150, 2)
-    # A stale UI's old parameter cannot override the PLC's request snapshot.
-    send(rig.root, "pickacc_start", {"tool": 2})
-    rig.until(lambda: 1 in rig.plc.replies)
-    assert rig.plc.replies[1] == (150, {"scan_xyz": (130., 70., -5.), "pc_tool_id": 1})
-    assert rig.request(2, 155, 2) == (999, {"pc_tool_id": 2})
+def test_session_tool_is_locked_and_corrected_request_recovers(rig):
+    assert rig.request(1, 150, 7, pickacc_tool_id=1) == (
+        150, {"scan_xyz": (130., 70., -5.), "pc_tool_id": 7}
+    )
+    assert rig.request(2, 155, 5, pickacc_tool_id=2) == (999, {"pc_tool_id": 5})
     state = rig.events.status.data["pickacc"]
-    assert state["tool"] == 1 and state["plc_tool_id"] == 2
-    assert "40905 从 1 变为 2" in state["message"]
-    assert rig.request(3, 155, 1)[1]["pc_tool_id"] == 1
+    assert state["tool"] == 1 and state["pickacc_tool_id"] == 2
+    assert "40906 从 1 变为 2" in state["message"]
+    code, coordinates = rig.request(3, 155, 0, pickacc_tool_id=1)
+    assert code == 150
+    assert coordinates["pc_tool_id"] == 0
 
 
 def test_z_constant_vs_table_decision(tmp_path):
@@ -553,8 +538,8 @@ def test_uncalibrated_z_startup_and_production_warning_without_blocking(tmp_path
     import json as _json
     rows = [_json.loads(line) for line in (events_rec.run_directory / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
     reasons = [r.get('reason') for r in rows if r.get('event') == 'warning']
-    assert '工具1 未做下针深度标定' in reasons
-    assert '工具2 未做下针深度标定' in reasons
+    for tool in (1, 2):
+        assert f'提示：工具{tool} 尚无挑取精度标定的下针 Z，主流程暂用 pick_depth_z' in reasons
     assert events_rec.status.data['pickacc']['existing']['tool1']['z_calibrated'] is False
 
     # 生产挑取不阻止，回退到 config.pick_depth_z + offset[2]
@@ -576,8 +561,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     from nest_clear.comm import Handshake, load_contract
     rig.cfg.pick_accuracy.update(z_settle_window_s=.001, z_settle_samples=6, z_jitter_tol_mm=.02)
     rig.plc.request = (1, 150, 2)
-    rig.until(lambda: rig.events.status.data['pickacc'].get('phase') == 'select')
-    send(rig.root, 'pickacc_start'); rig.until(lambda: 1 in rig.plc.replies)
+    rig.until(lambda: 1 in rig.plc.replies)
     assert rig.plc.replies[1] == (150, {'scan_xyz': (130., 70., -5.), 'pc_tool_id': 2})
 
     # 到位扫描并拿到第一个 155（工具2 写 calibration2_xyz）

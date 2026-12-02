@@ -41,7 +41,7 @@ class PlcWorker(AsyncRequestWorker):
                 self.handshake.events.emit("request_abandoned", task_id=baseline, request_func=func, reason="PLC 急停或初始化")
         else:
             logger.error("启动时发现未应答 Task_ID=%s，提交 999", baseline)
-            baseline, _, tool_id = self.handshake.read_request()
+            baseline, _, tool_id, _ = self.handshake.read_request()
             if not baseline or baseline == io.read_u16(contract["result_id"].address):
                 return baseline
             echo = {"pc_tool_id": tool_id} if tool_id is not None else {}

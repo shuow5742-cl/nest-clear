@@ -6,7 +6,7 @@ from typing import Any
 
 from .codec import encode_real32, encode_u16
 from .contract import Contract
-from .function_codes import REPLY_FUNCTION_NAMES, uses_tool_id
+from .function_codes import REPLY_FUNCTION_NAMES, uses_pickacc_tool_id, uses_tool_id
 from ..guard import GuardError, diagnostic
 
 logger = logging.getLogger("nest_clear.comm")
@@ -26,16 +26,20 @@ class Handshake:
         self._readback_error_task = None
         self._readback_error_diagnostic = None
 
-    def read_request(self) -> tuple[int, int, int | None]:
-        """读取任务编号、功能码及该请求的工具 ID；变化检测和日志由调用方负责。"""
+    def read_request(self) -> tuple[int, int, int | None, int | None]:
+        """在同一次 Task_ID 双读中采集功能码、40905 和挑取精度工具号。"""
         while True:
             task_id = self.io.read_u16(self.contract["task_id"].address)
             func_code = self.io.read_u16(self.contract["request_func"].address)
             tool_id = self.io.read_u16(self.contract["plc_tool_id"].address) if uses_tool_id(func_code) else None
+            pickacc_tool_id = (
+                self.io.read_u16(self.contract["plc_pickacc_tool_id"].address)
+                if uses_pickacc_tool_id(func_code) else None
+            )
             second = self.io.read_u16(self.contract["task_id"].address)
             if task_id == second:
                 self.inconsistent_reads = 0
-                return task_id, func_code, tool_id
+                return task_id, func_code, tool_id, pickacc_tool_id
             self.inconsistent_reads += 1
             if self.events and hasattr(self.events, "plc"):
                 self.events.plc("task_id_inconsistent", task_id=task_id, first=task_id, second=second,

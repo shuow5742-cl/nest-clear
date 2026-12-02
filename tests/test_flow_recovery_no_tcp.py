@@ -31,7 +31,7 @@ class MemoryPLC(AsyncRequestWorker):
         """返回当前请求或到位坐标，记录已提交应答。"""
         operation = payload["operation"]
         if operation == "request":
-            return self.request
+            return (*self.request, None)
         if operation == "actual":
             return self.actual
         if operation == "reply":

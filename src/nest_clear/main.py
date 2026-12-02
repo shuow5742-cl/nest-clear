@@ -19,6 +19,7 @@ from autoweaver.worker.clock import BTClock
 
 from nest_clear.comm import Handshake, PLCClient, load_contract
 from nest_clear.config import Config, load_config
+from nest_clear.display import pick_z_fallback_notice
 from nest_clear.flow.batch import FlowContext, RequestTracker, build_batch, build_tree
 from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import build_scan_path, scan_details
@@ -345,8 +346,9 @@ class Application:
                     self.events.emit('warning', reason=f'工具{tool}挑取补偿未标定', tool=tool)
                 z_status = accuracy[f'tool{tool}']
                 if not (z_status['legacy_z_calibrated'] or (config.pick_accuracy.get('use_for_pick_z', False) and z_status['z_calibrated'])):
-                    logger.warning('工具%s 缺少已启用的下针深度标定，将回退使用配置 pick_depth_z=%.3f mm', tool, config.pick_depth_z)
-                    self.events.emit('warning', reason=f'工具{tool} 未做下针深度标定', tool=tool)
+                    notice = pick_z_fallback_notice(tool, calibrated=z_status['z_calibrated'])
+                    logger.info('%s=%.3f mm', notice, config.pick_depth_z)
+                    self.events.emit('warning', reason=notice, tool=tool)
             self.board = WorldBoard()
             self.clock = BTClock(self.board)
             for worker in (self.plc, self.camera, vision, CamcalWorker(), ToolOffsetWorker()):

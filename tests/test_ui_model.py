@@ -110,8 +110,8 @@ def test_pickacc_demo_uses_real_plans_and_geometry():
     from nest_clear.ui.model import pickacc_z_missing_tools, pickacc_z_summary_text, pickacc_z_type
     first=['T02','T03','T05','T10','T12','T21','T26','T28','T29']
     sixteen={'T02','T03','T04','T05','T10','T11','T12','T13','T18','T19','T20','T21','T26','T27','T28','T29'}
-    select=pickacc_demo('select','2026-01-01')
-    assert [q['target'] for q in select['queue']]==first
+    moving=pickacc_demo('moving','2026-01-01')
+    assert [q['target'] for q in moving['queue']]==first
     table=pickacc_demo('table','2026-01-01')
     assert [s['target'] for s in table['samples'] if s['stage']=='A']==first
     assert {s['target'] for s in table['samples'] if s['stage'] in ('A','B')}==sixteen
