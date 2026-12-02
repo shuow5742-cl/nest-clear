@@ -10,6 +10,7 @@ from pathlib import Path
 from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 
+from nest_clear.config import DEFAULT_CAMERA_CALIBRATION_TRAVEL
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.guard import GuardError, diagnostic, format_pose
 from .calibration import change_mode
@@ -18,6 +19,10 @@ from .modes import Mode
 
 
 logger = logging.getLogger(__name__)
+
+
+def _camcal_travel(config):
+    return config.camera_calibration.get("travel") or DEFAULT_CAMERA_CALIBRATION_TRAVEL
 
 
 def finish(ctx, bb, outcome, **fields):
@@ -64,7 +69,7 @@ class Prepare(Instant):
             target = tuple(start)
             move = any(abs(a-b) > tolerance for a, b in zip(actual, target))
             if move:
-                guard_position(target, self.ctx.config.travel, "相机标定")
+                guard_position(target, _camcal_travel(self.ctx.config), "相机标定")
             now = self.ctx.events.clock()
             initial_settle = bb.read("actual_settle", None)
             arrivals = [{"task_id": bb.read("task_id"), "actual": list(actual), **initial_settle}] if isinstance(initial_settle, dict) else []
@@ -198,7 +203,7 @@ class CheckTarget(Instant):
         bb = self._blackboard
         if bb.read("reply_func") == 80:
             try:
-                guard_position(bb.read("reply_coordinates")["scan_xyz"], self.ctx.config.travel, "相机标定")
+                guard_position(bb.read("reply_coordinates")["scan_xyz"], _camcal_travel(self.ctx.config), "相机标定")
             except GuardError as exc:
                 finish(self.ctx, bb, "failed", code=exc.code, reason=exc.what)
                 raise

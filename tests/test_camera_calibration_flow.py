@@ -65,7 +65,7 @@ class FakeSession:
 @pytest.fixture
 def rig(tmp_path, request):
     cfg = load_config('config/nest_clear.yaml')
-    cfg = replace(cfg, travel=((-100., 100.),)*3, camera_calibration={**cfg.camera_calibration, 'start_xyz': [0., 0., 0.]})
+    cfg = replace(cfg, travel=((-100., 100.),)*3, camera_calibration={**cfg.camera_calibration, 'start_xyz': [0., 0., 0.], 'travel': ((-100., 100.),)*3})
     events = EventRecorder(tmp_path, run=True)
     board, plc = WorldBoard(), PLC()
     clock = BTClock(board)
@@ -354,7 +354,7 @@ def test_calibration_raw_and_overlay_are_discoverable(rig, monkeypatch):
 
 @pytest.mark.parametrize('start,target', [((0.,0.,0.), (11.,0.,0.))])
 def test_camcal_travel(rig, start, target):
-    object.__setattr__(rig.cfg, 'travel', ((-10., 10.),)*3)
+    rig.cfg.camera_calibration['travel'] = ((-10., 10.),)*3
     rig.plc.actual = start
     FakeSession.target = target
     assert rig.request(1, 80)[0] == 999
@@ -368,7 +368,8 @@ def test_rendered_real_session(tmp_path):
     from sim.charuco_scene import CharucoScene
 
     cfg = load_config('config/nest_clear.yaml')
-    cfg = replace(cfg, camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., 110.]}, travel=((80., 180.), (-10., 150.), (100., 120.)))
+    camcal_travel = ((80., 180.), (-10., 150.), (100., 120.))
+    cfg = replace(cfg, camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., 110.], 'travel': camcal_travel}, travel=camcal_travel)
     production = __import__('pathlib').Path('config/calibration/examples/camera.yaml')
     before = sha256(production.read_bytes()).digest()
     path = tmp_path / 'calibration' / 'camera.yaml'
@@ -446,7 +447,7 @@ def test_start_outside_config(tmp_path):
 
 
 def test_goto_start_outside_actual_travel(rig):
-    object.__setattr__(rig.cfg, 'travel', ((80., 180.), (-10., 150.), (-15., 0.)))
+    rig.cfg.camera_calibration['travel'] = ((80., 180.), (-10., 150.), (-15., 0.))
     rig.cfg.camera_calibration['start_xyz'] = [92.651, 88.445, -11.904]
     rig.plc.actual = (-19.59, 88.445, -11.904)
     target = (92.651, 88.445, -11.904)
