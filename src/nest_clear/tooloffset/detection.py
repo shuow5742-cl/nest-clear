@@ -22,15 +22,17 @@ class Target:
         return f'T{self.index:02d}'
 
 
-def detect(image):
+def detect(image, *, sheet="v2"):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    dictionary_id = cv2.aruco.DICT_4X4_100 if sheet == "v3" else cv2.aruco.DICT_4X4_50
+    valid_ids = range(1, 73) if sheet == "v3" else range(44) if sheet == "v4" else range(32)
+    dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
     corners, ids, _ = cv2.aruco.ArucoDetector(dictionary).detectMarkers(gray)
     if ids is None:
         return []
     result = []
     for raw, marker_id in zip(corners, ids.ravel()):
-        if not 0 <= marker_id < 32:
+        if marker_id not in valid_ids:
             continue
         c = raw.reshape(4, 2).astype(float)
         right = ((c[1] - c[0]) + (c[2] - c[3])) / 8

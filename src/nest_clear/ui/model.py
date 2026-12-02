@@ -212,11 +212,11 @@ def next_auto_page(status, last_mode, last_depth_session):
     return target_page, mode, depth_session
 
 
-def pickacc_tray_geometry(width, height):
+def pickacc_tray_geometry(width, height, x_span=100, y_span=160):
     """行程框等比例居中；箭头按 0.05 mm 约 30 像素选择常用倍率。"""
-    scale = max(.01, min((width - 90) / 100, (height - 45) / 160))
-    left = (width - 100 * scale) / 2
-    bottom = (height + 160 * scale) / 2 - 5
+    scale = max(.01, min((width - 90) / x_span, (height - 45) / y_span))
+    left = (width - x_span * scale) / 2
+    bottom = (height + y_span * scale) / 2 - 5
     target = 600 / scale
     decade = 10 ** math.floor(math.log10(target))
     multiplier = min((v * decade for v in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)), key=lambda v: abs(v-target))
@@ -228,7 +228,11 @@ def pickacc_type(value):
 
 
 def pickacc_z_type(value):
-    return {'constant': '全盘最大值', 'table': 'Z 表插值'}.get(value, '未标定' if not value else value)
+    return {'constant': '全盘最大值', 'table': 'Z 表插值', 'plane': 'Z 平面'}.get(value, '未标定' if not value else value)
+
+
+def pickacc_plane_text(plane):
+    return f"z = {plane['a']:.6f}x {plane['b']:+.6f}y {plane['c']:+.4f}"
 
 
 def pickacc_z_summary_text(data):
@@ -258,7 +262,16 @@ def pickacc_z_summary_text(data):
     z_src = candidate if candidate.get('z_type') else z_summary
     z_type = z_src.get('z_type')
     z_decision = z_src.get('z_decision') or {}
-    if z_type == 'constant' and isinstance(z_src.get('z_mm'), (int, float)):
+    if data.get('sheet') in ('v3', 'v4'):
+        if z_decision:
+            plane = z_decision.get('plane')
+            mode = '通过，采用平面' if z_decision.get('planar') else '未通过，采用 Z 表' if z_type == 'table' else '未通过，继续加点'
+            resid, loo = (z_decision.get(k) for k in ('max_resid_mm', 'loo_mm'))
+            stats = '最大残差/留一误差 —' if resid is None or loo is None else f'最大残差 {resid:.3f} mm / 留一误差 {loo:.3f} mm'
+            mode_text = f"{mode}　{pickacc_plane_text(plane) if plane else '平面系数 —'}　{stats}"
+        else:
+            mode_text = '待判定'
+    elif z_type == 'constant' and isinstance(z_src.get('z_mm'), (int, float)):
         mode_text = f"全盘最大值 {z_src['z_mm']:.3f} mm（最大差 {z_decision.get('range_mm', 0):.3f} ≤ {z_decision.get('threshold_mm', 0.1):.3f} mm）"
     elif z_type == 'table':
         mode_text = f"Z 表插值（{len(z_src.get('z_nodes') or [])} 点，{z_decision.get('min_z_mm', 0):.3f}~{z_decision.get('max_z_mm', 0):.3f} mm，最大差 {z_decision.get('range_mm', 0):.3f} > {z_decision.get('threshold_mm', 0.1):.3f} mm）"
@@ -267,19 +280,25 @@ def pickacc_z_summary_text(data):
     return f'该点 Z：{current_z}　|　当前极差：{jitter_text}　|　已测 Z：{list_text}\n下针 Z 模式：{mode_text}'
 
 
-def pickacc_z_missing_tools(existing):
-    """返回未做下针深度标定的工具编号列表；existing 为空时不报错。"""
+def pickacc_z_missing_tools(existing, *, use_for_pick_z=False):
+    """返回当前模式缺少可用下针 Z 的工具。"""
     if not isinstance(existing, dict) or not existing:
         return []
     missing = []
     for tool in (1, 2):
         old = existing.get(f'tool{tool}')
-        if isinstance(old, dict) and not old.get('z_calibrated') and old.get('z_type') not in ('constant', 'table'):
+        if not isinstance(old, dict):
+            continue
+        calibrated = old.get('z_calibrated') or old.get('z_type') in ('constant', 'table', 'plane')
+        legacy = old.get('legacy_z_calibrated', calibrated)
+        if not (legacy or (use_for_pick_z and calibrated)):
             missing.append(tool)
     return missing
 
 
 def pickacc_stage(value):
+    if value and value.startswith('round'):
+        return f'第 {value[5:]} 轮'
     return {'A':'第一轮', 'B':'补点', 'repeat':'重复性', 'verify':'验证',
             'infield':'视野内', 'simple':'工具2简化', 'outlier_retest':'离群重测',
             'discard':'作废'}.get(value, value or '—')

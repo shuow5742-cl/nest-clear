@@ -31,7 +31,18 @@ def evaluate(result, xy):
 
 def has_calibrated_z(result):
     """检查该工具是否已完成挑取下针深度 Z 标定。"""
-    return isinstance(result, dict) and result.get('z_type') in ('constant', 'table')
+    return isinstance(result, dict) and result.get('z_type') in ('constant', 'table', 'plane')
+
+
+def uses_v3_z(result):
+    return isinstance(result, dict) and (result.get('sheet') in ('v3', 'v4') or result.get('z_type') == 'plane')
+
+
+def pick_z_entry(result, use_for_pick_z=False):
+    """沿用旧标定 Z；生产开启开关时优先使用新标定。"""
+    if uses_v3_z(result) and (not use_for_pick_z or not has_calibrated_z(result)):
+        return result.get('legacy_pick_z')
+    return result
 
 
 def evaluate_z(result, xy):
@@ -39,6 +50,7 @@ def evaluate_z(result, xy):
 
     未标定（缺失或无 z_type）返回 None；
     constant 返回全盘最大值；
+    plane 在挑取点 XY 处求平面 Z；
     table 在凸包内分段线性插值，凸包外或降维点集取最近节点（并列取最大即最高最安全）。
     """
     if not has_calibrated_z(result):
@@ -49,6 +61,21 @@ def evaluate_z(result, xy):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError('挑取下针 Z 值无效')
         return float(value)
+    if z_type == 'plane':
+        plane = result.get('z_plane')
+        if not isinstance(plane, dict):
+            raise ValueError('挑取下针 Z 平面缺少系数')
+        coeff = [plane.get(k) for k in ('a', 'b', 'c')]
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in coeff):
+            raise ValueError('挑取下针 Z 平面系数无效')
+        point = np.asarray(xy, dtype=float)
+        if point.shape != (2,) or not np.isfinite(point).all():
+            raise ValueError('查询 XY 坐标无效')
+        a, b, c = coeff
+        value = float(a * point[0] + b * point[1] + c)
+        if not math.isfinite(value):
+            raise ValueError('挑取下针 Z 平面结果超出数值范围')
+        return value
     if z_type == 'table':
         nodes = result.get('z_nodes')
         if not isinstance(nodes, list) or not nodes:
@@ -118,6 +145,15 @@ def save(path, tool, result):
             z_ref = result['z_ref']
             if isinstance(z_ref, bool) or not isinstance(z_ref, (int, float)) or not math.isfinite(z_ref):
                 raise ValueError('挑取下针 Z 参考值 z_ref 无效')
-    data = read(path); data[f'tool{tool}'] = result
+    data = read(path)
+    key = f'tool{tool}'
+    if uses_v3_z(result):
+        # V3 覆盖 XY 产物时也保留旧 Z，使开关关闭及菲林测试沿用原下针值。
+        legacy = pick_z_entry(data.get(key))
+        if has_calibrated_z(legacy):
+            result = dict(result, legacy_pick_z={
+                k: legacy[k] for k in ('z_type', 'z_mm', 'z_nodes', 'z_ref') if k in legacy
+            })
+    data[key] = result
     from nest_clear.tooloffset.store import save_mapping
     return save_mapping(path, data, 'pick_compensation')

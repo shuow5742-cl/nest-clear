@@ -4,12 +4,18 @@ import pytest
 from nest_clear.pickaccuracy.session import Session
 from nest_clear.pickaccuracy.store import evaluate, save, read
 from nest_clear.vision.geometry import Calibration
-from test_tooloffset_flow import rig
+from test_tooloffset_flow import rig as base_rig
+
+
+@pytest.fixture
+def rig(base_rig):
+    base_rig.cfg.pick_accuracy.update(sheet='v2', calib_tool_z_mm=-10.)
+    return base_rig
 
 
 def engine(tmp_path, tool=1, prior=None, **cfg):
     cal=Calibration(np.array([[2000.,0,2000],[0,2000.,1500],[0,0,1]]),np.zeros(5),np.diag([1.,-1.,-1.]),np.zeros(3),-105.)
-    e=Session(cal,(130.,70.,-5.),((80,180),(-10,150),(-15,0)),cfg,tool,((0,0,0),(0,0,0)),4.,prior=prior)
+    e=Session(cal,(130.,70.,-5.),((80,180),(-10,150),(-15,0)),{'sheet': 'v2', 'calib_tool_z_mm': -10., **cfg},tool,((0,0,0),(0,0,0)),4.,prior=prior)
     e.image_size=(4000,3000)
     e.predicted={i:np.asarray([130.,70.])+p for i,p in e.nominal.items()}
     return e
@@ -346,7 +352,7 @@ def test_field_reachable_constant(tool):
 
 
 def test_field_table_and_failure():
-    e=field_engine()
+    e=field_engine(verify_tol_mm=0.1)
     assert run(e,lambda x,y:(.002*(x-130),.001*(y-70)))=='confirm', e.failure
     assert set(e.plans['B']) == {f'T{i:02d}' for i in e.available}
     assert len(e.plans['repeat'])==3 and e.candidate['type']=='table'

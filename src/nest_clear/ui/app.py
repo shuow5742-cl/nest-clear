@@ -22,7 +22,7 @@ from nest_clear.paths import live_image_file, main_alive_file, main_status_file,
 from .auto_baseline import AutoBaselinePanel, auto_session_key
 from .model import (EventTail, camcal_progress, command_timeout_message, decode_status, display_time, duration,
                     read_json, status_indicators, parent_process_row, child_process_row, tooltip_progress, preview_controls, edge_corner_label,
-                    pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_missing_tools,
+                    pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_missing_tools, pickacc_plane_text,
                     pickacc_stage, pickacc_note, pickacc_infield,
                     tooltip_vector, tooltip_deviation, tooltip_pixels, tooltip_quality, tooltip_time, tooltip_camera_drift,
                     page_for_mode, depthcal_session_key, next_auto_page,
@@ -1801,6 +1801,7 @@ class App:
         self.pickacc_abort=ttk.Button(controls,text='放弃本次标定',command=lambda:self.pickacc_command('abort')); self.pickacc_abort.grid(row=0,column=8,padx=4)
         self.pickacc_existing=tk.Label(head,text='',bg=WHITE,fg=COLORS['yellow'],font=self.theme.body,anchor='w',justify='left'); self.pickacc_existing.grid(row=2,column=0,sticky='ew')
         self.pickacc_z_info=tk.Label(head,text='',bg=WHITE,fg=INK,font=self.theme.body,anchor='w',justify='left'); self.pickacc_z_info.grid(row=3,column=0,sticky='ew')
+        self.pickacc_progress=tk.Label(head,text='',bg=WHITE,fg=INK,font=self.theme.body,anchor='w'); self.pickacc_progress.grid(row=4,column=0,sticky='ew')
         images=tk.Frame(self.pickacc,bg=BG); images.grid(row=1,column=0,sticky='nsew'); images.columnconfigure(0,weight=3); images.columnconfigure(1,weight=2); images.rowconfigure(0,weight=1)
         self.pickacc_picture = self.picture(self.card(images,'相机画面 · 点击放大',0,0),'pickacc_latest')
         self.pickacc_crop_picture = self.picture(self.card(images,'当前目标放大图',0,1),'pickacc_crop')
@@ -1825,6 +1826,11 @@ class App:
         self.pickacc_message.config(text=getattr(self, 'pickacc_command_message', '') or ('上一条命令处理中' if self.pickacc_pending else data.get('message')) or '等待 PLC 请求', fg=COLORS['red'] if getattr(self, 'pickacc_command_message', '') else COLORS['blue'] if phase=='z_step' else INK)
         self.pickacc_start.config(state='normal' if phase=='select' and tool in (1, 2) and not self.pickacc_pending else 'disabled')
         self.pickacc_calculate.config(state='normal' if phase=='tool_in_place' and not self.pickacc_pending else 'disabled')
+        v3 = data.get('sheet') in ('v3', 'v4')
+        if v3:
+            self.pickacc_record_z.grid_remove()
+        else:
+            self.pickacc_record_z.grid()
         self.pickacc_record_z.config(state='normal' if phase=='z_step' and not self.pickacc_pending else 'disabled')
         self.pickacc_discard.config(state='normal' if phase in ('tool_in_place','z_step') and not self.pickacc_pending else 'disabled')
         self.pickacc_abort.config(state='normal' if phase not in (None,'idle','done','failed') and not self.pickacc_pending else 'disabled')
@@ -1836,12 +1842,19 @@ class App:
                 z_label=f"Z=全盘 {old['z_mm']:.3f}mm"
             elif z_type=='table':
                 z_label=f"Z=Z表({len(old.get('z_nodes') or [])}点)"
+            elif z_type=='plane':
+                z_label='Z=平面'
             else:
                 z_label=f"⚠ 工具{i} 未做下针深度标定"
             summaries.append(f"工具{i}：{pickacc_type(old.get('type'))} {z_label} {display_time(old.get('time'))} 验证 {len(old.get('verification',[]))}点" + (f'　工具{i} 偏移/相机标定已变更，挑取补偿需重新验证' if old.get('stale') else ''))
         self.pickacc_existing.config(text='　｜　'.join(summaries))
         jitter=data.get('z_jitter_mm')
         self.pickacc_z_info.config(text=pickacc_z_summary_text(data), fg=COLORS['red'] if isinstance(jitter, (int, float)) and jitter > 0.02 else COLORS['blue'] if phase=='z_step' else INK)
+        progress = ''
+        if v3 and data.get('round_number'):
+            progress = (f"第 {data['round_number']} 轮　已测 {data['measured_count']} / {data['planned_count']} 点"
+                        f"　下一目标 {data.get('next_target') or '—'}")
+        self.pickacc_progress.config(text=progress)
         self.pickacc_table.delete(*self.pickacc_table.get_children())
         import math
         rows_to_show=list(data.get('samples') or [])
@@ -1863,7 +1876,13 @@ class App:
             z_mode+=f" ({len(z_src.get('z_nodes') or [])}点 {z_dec.get('min_z_mm',0):.3f}~{z_dec.get('max_z_mm',0):.3f}mm)"
         validation=[math.hypot(*s['residual_xy_mm']) for s in data.get('samples',[]) if s.get('verification') and s.get('residual_xy_mm') and not s.get('superseded')]
         validation_text=f'验证：{len(validation)} 点，最大 {max(validation):.3f} mm' if validation else '验证：未开始'
-        self.pickacc_stats.config(text=f"XY 判定：{mode}  最大偏差 {decision.get('max_dev_mm','—')} / 标准差 {decision.get('std_mm','—')}　|　下针 Z：{z_mode}　|　{pickacc_infield(data.get('infield') or [])}　{validation_text}")
+        stats = ' / '.join(f'{decision[k]:.3f} mm' if k in decision else '—' for k in ('max_dev_mm', 'std_mm'))
+        if v3:
+            if not candidate and 'fixed' in decision:
+                mode = '固定补偿' if decision['fixed'] else '未通过固定值判定，继续加点'
+            self.pickacc_stats.config(text=f'XY 判定：{mode}　最大偏差 / 标准差 {stats}')
+        else:
+            self.pickacc_stats.config(text=f"XY 判定：{mode}　最大偏差 / 标准差 {stats}　|　下针 Z：{z_mode}　|　{pickacc_infield(data.get('infield') or [])}　{validation_text}")
         self.draw_pickacc_tray(data)
         if phase=='confirm' and self.pickacc_dialog is None: self.pickacc_confirm(data)
         elif phase!='confirm' and self.pickacc_dialog is not None: self.pickacc_dialog.destroy(); self.pickacc_dialog=None
@@ -1871,14 +1890,16 @@ class App:
     def draw_pickacc_tray(self,data):
         import math
         c=self.pickacc_tray; c.delete('all'); w=max(c.winfo_width(),200); h=max(c.winfo_height(),120)
-        left,bottom,scale,multiplier=pickacc_tray_geometry(w,h)
+        (xmin, xmax), (ymin, ymax) = data.get('travel') or ((80, 180), (-10, 150))
+        dx, dy = (xmax - xmin) / 20, (ymax - ymin) / 20
+        left,bottom,scale,multiplier=pickacc_tray_geometry(w,h,xmax-xmin,ymax-ymin)
         self.pickacc_tray_title.config(text=f'料盘示意 · 残差箭头 ×{multiplier}  绿≤0.03 黄≤0.05 红>0.05 mm')
-        def pos(x,y): return (left+(x-80)*scale, bottom-(y+10)*scale)
-        a=pos(80,-10); b=pos(180,150); c.create_rectangle(a[0],b[1],b[0],a[1],outline='#667085')
+        def pos(x,y): return (left+(x-xmin)*scale, bottom-(y-ymin)*scale)
+        a=pos(xmin,ymin); b=pos(xmax,ymax); c.create_rectangle(a[0],b[1],b[0],a[1],outline='#667085')
         samples=[s for s in data.get('samples') or [] if s.get('target_xy_mm') and s.get('residual_xy_mm') and not s.get('verification')]
         candidate=data.get('candidate') or {}; nodes=candidate.get('nodes') or []
         if candidate.get('type')=='table' and len(nodes)>=3:
-            cells=[(80+(gx+.5)*5,-10+(gy+.5)*8) for gx in range(20) for gy in range(20)]
+            cells=[(xmin+(gx+.5)*dx,ymin+(gy+.5)*dy) for gx in range(20) for gy in range(20)]
             magnitudes=[]
             for px,py in cells:
                 nearest=min(nodes,key=lambda n:(n['x']-px)**2+(n['y']-py)**2)
@@ -1887,7 +1908,7 @@ class App:
                 for gy in range(20):
                     value=magnitudes[gx*20+gy]
                     color='#f1f9f3' if value<=.03 else '#fffae9' if value<=.05 else '#fdf1ef'
-                    x0,y0=pos(80+gx*5,-10+gy*8); x1,y1=pos(85+gx*5,-2+gy*8)
+                    x0,y0=pos(xmin+gx*dx,ymin+gy*dy); x1,y1=pos(xmin+(gx+1)*dx,ymin+(gy+1)*dy)
                     c.create_rectangle(x0,y1,x1,y0,fill=color,outline=color)
             c.create_rectangle(a[0],b[1],b[0],a[1],outline='#667085')
         planned=set()
@@ -1896,8 +1917,9 @@ class App:
         planned.add(data.get('target'))
         verification={x.get('target') for x in data.get('queue',[]) if x.get('stage')=='verify'}
         skipped={x.get('target') for x in data.get('skipped',[])}
+        planned.update(skipped)
         for label,xy in (data.get('predicted') or {}).items():
-            if label not in planned or not (80<=xy[0]<=180 and -10<=xy[1]<=150): continue
+            if label not in planned or not (xmin<=xy[0]<=xmax and ymin<=xy[1]<=ymax): continue
             x,y=pos(*xy)
             if label in skipped:
                 c.create_line(x-4,y-4,x+4,y+4,fill='#b42318',width=2); c.create_line(x-4,y+4,x+4,y-4,fill='#b42318',width=2)
@@ -1914,10 +1936,14 @@ class App:
             if s.get('verification'): c.create_polygon(x,y-5,x+5,y,x,y+5,x-5,y,fill=color)
             else: c.create_oval(x-4,y-4,x+4,y+4,fill=color,outline=color)
             c.create_line(x,y,x+r[0]*multiplier*scale,y-r[1]*multiplier*scale,fill=color,width=2,arrow='last',arrowshape=(8,10,4))
-        for xval in range(80,181,20):
-            x,y=pos(xval,-10); c.create_line(x,y,x,y+4,fill=INK); c.create_text(x,y+6,text=str(xval),anchor='n',fill=INK,font=(self.theme.body[0],8))
-        for yval in range(-10,151,20):
-            x,y=pos(80,yval); c.create_line(x-4,y,x,y,fill=INK); c.create_text(x-7,y,text=str(yval),anchor='e',fill=INK,font=(self.theme.body[0],8))
+        x_start = int(math.ceil(xmin / 20.0) * 20)
+        x_end = int(math.floor(xmax / 20.0) * 20)
+        for xval in range(x_start, x_end + 1, 20):
+            x,y=pos(xval,ymin); c.create_line(x,y,x,y+4,fill=INK); c.create_text(x,y+6,text=str(xval),anchor='n',fill=INK,font=(self.theme.body[0],8))
+        y_start = int(math.ceil(ymin / 20.0) * 20)
+        y_end = int(math.floor(ymax / 20.0) * 20)
+        for yval in range(y_start, y_end + 1, 20):
+            x,y=pos(xmin,yval); c.create_line(x-4,y,x,y,fill=INK); c.create_text(x-7,y,text=str(yval),anchor='e',fill=INK,font=(self.theme.body[0],8))
         c.create_text(b[0]+20,a[1]+6,text='X mm',anchor='nw',fill=INK,font=(self.theme.body[0],8))
         c.create_text(a[0]-8,b[1]-2,text='Y mm',anchor='se',fill=INK,font=(self.theme.body[0],8))
         target=(data.get('predicted') or {}).get(data.get('target'))
@@ -1941,10 +1967,13 @@ class App:
             if not isinstance(entry, dict) or not entry.get('z_type'): return '未标定'
             if entry['z_type']=='constant' and isinstance(entry.get('z_mm'),(int,float)):
                 return f"全盘最大值 {entry['z_mm']:.3f} mm (Z_ref={entry.get('z_ref',0.0):.3f})"
+            if entry['z_type']=='plane':
+                return f"平面 {pickacc_plane_text(entry['z_plane'])} (Z_ref={entry.get('z_ref',0.0):.3f})"
             nodes=entry.get('z_nodes') or []; zs=[n['z'] for n in nodes if isinstance(n.get('z'),(int,float))]
             rng=f"{min(zs):.3f}~{max(zs):.3f} mm" if zs else '—'
             return f"Z 表 {len(nodes)} 节点 ({rng}, Z_ref={entry.get('z_ref',0.0):.3f})"
-        tk.Label(top,text=f"旧 XY：{pickacc_type(old.get('type'))} {prior or str(len(old.get('nodes',[])))+' 节点'}\n新 XY：{pickacc_type(candidate.get('type'))} {current or str(len(candidate.get('nodes',[])))+' 节点'}\n均值差：{delta}\n旧 Z：{z_desc(old)}\n新 Z：{z_desc(candidate)}\n验证：{len(candidate.get('verification',[]))} 点通过，最大 {max(valid,default=0):.3f} mm",justify='left',font=self.theme.body,padx=25,pady=15).pack()
+        verification = '' if candidate.get('sheet') in ('v3', 'v4') else f"\n验证：{len(valid)} 点通过，最大 {max(valid,default=0):.3f} mm"
+        tk.Label(top,text=f"旧 XY：{pickacc_type(old.get('type'))} {prior or str(len(old.get('nodes',[])))+' 节点'}\n新 XY：{pickacc_type(candidate.get('type'))} {current or str(len(candidate.get('nodes',[])))+' 节点'}\n均值差：{delta}\n旧 Z：{z_desc(old)}\n新 Z：{z_desc(candidate)}{verification}",justify='left',font=self.theme.body,padx=25,pady=15).pack()
         row=tk.Frame(top); row.pack(); ttk.Button(row,text='覆盖保存',command=lambda:self.pickacc_command('pickacc_confirm',{'accept':True})).pack(side='left',padx=15,pady=10); ttk.Button(row,text='不保存',command=lambda:self.pickacc_command('pickacc_confirm',{'accept':False})).pack(side='left',padx=15,pady=10)
         top.protocol('WM_DELETE_WINDOW',lambda:self.pickacc_command('pickacc_confirm',{'accept':False}))
         top.update_idletasks()
@@ -3208,9 +3237,14 @@ class App:
             self.film_banner.grid(row=0, column=0, sticky='ew', padx=6, pady=(4, 0))
         else:
             self.film_banner.grid_remove()
-        missing_z = pickacc_z_missing_tools((main.get('pickacc') or {}).get('existing'))
+        accuracy = main.get('pickacc') or {}
+        existing_z = accuracy.get('existing') or {}
+        missing_z = pickacc_z_missing_tools(existing_z,
+                                           use_for_pick_z=accuracy.get('use_for_pick_z', False) and not enabled)
         if missing_z:
-            self.pick_z_banner.config(text='⚠ ' + '；'.join(f'工具{t} 未做下针深度标定' for t in missing_z) + '（生产与菲林模式将回退使用配置 pick_depth_z）')
+            reasons = [f'工具{t} 的 V3 下针 Z 未启用' if existing_z[f'tool{t}'].get('z_calibrated')
+                       else f'工具{t} 未做下针深度标定' for t in missing_z]
+            self.pick_z_banner.config(text='⚠ ' + '；'.join(reasons) + '（当前模式使用配置 pick_depth_z）')
             self.pick_z_banner.grid(row=3, column=0, sticky='ew', padx=6, pady=(0, 4))
         else:
             self.pick_z_banner.grid_remove()

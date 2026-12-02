@@ -1,16 +1,12 @@
 """PLC 150/155/156 挑取精度标定。"""
 import hashlib
 import json
-import math
 from pathlib import Path
 import subprocess
-import time
-
-import numpy as np
 from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.pickaccuracy.session import Session
-from nest_clear.pickaccuracy.store import has_calibrated_z, read, save
+from nest_clear.pickaccuracy.store import has_calibrated_z, pick_z_entry, read, save
 from .calibration import change_mode
 from .modes import Mode
 from .picking import calculate_pick_coords
@@ -57,6 +53,7 @@ def existing(ctx,path,digest):
         old=data.get(f'tool{i}') or {}
         result[f'tool{i}']={**old,
                             'z_calibrated': has_calibrated_z(old),
+                            'legacy_z_calibrated': has_calibrated_z(pick_z_entry(old)),
                             'stale':bool(old and (old.get('camera_calibration_sha256') != digest or old.get('tool_offset_xy') != list(ctx.config.tools[i-1][:2])))}
     return result
 
@@ -95,21 +92,25 @@ class PickAccuracy(ToolOffset):
         s=self._blackboard.read('pickaccuracy_session',None); e=s.get('engine') if s else None
         fields={'phase':phase,'message':message,'tool':s.get('tool') if s else self._blackboard.read('plc_tool_id'),
                 'plc_tool_id':self._blackboard.read('plc_tool_id'),'command_seq':reader(self.ctx).last_seq,
+                'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v4'),
                 'z_jitter_mm':getattr(self,'z_jitter_mm',None)}
         if s: fields['existing']=existing(self.ctx,s['path'],s['hash'])
         if e:
             z_points=[{'target':item['target'],'stage':item['stage'],'pick_z_mm':item['pick_z_mm']}
                       for item in e.samples if not item.get('discarded') and item.get('pick_z_mm') is not None]
-            fields.update(target=f'T{e.current:02d}' if e.current is not None else None,
+            fields.update(sheet=e.cfg['sheet'], **e.progress(),
+                          target=f'T{e.current:02d}' if e.current is not None else None,
                           samples=e.samples, skipped=e.skipped, infield=e.edges, warnings=e.warnings,
                           decision=e.decision, candidate=e.candidate, plan=e.plans, predicted={f'T{k:02d}':v.tolist() for k,v in e.predicted.items()},
                           queue=[{'target':f'T{i:02d}','stage':st} for i,st,_ in e.queue],
                           pending_sample=e.pending_sample, z_points=z_points, z_summary=e.z_summary(),
                           last_z_mm=z_points[-1]['pick_z_mm'] if z_points else None)
+            if e.is_v3:
+                fields['travel'] = [list(bounds) for bounds in e.travel[:2]]
         fields.update(extra); self.ctx.events.emit('pickacc_state',**fields)
 
-    def settle_z(self, cfg):
-        """基于 PositionSettler 采样实时坐标，Z 极差 <= z_jitter_tol_mm 时返回 (mean_z, z_range)；否则返回 (False, z_range)。"""
+    def settle_measurement(self, cfg, simultaneous):
+        """V3 等三轴同时稳定，V2 第二步只检查 Z。"""
         if getattr(self, '_settler', None) is None:
             n = int(cfg['z_settle_samples'])
             window_s = float(cfg['z_settle_window_s'])
@@ -117,9 +118,10 @@ class PickAccuracy(ToolOffset):
             self.begin_settle(
                 interval_s=interval_s,
                 samples=n,
-                jitter_mm=float(cfg['z_jitter_tol_mm']),
-                timeout_s=max(window_s, 0.25),
-                axes=(2,),
+                jitter_mm=min(cfg['jitter_tol_mm'], cfg['z_jitter_tol_mm']) if simultaneous else cfg['z_jitter_tol_mm'],
+                # 采样间隔从上次读取完成起计时，给 PLC 读与任务调度留出余量。
+                timeout_s=max(window_s * 3 if simultaneous else window_s, 0.25),
+                axes=(0, 1, 2) if simultaneous else (2,),
             )
         res = self.step_settle('tooloffset_actual')
         if res is None:
@@ -134,7 +136,7 @@ class PickAccuracy(ToolOffset):
         self.ctx.events.emit('pickacc_arrival', **entry)
         if res.timed_out or not res.stable:
             return False, z_range
-        return float(res.xyz[2]), z_range
+        return res.xyz, z_range
 
     def command(self,allowed):
         item=reader(self.ctx).poll(set(allowed)|{'abort'})
@@ -167,7 +169,10 @@ class PickAccuracy(ToolOffset):
                     start_time=now.isoformat(),directory=now.strftime('%Y%m%d_%H%M%S_%f'),requests=[{'task_id':bb.read('task_id'),'func':func}],kind='pickacc')
                 bb.write('pickaccuracy_session',s,self.name); change_mode(bb,ctx,Mode.PICK_ACCURACY,self.name)
                 ctx.events.abort_pickaccuracy=lambda reason: finish(ctx,bb,'aborted',reason)
-                self.stage='select'; self.publish('select','请按【开始】'); return Status.RUNNING
+                self.stage='select'; self.z_jitter_mm=None
+                self.publish('select','请按【开始】', round_number=0, samples=[], skipped=[], decision={},
+                             candidate=None, z_summary={}, predicted={}, queue=[], target=None, travel=None)
+                return Status.RUNNING
             if s is None: raise ValueError('无挑取精度会话')
             s['requests'].append({'task_id':bb.read('task_id'),'func':func})
             if func==150 and s['phase']=='wait150':
@@ -175,7 +180,11 @@ class PickAccuracy(ToolOffset):
             if func==155 and s['phase']=='wait155':
                 self.stage='settle_arrival'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; self.publish('arrival','检查相机到位'); return Status.RUNNING
             if func==156 and s['phase']=='wait156':
-                self.stage='tool'; self.z_jitter_mm=None; self.publish('tool_in_place','工具已到位，调整好后按【计算补偿】'); return Status.RUNNING
+                self.stage='tool'; self.z_jitter_mm=None
+                message = ('点动针尖对准目标，用 0.1 mm 塞尺定位后按【计算补偿】'
+                           if s['engine'].is_v3 else '工具已到位，调整好后按【计算补偿】')
+                self.publish('tool_in_place', message)
+                return Status.RUNNING
             return self.fail('挑取精度标定收到错序功能码',False)
         except Exception as exc:
             if bb.read('pickaccuracy_session',None): finish(ctx,bb,'aborted',str(exc))
@@ -216,23 +225,33 @@ class PickAccuracy(ToolOffset):
                 current_offset_hash=offset_digest(ctx,1)
                 if prior and (prior.get('camera_calibration_sha256')!=s['hash'] or prior.get('tool_offset_xy')!=list(ctx.config.tools[0][:2]) or not current_offset_hash or prior.get('tool_offset_result_sha256')!=current_offset_hash): prior=None
                 cfg={**ctx.config.tool_offset,**ctx.config.pick_accuracy}
-                s.update(engine=Session(ctx.calibration,s['start'],s['travel'],cfg,tool,ctx.config.tools,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior),phase='wait155')
+                engine = Session(ctx.calibration,s['start'],s['travel'],cfg,tool,ctx.config.tools,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior)
+                s.update(engine=engine, sheet=engine.cfg['sheet'], phase='wait155')
                 self.publish('moving','相机移动至起始位置'); return self.set_reply(150,{'scan_xyz':s['start']})
             if self.stage=='settle_z':
                 e=s['engine']
-                mean_z,z_range=self.settle_z(e.cfg)
-                if mean_z is None: return Status.RUNNING
-                if mean_z is False:
+                actual,z_range=self.settle_measurement(e.cfg, e.is_v3)
+                if actual is None: return Status.RUNNING
+                if actual is False and e.is_v3:
+                    self.stage='tool'
+                    self.publish('tool_in_place','三轴坐标未停稳，请停稳后再按【计算补偿】')
+                    return Status.RUNNING
+                if actual is False:
                     self.stage='z_step'
                     self.publish('z_step',f'Z 轴未停稳（当前极差 {z_range:.3f} mm > {e.cfg["z_jitter_tol_mm"]:.3f} mm），请等待停稳后再按【记录下针 Z】')
                     return Status.RUNNING
                 try:
-                    result=e.record_z(mean_z,z_jitter_mm=z_range)
+                    result = e.add_sample(actual, z_jitter_mm=z_range) if e.is_v3 else e.record_z(actual[2], z_jitter_mm=z_range)
                 except GuardError as exc:
                     if exc.code=='POSITION-TRAVEL':
+                        if e.is_v3:
+                            self.stage='tool'
+                            ctx.events.emit('warning',reason=str(exc),target=f'T{e.current:02d}')
+                            self.publish('tool_in_place', f'{exc}，请调整后再按【计算补偿】')
+                            return Status.RUNNING
                         self.stage='z_step'; self.samples=[]
                         ctx.events.emit('warning',reason=str(exc),target=f'T{e.current:02d}')
-                        self.publish('z_step',f'下针 Z {mean_z:.3f} mm 超出 Z 行程 {s["travel"][2]}，请调整后重新按【记录下针 Z】')
+                        self.publish('z_step',f'下针 Z {actual[2]:.3f} mm 超出 Z 行程 {s["travel"][2]}，请调整后重新按【记录下针 Z】')
                         return Status.RUNNING
                     raise
                 if result=='continue':
@@ -283,9 +302,12 @@ class PickAccuracy(ToolOffset):
                     result=s['engine'].discard()
                     if result=='failed': return self.fail(s['engine'].failure)
                     s['phase']='wait150'; self.z_jitter_mm=None; self.publish('wait150','本点作废，等待重测'); return self.set_reply(156)
-                if self.stage=='tool':
+                if self.stage=='tool' and not s['engine'].is_v3:
                     self.stage='settle_tool'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; return Status.RUNNING
-                self.stage='settle_z'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; return Status.RUNNING
+                self.stage='settle_z'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.
+                if s['engine'].is_v3:
+                    self.publish('measuring','等待 XYZ 坐标稳定')
+                return Status.RUNNING
             if self.stage=='confirm':
                 if not cmd: return Status.RUNNING
                 accept=cmd[1].get('accept')

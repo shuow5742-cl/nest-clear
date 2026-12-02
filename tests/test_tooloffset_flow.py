@@ -34,6 +34,7 @@ class PLC(AsyncRequestWorker):
         self.final_coords = {1: (130., 70., -5.), 2: (130., 70., -5.)}
         self.replies = {}
         self.jitter = 0.
+        self.jitter_axes = (0, 1, 2)
         self.reads = 0
 
     def execute(self, payload):
@@ -43,7 +44,7 @@ class PLC(AsyncRequestWorker):
         if op == 'actual':
             self.reads += 1
             delta = self.jitter * (1 if self.reads % 2 else -1)
-            return tuple(x + delta for x in self.actual)
+            return tuple(x + delta if axis in self.jitter_axes else x for axis, x in enumerate(self.actual))
         if op == 'calibration_final':
             return self.final_coords[payload['tool']]
         if op == 'reply':
@@ -60,12 +61,14 @@ class Camera(AsyncRequestWorker):
         self.plc = plc
         self.scale = 1.005
         self.blank = False
+        self.sheet = 'v2'
+        self.angle = .02
 
     def execute(self, payload):
         image = np.full((3000, 4000), 255, np.uint8)
         if self.blank:
             return image, {}
-        angle = .02
+        angle = self.angle
         mat = self.scale * np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
         origin = np.array([130., 70.])
         pose = self.plc.actual
@@ -74,8 +77,20 @@ class Camera(AsyncRequestWorker):
             world = origin + mat @ np.asarray(p)
             return np.array([2000 + 20 * (world[0] - pose[0]), 1500 - 20 * (world[1] - pose[1])])
 
-        d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        for i, pt in nominal_targets().items():
+        if self.sheet == 'v3':
+            from nest_clear.pickaccuracy.layout import v3_nominal_targets
+            layout = v3_nominal_targets('x')
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
+        elif self.sheet == 'v4':
+            from nest_clear.pickaccuracy.layout import V4_CENTER_XY_MM, v4_nominal_targets
+            center = np.asarray(V4_CENTER_XY_MM)
+            origin = center
+            layout = {i: pt - center for i, pt in v4_nominal_targets().items()}
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        else:
+            layout = nominal_targets()
+            d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        for i, pt in layout.items():
             c = pixel(pt)
             if not (-200 < c[0] < 4200 and -200 < c[1] < 3200):
                 continue
@@ -100,15 +115,18 @@ def rig(tmp_path, request):
     initialize_tools(directory / 'tools.yaml')
     camera_path = directory / 'camera.yaml'
     camera_state = getattr(request, 'param', 'ready')
+    v3 = camera_state == 'v3'
+    v4 = camera_state == 'v4'
     if camera_state != 'missing':
         camera_path.write_text('test')
     cfg = replace(
         cfg,
-        tools=((0., 0., 0.), (0., 0., 0.)),
+        tools=((29.349, 24.027, 0.), (29.996, -25.712, 0.)) if v4 else ((0., 0., 0.), (0., 0., 0.)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(directory)),
-        travel=((80, 180), (-10, 150), (-15, 0)),
-        camera_calibration={**cfg.camera_calibration, 'start_xyz': [130., 70., -5.], 'board_thickness_mm': 0.},
+        travel=((0, 260), (-60, 200), (-15, 0)) if v3 else cfg.travel if v4 else ((80, 180), (-10, 150), (-15, 0)),
+        camera_calibration={**cfg.camera_calibration, 'start_xyz': [106.715, 91.83, -5.] if v4 else [130., 70., -5.], 'board_thickness_mm': 0.},
         tool_offset={**cfg.tool_offset, 'settle_window_s': .001},
+        pick_accuracy={**cfg.pick_accuracy, 'sheet': 'v3' if v3 else 'v4' if v4 else cfg.pick_accuracy['sheet']},
     )
     cal = Calibration(np.array([[2000., 0, 2000], [0, 2000., 1500], [0, 0, 1]]), np.zeros(5), np.diag([1., -1., -1.]), np.zeros(3), -105., placeholder=camera_state == 'placeholder')
     events = EventRecorder(tmp_path, run=True)
@@ -116,6 +134,11 @@ def rig(tmp_path, request):
     plc = PLC()
     clock = BTClock(board)
     camera = Camera(plc)
+    if v3:
+        camera.sheet = 'v3'
+        camera.angle += math.pi / 2
+    elif v4:
+        camera.sheet = 'v4'
     for w in (plc, camera, ToolOffsetWorker()):
         clock.attach_worker(w)
     batch = build_batch(board, cfg, [], RequestTracker(0), events, calibration=cal, calibration_path=camera_path)
