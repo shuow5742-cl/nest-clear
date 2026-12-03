@@ -14,6 +14,7 @@ from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 from autoweaver.motion_policy.nodes.node import TreeNode, Status
 
+from nest_clear.display.calibration import calibration_publisher
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic, format_pose
 from nest_clear.record.summary import write_tooltip_summary
@@ -531,6 +532,20 @@ def publish_tip_display(ctx, points, focus, measurement=None):
     return holds
 
 
+def _tooltip_push(ctx, session, paths, result, *, revision=0):
+    publisher = calibration_publisher(ctx)
+    if publisher is None:
+        return {}
+    start_task = session['task_ids'][0]
+    run = getattr(ctx.events, 'run_id', None) or session['start_time']
+    iteration = paths['iteration']
+    batch = f"tooltip-{run}-{start_task}-{iteration}"
+    if revision:
+        batch += f'-manual-{revision}'
+    return dict(publisher=publisher, push_batch=batch,
+                push_title=f"工具{session['tool']} 换针对刀 第{iteration}轮 {result}")
+
+
 class DetectTips(Instant):
     """Check all ten frames and pass camera medians to the solver."""
     def __init__(self, ctx: FlowContext) -> None:
@@ -598,13 +613,20 @@ class DetectTips(Instant):
         paths = session["images"][-1]
         archive = getattr(self.ctx.events, "archive", None)
         targets = target_live
+        recognized = all(points.get(view) is not None and view in ref_points for view in ('front', 'side'))
+        phase = '测姿' if session.get('probing') else '检测'
+        if not recognized:
+            result = '失败'
+        else:
+            result = '通过' if all(item['focused'] for item in focus.values()) else '待复核'
+        push = _tooltip_push(self.ctx, session, paths, f'{phase}{result}')
         for view in ("front", "side"):
             paths["overlay"][view] = archive.calibration(
                 images[view], session["tool"], bb.read("task_id"), paths["iteration"], view,
                 points[view], targets[view], paths["raw"].get(view), focus=focus,
                 um_per_px=visual['main_um_per_px' if view == 'front' else 'aux_um_per_px'],
                 radius_mm=visual['main_tol_mm'], threshold=cfg.detection[view]['threshold'],
-                hold=holds.get(view), ref_point=(ref_points or {}).get(view)) if archive else None
+                hold=holds.get(view), ref_point=(ref_points or {}).get(view), **push) if archive else None
         bb.write("tooltip_points", points, self.name)
         missing = []
         for view, label in (('front', '正面'), ('side', '侧面')):
@@ -1085,12 +1107,16 @@ class ConfirmCalibration(TreeNode):
                     visual = view_settings(); paths = session['images'][-1]
                     baseline = bb.read('tooltip_baseline')
                     target_live = _bb_read(bb, 'tooltip_target_live', None) or {v.name: v.target_uv for v in baseline.views}
+                    revision = paths.get('manual_revision', 0) + 1
+                    push = _tooltip_push(self.ctx, session, paths, '人工修订', revision=revision)
+                    if push:
+                        paths['manual_revision'] = revision
                     for view in baseline.views:
                         paths['overlay'][view.name] = archive.calibration(bb.read('tooltip_images')[view.name], session['tool'], bb.read('task_id'), paths['iteration'], view.name,
                                             points[view.name], target_live[view.name], paths['raw'].get(view.name), focus=focus,
                                             um_per_px=visual['main_um_per_px' if view.name == 'front' else 'aux_um_per_px'], radius_mm=visual['main_tol_mm'], manual=True,
                                             threshold=self.ctx.config.tool_calibration.detection[view.name]['threshold'],
-                                            ref_point=(bb.read('tooltip_ref_points') or {}).get(view.name))
+                                            ref_point=(bb.read('tooltip_ref_points') or {}).get(view.name), **push)
                 self.manual = True
                 return self.prepare()
             from .tool_offset import reader

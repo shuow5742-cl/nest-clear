@@ -7,6 +7,7 @@ logger = logging.getLogger(__name__)
 
 from autoweaver.worker import AsyncPoolConfig, AsyncRequestWorker
 
+from nest_clear.display.calibration import calibration_publisher
 from nest_clear.record.images import record_image_error
 
 
@@ -70,6 +71,16 @@ class CamcalWorker(AsyncRequestWorker):
             return {'step': step, 'raw_path': raw}
         if step.overlay is not None:
             from nest_clear.record.live import write_live
+            publisher = calibration_publisher(ctx)
+            if publisher is not None:
+                if step.kind == 'done':
+                    result = '求解完成'
+                elif step.kind == 'fail':
+                    result = '求解失败' if final else '剔除'
+                else:
+                    result = '通过'
+                publisher.publish('main', step.overlay, title=f"相机标定 第{session['shots']}张 {result}",
+                                  batch_id=f"camcal-{session['directory']}-{session['shots']}")
             write_live(ctx.events.directory, "camcal_latest", step.overlay)
             if archive:
                 archive._submit(step.overlay, [], 0, task_id, raw, capture_id=capture_id)

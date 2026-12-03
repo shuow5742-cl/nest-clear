@@ -330,7 +330,8 @@ class Application:
                         self.clock.attach_worker(self.calib_camera)
                 preparation = getattr(self.events, 'tooltip_preparation', None)
                 if preparation: preparation.handoff()
-                return BaselineSession(config, self.calib_camera, self.plc, self.events, calibration_path, baseline_config)
+                return BaselineSession(config, self.calib_camera, self.plc, self.events, calibration_path,
+                                       baseline_config, publisher=self.publisher)
             self.events.start_baseline = start_baseline
             self.events.baseline_session = None
             from nest_clear.baseline.preparation import Preparation
@@ -353,7 +354,9 @@ class Application:
                     self.events.emit('warning', reason=notice, tool=tool)
             self.board = WorldBoard()
             self.clock = BTClock(self.board)
-            for worker in (self.plc, self.camera, vision, CamcalWorker(), ToolOffsetWorker()):
+            tooloffset_worker = ToolOffsetWorker()
+            self.events.submit_tooloffset_image = tooloffset_worker.submit_display
+            for worker in (self.plc, self.camera, vision, CamcalWorker(), tooloffset_worker):
                 self.clock.attach_worker(worker)
             if self.calib_camera is not None:
                 self.clock.attach_worker(self.calib_camera)

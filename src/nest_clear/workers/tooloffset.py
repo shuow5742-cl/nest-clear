@@ -15,6 +15,7 @@ from autoweaver.worker import AsyncRequestWorker
 
 from nest_clear.tooloffset.detection import detect
 from nest_clear.baseline.tip_display import HOLD_TEXT, TipDisplay, TipDisplayConfig, display_frames
+from nest_clear.display.calibration import calibration_publisher, publish_view
 from nest_clear.record.live import write_live, write_tip_images
 
 logger = logging.getLogger(__name__)
@@ -68,21 +69,21 @@ class _BoundedAsyncImageIO:
         self._failed = 0
         self._closed = False
 
-    def submit_fn(self, fn, *args, label: str = '', **kwargs) -> bool:
+    def submit_fn(self, fn, *args, label: str = '', **kwargs) -> Future | None:
         with self._lock:
             if self._closed:
                 self._dropped += 1
                 logger.warning('工具偏移异步写盘已关闭，丢弃任务：%s', label)
-                return False
+                return None
         if not self._slots.acquire(blocking=False):
             with self._lock:
                 self._dropped += 1
             logger.warning('工具偏移异步写盘队列已满，丢弃任务：%s', label)
-            return False
+            return None
 
         def _run():
             try:
-                fn(*args, **kwargs)
+                result = fn(*args, **kwargs)
             except Exception:
                 with self._lock:
                     self._failed += 1
@@ -90,6 +91,7 @@ class _BoundedAsyncImageIO:
             else:
                 with self._lock:
                     self._written += 1
+                return result
 
         try:
             future = self._executor.submit(_run)
@@ -98,7 +100,7 @@ class _BoundedAsyncImageIO:
             with self._lock:
                 self._dropped += 1
             logger.exception('提交工具偏移后台图像任务失败：%s', label)
-            return False
+            return None
 
         with self._lock:
             self._submitted += 1
@@ -110,7 +112,7 @@ class _BoundedAsyncImageIO:
             self._slots.release()
 
         future.add_done_callback(_done)
-        return True
+        return future
 
     def submit_imwrite(self, path: Path, image: np.ndarray, *, params=None) -> bool:
         def _write():
@@ -119,7 +121,7 @@ class _BoundedAsyncImageIO:
             if not ok:
                 raise OSError(f'保存图像失败：{path}')
 
-        return self.submit_fn(_write, label=str(path))
+        return self.submit_fn(_write, label=str(path)) is not None
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -184,7 +186,6 @@ def render_annotations(image, targets, current, principal):
 
 
 def render_crop(image, target, principal):
-    source = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image
     center = np.asarray(target.ring_uv)
     marker = np.asarray(target.marker)
     scale = np.mean([np.linalg.norm(marker[1]-marker[0]), np.linalg.norm(marker[3]-marker[0])]) / 4
@@ -193,10 +194,13 @@ def render_crop(image, target, principal):
     high = np.maximum(center + 6.5*scale, marker.max(axis=0) + scale)
     margin = 2
     x0, y0 = np.maximum(np.floor(low).astype(int)-margin, 0)
-    x1, y1 = np.minimum(np.ceil(high).astype(int)+margin, [source.shape[1],source.shape[0]])
+    x1, y1 = np.minimum(np.ceil(high).astype(int)+margin, [image.shape[1],image.shape[0]])
     if x1 <= x0 or y1 <= y0: raise ValueError('目标放大图范围无效')
     factor = 480. / (x1-x0)
-    crop = cv2.resize(source[y0:y1,x0:x1], (480, max(1,round((y1-y0)*factor))), interpolation=cv2.INTER_CUBIC)
+    region = image[y0:y1, x0:x1]
+    crop = cv2.resize(region, (480, max(1,round((y1-y0)*factor))), interpolation=cv2.INTER_CUBIC)
+    if crop.ndim == 2:
+        crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
     def pixel(p): return tuple(np.rint((np.asarray(p)-[x0,y0])*factor).astype(int))
     points = np.rint((ellipse_points(target)-[x0,y0])*factor).astype(np.int32)
     cv2.polylines(crop, [points], True, RING_COLOR, 1, cv2.LINE_AA)
@@ -218,6 +222,22 @@ def render_crop(image, target, principal):
     return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
 
 
+def _render_pickacc_fallback(annotated, raw, targets, current, principal):
+    if current is None and targets:
+        nearest = min(targets, key=lambda target: math.dist(target.ring_uv, principal))
+        crop = render_crop(raw, nearest, principal)
+        label = f'总览 {nearest.label} 放大'
+    else:
+        # 当前靶未识别时放大主点附近的已标注画面，保留实际结果。
+        h, w = annotated.shape[:2]
+        x = min(w - 1, max(0, round(principal[0])))
+        y = min(h - 1, max(0, round(principal[1])))
+        roi = annotated[max(0, y - 120):y + 120, max(0, x - 120):x + 120]
+        crop = cv2.resize(roi, (480, round(480 * roi.shape[0] / roi.shape[1])), interpolation=cv2.INTER_LINEAR)
+        label = '未识别靶标 主点放大' if current is None else f'未识别靶标 T{current:02d} 主点放大'
+    return crop, label
+
+
 class ToolOffsetWorker(AsyncRequestWorker):
     name = 'tooloffset'
 
@@ -226,6 +246,9 @@ class ToolOffsetWorker(AsyncRequestWorker):
         if io is None:
             io = self._io = _BoundedAsyncImageIO(max_workers=4, max_pending=32)
         return io
+
+    def submit_display(self, fn, *args, label=''):
+        return self._get_io().submit_fn(fn, *args, label=label)
 
     def _get_detect_pool(self) -> ThreadPoolExecutor:
         pool = getattr(self, '_detect_pool', None)
@@ -464,6 +487,21 @@ class ToolOffsetWorker(AsyncRequestWorker):
         events_dir = ctx.events.directory
         principal = None if backend == 'rings' else (float(ctx.calibration.K[0, 2]), float(ctx.calibration.K[1, 2]))
         margin_frac = cfg_tri['center_margin_frac']
+        publisher = calibration_publisher(ctx)
+        recognized = len(success) >= 5
+        if publisher is not None:
+            session = payload['session']
+            status = '识别通过' if recognized else '识别失败'
+            if subdir == 'conedepth':
+                batch = f"conedepth-{session['directory']}-detect"
+                title = f'标定尖下针 首轮找锥 {status}'
+            else:
+                batch = f"tooloffset-{session['directory']}-tri"
+                total = session['triangulation_state']['view_total']
+                tool = session.get('tool')
+                label = f'工具{tool}' if tool else '工具偏移'
+                retry = ' 重拍' if attempt > 1 else ''
+                title = f'{label} 三角法 视角{shot_idx}/{total}{retry} {status}'
 
         def _render_and_save_tri_overlay():
             if backend == 'rings':
@@ -479,6 +517,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
                     image, result, shot_index=shot_idx, principal=principal,
                     margin_frac=margin_frac,
                 )
+            if publisher is not None:
+                publisher.publish('cam1', overlay, title=title, batch_id=batch)
             if overlay_file is not None:
                 overlay_file.parent.mkdir(parents=True, exist_ok=True)
                 if not cv2.imwrite(str(overlay_file), overlay):
@@ -489,14 +529,14 @@ class ToolOffsetWorker(AsyncRequestWorker):
         self._get_io().submit_fn(_render_and_save_tri_overlay, label=str(overlay_file or f'{prefix}_ovl'))
 
         reason = ''
-        if len(success) < 5:
+        if not recognized:
             failures = [f"第 {f['frame']} 帧：{f['diagnostic']}" for f in frame_records if not f['ok']]
             reason = f'标定尖识别仅成功 {len(success)}/{len(images)} 帧，至少需要 5 帧'
             if failures:
                 reason += '；' + '；'.join(failures)
         h, w = image.shape[:2]
         return {
-            'ok': len(success) >= 5,
+            'ok': recognized,
             'reason': reason,
             'backend': backend,
             'uv': median_uv,
@@ -607,6 +647,21 @@ class ToolOffsetWorker(AsyncRequestWorker):
         per_view_delta = {}
         per_view_gap = {}
         jacs = align_session.jacobians
+        publisher = calibration_publisher(ctx)
+        if publisher is not None:
+            batch = f"{subdir}-{session['directory']}-align-{step_idx}"
+            stage = (decision or {}).get('phase')
+            status = (decision or {}).get('status')
+            if status == 'converged':
+                round_label = f'对准 第{max(1, align_session.align_iteration)}轮 收敛'
+            elif not dual['ok'] or status in ('failed', 'collision'):
+                round_label = f'对准 第{step_idx}拍 失败'
+            elif stage == 'probing':
+                round_label = f"测姿 第{decision['probe_step']}轮"
+            else:
+                round_label = f"对准 第{(decision or {}).get('align_iteration', step_idx)}轮"
+            process = '标定尖下针' if cone_depth_mode else '工具偏移'
+            title = f"工具{session['tool']} {process} {round_label}"
         display = getattr(self, '_align_display', None)
         if display is None or step_idx == 1:
             display_cfg = getattr(ctx.config.tool_calibration, 'tip_display', TipDisplayConfig())
@@ -652,6 +707,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 gap_mm=gap_v,
                 status_text=status_text,
             )
+            if publisher is not None:
+                publish_view(publisher, view, ovl, title, batch)
             ovl_rel = None
             if ctx.events.run_directory is not None:
                 ovl_file = (
@@ -773,6 +830,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         erf_txt = f"{metrics['erf_width_px']:.2f}px" if metrics.get('erf_width_px') is not None else '—'
         ten_txt = f"{metrics['tenengrad']:.4f}" if metrics.get('tenengrad') is not None else '—'
         label_txt = f"{pass_name} Z={z_actual:.3f}mm  ERF={erf_txt}  Ten={ten_txt}"
+        keep_frame = calibration_publisher(ctx) is not None
 
         def _render_and_save_focus_overlay():
             ovl = cv2.cvtColor(rep, cv2.COLOR_GRAY2BGR) if rep.ndim == 2 else rep.copy()
@@ -786,8 +844,22 @@ class ToolOffsetWorker(AsyncRequestWorker):
                     raise OSError(f'保存标定尖清晰度叠加图失败：{overlay_file}')
             write_live(events_dir, 'tooloffset_latest', ovl)
             write_live(events_dir, 'tooloffset_tri_1', ovl)
+            if keep_frame:
+                # 正常运行复用本拍归档图，只有无归档模式才缓存压缩图。
+                if overlay_file is not None:
+                    return overlay_file
+                scale = min(1, 1280 / max(h, w))
+                preview = ovl
+                if scale < 1:
+                    preview = cv2.resize(ovl, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+                ok, encoded = cv2.imencode('.jpg', preview, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                if ok:
+                    return encoded
+            return None
 
-        self._get_io().submit_fn(_render_and_save_focus_overlay, label=str(overlay_file or f'{prefix}_ovl'))
+        rendered = self._get_io().submit_fn(_render_and_save_focus_overlay, label=str(overlay_file or f'{prefix}_ovl'))
+        if keep_frame and rendered is not None:
+            session.setdefault('focus_push_frames', []).append((z_actual, metrics['tenengrad'], rendered))
         return {
             'metrics': metrics,
             'roi_center_uv': center_uv,
@@ -873,6 +945,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
             except Exception:
                 camera_drift = None
 
+        round_no = len(approach.steps) + 1
         decision = None
         if ok:
             decision = approach.step(actual, tool_pts, ref_pts, camera_drift=camera_drift)
@@ -880,6 +953,14 @@ class ToolOffsetWorker(AsyncRequestWorker):
         ovl_paths = {}
         per_view_gap = {}
         jacs = approach.jacobians
+        publisher = calibration_publisher(ctx)
+        if publisher is not None:
+            batch = f"conedepth-{session['directory']}-approach-{step_idx}"
+            status = (decision or {}).get('status')
+            result = '完成' if status == 'done' else '失败' if not ok or status in ('collision', 'z_out_of_range') else ''
+            title = f"工具{session['tool']} 标定尖下针 逼近第{round_no}步"
+            if result:
+                title += f' {result}'
         for view in ('front', 'side'):
             t_uv = tool_pts.get(view)
             r_uv = ref_pts.get(view)
@@ -900,6 +981,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 tool_uv=t_uv, ref_uv=r_uv, ref_result=ref_reps.get(view),
                 z_dir_uv=z_dir, delta_mm=None, gap_mm=gap_v, status_text=status_text,
             )
+            if publisher is not None:
+                publish_view(publisher, view, ovl, title, batch)
             ovl_rel = None
             if ctx.events.run_directory is not None:
                 ovl_file = (
@@ -932,6 +1015,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         if ctx is not None and getattr(ctx, 'events', None) is not None:
             try:
                 ctx.events.flush_tooloffset_io = self.flush_io
+                ctx.events.submit_tooloffset_image = self.submit_display
             except Exception:
                 pass
         if payload.get('operation') == 'triangulate_shot':
@@ -968,8 +1052,23 @@ class ToolOffsetWorker(AsyncRequestWorker):
             cv2.polylines(annotated, [np.rint(uv.reshape(-1,2)).astype(np.int32)], True, (255,150,0), 4, cv2.LINE_AA)
         write_live(ctx.events.directory, prefix + '_latest', annotated)
         current = next((t for t in targets if t.index == session['engine'].current), None)
+        crop = None
         if current is not None:
-            write_live(ctx.events.directory, prefix + '_crop', render_crop(image, current, principal))
+            crop = render_crop(image, current, principal)
+            write_live(ctx.events.directory, prefix + '_crop', crop)
+        publisher = calibration_publisher(ctx) if prefix == 'pickacc' else None
+        if publisher is not None:
+            batch = f"pickacc-{session['directory']}-{session['shots']}"
+            title = f"工具{session['tool']} 挑取精度 第{session['shots']}拍"
+            selected = session['engine'].current
+            recognized = current is not None or (selected is None and bool(targets))
+            result = '识别完成' if recognized else '识别失败'
+            if crop is None:
+                crop, label = _render_pickacc_fallback(annotated, image, targets, selected, principal)
+            else:
+                label = f'{current.label} 放大'
+            publisher.publish('cam1', annotated, title=f'{title} 全图 {result}', batch_id=batch)
+            publisher.publish('cam2', crop, title=f'{title} {label}', batch_id=batch)
         details = [{'target': t.label, 'ring_uv': t.ring_uv, 'cross_uv': t.cross_uv,
                     'cross_error_mm': t.cross_error_mm, 'marker': t.marker} for t in targets]
         ctx.events.emit(prefix + '_detection', task_id=payload['task_id'], raw_path=raw, targets=details)

@@ -110,7 +110,7 @@ def publish_raw_images(root, images):
         write_live(root, f'auto_baseline_{name}', display, quality=85)
 
 
-def publish_images(root, images, sample, search, *, mark_baseline=False, holds=None):
+def publish_images(root, images, sample, search, *, mark_baseline=False, holds=None, result_images=None):
     ratios = search.ratios(sample)
     for name in VIEWS:
         frame = images.frames[name][len(images.frames[name]) // 2]
@@ -125,6 +125,11 @@ def publish_images(root, images, sample, search, *, mark_baseline=False, holds=N
             x, y = point
             cv2.rectangle(image, (x-34, y-34), (x+34, y+34), color, 3)
             cv2.drawMarker(image, point, color, cv2.MARKER_CROSS, 25, 3)
+        elif result_images is not None:
+            h, w = image.shape[:2]
+            color = (40, 50, 220)
+            cv2.rectangle(image, (0, 0), (w - 1, h - 1), color, 2)
+            cv2.putText(image, 'TIP NOT FOUND', (12, 32), cv2.FONT_HERSHEY_SIMPLEX, .8, color, 2, cv2.LINE_AA)
         cone = getattr(sample.clearance, name).cone if sample.clearance is not None else None
         if cone is not None and cone.ok:
             u, v = cone.point_uv
@@ -148,6 +153,8 @@ def publish_images(root, images, sample, search, *, mark_baseline=False, holds=N
             held_marker(held, hold['values']['tip_uv'], labels)
             write_image(hold_image_path(path), _draw_labels(held, labels))
             publish_hold_deadline(path, hold)
+        if result_images is not None:
+            result_images[name] = image
         write_image(path, image)
         if not hold:
             publish_hold_deadline(path, None)

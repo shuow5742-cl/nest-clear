@@ -13,6 +13,7 @@ import time
 import numpy as np
 from autoweaver.motion_policy.nodes.node import Status
 
+from nest_clear.display.calibration import calibration_publisher, publish_pair
 from nest_clear.baseline.auto_capture import FocusCapture, archive_images, publish_images, publish_raw_images
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, _missing_tip_details, fit_peak
 from nest_clear.baseline import ref_cone_guard
@@ -520,12 +521,18 @@ class AutoBaseline(DeviceSampling):
         self.finish()
         return self.reply(130)
 
+    def _push_capture(self, publisher, overlays, task, result):
+        session = self.session
+        publish_pair(publisher, overlays, f'工具{session.tool} 自动基准 {result}',
+                     f'auto-baseline-{session.key}-{task}')
+
     def process_capture(self):
         bb = self._blackboard
         session, search = self.session, self.session.search
         images = bb.read('auto_images')
         bb.write('auto_images', None, self.name)
         stage = 'confirm' if self.confirming else search.stage
+        publisher = calibration_publisher(self.ctx)
         round_no = search.round
         task = bb.read('task_id')
         guarded = session.cfg.ref_cone_guard == 'required'
@@ -569,9 +576,14 @@ class AutoBaseline(DeviceSampling):
                 search.current = sample
                 search.constrain_z(sample.xyz)
                 sample = session.latest = search.current
-                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds)
+                overlays = {} if publisher is not None and self.confirming else None
+                publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds,
+                               result_images=overlays)
                 if self.confirming:
-                    return self.confirm(sample, images)
+                    result = self.confirm(sample, images)
+                    if overlays:
+                        self._push_capture(publisher, overlays, task, '130 最终复测通过')
+                    return result
                 if not search.at_position(sample, search.best.xyz):
                     raise AutoBaselineFailed('工具已偏离最佳点，请重新建立对刀基准')
                 session.state()
@@ -595,7 +607,12 @@ class AutoBaseline(DeviceSampling):
                 sample = search.current
             if sample is not None:
                 session.latest = sample
-                publish_images(self.ctx.events.directory, images, sample, search, holds=session.holds)
+                overlays = {} if publisher is not None else None
+                publish_images(self.ctx.events.directory, images, sample, search, holds=session.holds,
+                               result_images=overlays)
+                if overlays:
+                    title = '130 最终复测不通过' if self.confirming else '建立失败'
+                    self._push_capture(publisher, overlays, task, title)
             decision = '拦截' if (guarded and isinstance(exc, AutoBaselineFailed)) else '已关闭' if isinstance(exc, AutoBaselineFailed) else '异常'
             reason = str(exc)
             raise
@@ -619,7 +636,12 @@ class AutoBaseline(DeviceSampling):
                                   evaluation=ev.to_dict() if ev is not None else None,
                                   error_kind=search.guard_error_kind,
                                   decision=decision, reason=reason)
-        publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None, holds=session.holds)
+        conclusion = '最佳点确定' if target is None else '准备完成' if stage == 'prepare' else None
+        overlays = {} if publisher is not None and conclusion else None
+        publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=target is None, holds=session.holds,
+                       result_images=overlays)
+        if overlays:
+            self._push_capture(publisher, overlays, task, conclusion)
         session.state()
         if target is not None:
             return self.reply(100 if session.tool == 1 else 110, target)

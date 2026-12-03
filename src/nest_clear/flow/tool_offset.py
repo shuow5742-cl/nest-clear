@@ -15,6 +15,7 @@ from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.cone_depth_mode import end_session as end_cone_depth_session, start_session as start_cone_depth_session
+from nest_clear.display.calibration import calibration_publisher
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.preview.control import REQUEST_CAMERAS, close_previews_for
 from nest_clear.record.live import write_live
@@ -282,6 +283,10 @@ class ToolOffset(DeviceSampling):
         status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint)
         self.publish('failed', reason, **diag_fields)
         finish(self.ctx, self._blackboard, 'failed', reason)
+        if s and s.get('cone_depth_mode'):
+            self._push_cone_focus_result(s)
+        elif s and s.get('phase') == 'triangulate':
+            self._push_triangulation_card(s, failure=reason)
         return status
 
     def fail_cone_tool(self, reason, *, code='CONEDEPTH-TOOL-FAILED', where='标定尖下针逼近', hint='检查 Z 范围、防撞间隙与对刀相机识别。'):
@@ -307,6 +312,7 @@ class ToolOffset(DeviceSampling):
             self.publish('wait_tool_start', f"标定尖清晰度扫描完成（Z_cone_cam={z_cam:.4f} mm），等待 PLC 100/110")
             status = self.set_reply(91)
             _write_session_record(ctx, s, 'in_progress')
+            self._push_cone_focus_result(s)
             return status
         tri = s['tri_session']
         state = s['triangulation_state']
@@ -316,7 +322,31 @@ class ToolOffset(DeviceSampling):
         self.publish('wait_tool_start', f"三角定位完成（{len(tri.views)} 个有效视角，留一法 XY 变化 {result.xy_loo_max_mm:.4f} mm），等待 PLC 100/110")
         status = self.set_reply(91)
         _write_session_record(ctx, s, 'in_progress')
+        self._push_triangulation_card(s)
         return status
+
+    def _push_triangulation_card(self, s, *, failure=None):
+        publisher = calibration_publisher(self.ctx)
+        submit = getattr(self.ctx.events, 'submit_tooloffset_image', None)
+        if publisher is None or submit is None:
+            return
+        tri = s.get('tri_session')
+        result = tri.result if tri else None
+        views = tuple(dict(view, retry_pending=not view['ok'] and len(view['attempts']) == 1
+                           and (tri is None or view['index'] > tri.shots))
+                      for view in s['triangulation_state']['views'])
+        tool = s.get('tool')
+        batch = f"tooloffset-{s['directory']}-tri"
+        label = f'工具{tool}' if tool else '工具偏移'
+        title = f'{label} 三角法 {"失败" if failure else "成功"}'
+
+        def push():
+            from nest_clear.tooloffset.triangulation_card import render_triangulation_card
+
+            image = render_triangulation_card(tool, views, result, failure=failure)
+            publisher.publish('cam2', image, title=title, batch_id=batch)
+
+        submit(push, label='三角法结果卡')
 
     def interrupt(self, reason):
         bb, ctx = self._blackboard, self.ctx
@@ -325,6 +355,10 @@ class ToolOffset(DeviceSampling):
         full_reason = f"{reason}；主相机曝光恢复失败，请重启程序（{restore_err}）" if restore_err else reason
         self._publish_cone_failure(s, full_reason)
         finish(ctx, bb, 'aborted', full_reason)
+        if s and s.get('cone_depth_mode'):
+            self._push_cone_focus_result(s)
+        elif s and s.get('phase') == 'triangulate':
+            self._push_triangulation_card(s, failure=full_reason)
 
     def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
         """新协议业务失败统一恢复曝光、结束会话、发布失败诊断并回 99。"""
@@ -1106,6 +1140,57 @@ class ToolOffset(DeviceSampling):
                     raise OSError(f'保存曲线图失败：{path}')
         except Exception:
             logging.getLogger(__name__).exception('保存标定尖下针曲线图失败')
+
+        publisher = calibration_publisher(self.ctx)
+        if publisher is None:
+            return
+        if filename == 'approach_fit.png':
+            status = '失败' if approach_failure else '完成'
+            publisher.publish('main', image, title=f"工具{s['tool']} 标定尖下针 逼近外推{status}",
+                              batch_id=f"conedepth-{s['directory']}-approach-result")
+        elif filename == 'focus_curve.png':
+            # 选帧读图安排在现有归档 flush 之后，避免复用的 I/O 池拖延 91。
+            s['focus_push_curve'] = image, focus_failure
+
+    def _push_cone_focus_result(self, s):
+        outcome = s.pop('focus_push_curve', None)
+        frames = s.pop('focus_push_frames', [])
+        publisher = calibration_publisher(self.ctx)
+        if outcome is None or publisher is None or s.get('focus_push_done'):
+            return
+        s['focus_push_done'] = True
+        curve, failure = outcome
+        status = '失败' if failure else '完成'
+        batch = f"conedepth-{s['directory']}-focus"
+        title = f'标定尖下针 清晰度扫描{status}'
+        peak = s.get('z_cone_cam')
+        if peak is None:
+            fit = s['cone_focus_session'].fine_fit if s.get('cone_focus_session') else None
+            peak = (fit or {}).get('z_cone_cam')
+        def push():
+            if peak is not None:
+                frames.sort(key=lambda frame: abs(frame[0] - peak))
+            else:
+                frames.sort(key=lambda frame: frame[1] if frame[1] is not None and math.isfinite(frame[1]) else -math.inf,
+                            reverse=True)
+            for z, _, rendered in frames:
+                stored = rendered.result()
+                if stored is None:
+                    continue
+                if isinstance(stored, Path):
+                    image = cv2.imread(str(stored), cv2.IMREAD_COLOR)
+                else:
+                    image = cv2.imdecode(stored, cv2.IMREAD_COLOR)
+                if image is not None:
+                    label = '峰位帧' if peak is not None else '最高实测帧'
+                    publisher.publish('cam1', image, title=f'{title} {label} Z={z:.3f} mm', batch_id=batch)
+                    break
+            publisher.publish('cam2', curve, title=f'{title} 曲线', batch_id=batch)
+
+        submit = getattr(self.ctx.events, 'submit_tooloffset_image', None)
+        if frames and submit and submit(push, label='标定尖下针清晰度结论') is not None:
+            return
+        publisher.publish('cam2', curve, title=f'{title} 曲线', batch_id=batch)
 
     def _capture_90_frames(self, focus):
         self.tri_frames = []

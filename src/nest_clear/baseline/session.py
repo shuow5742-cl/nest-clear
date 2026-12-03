@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import yaml
 
+from nest_clear.display.calibration import calibration_publisher, publish_pair
 from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.store import _read, save_mapping
@@ -89,7 +90,7 @@ def _load_cjk_font(size: int) -> Any:
     return font
 
 
-def _draw_labels(image_bgr: np.ndarray, items: list[tuple[tuple[int, int], str, str, tuple[int, int, int], int]]) -> np.ndarray:
+def _draw_labels(image_bgr: np.ndarray, items: list[tuple[tuple[int, int], str, str, tuple[int, int, int], int]], *, stroke_width: int = 2) -> np.ndarray:
     """在图像上批量绘制中文标签（带描边抗遮挡），无字体时退回 OpenCV 英文。"""
     if not items:
         return image_bgr
@@ -101,14 +102,15 @@ def _draw_labels(image_bgr: np.ndarray, items: list[tuple[tuple[int, int], str, 
             font = _load_cjk_font(size)
             rgb = (int(bgr[2]), int(bgr[1]), int(bgr[0]))
             if font is not None:
-                draw.text((x, y), text_cn, font=font, fill=rgb, stroke_width=2, stroke_fill=(255, 255, 255))
+                draw.text((x, y), text_cn, font=font, fill=rgb, stroke_width=stroke_width, stroke_fill=(255, 255, 255))
             else:
                 draw.text((x, y), text_en, fill=rgb)
         return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
     out = image_bgr
     for (x, y), _, text_en, bgr, size in items:
         scale = max(0.42, size / 32.0)
-        cv2.putText(out, text_en, (x, y + size), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 3, cv2.LINE_AA)
+        if stroke_width:
+            cv2.putText(out, text_en, (x, y + size), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 3, cv2.LINE_AA)
         cv2.putText(out, text_en, (x, y + size), cv2.FONT_HERSHEY_SIMPLEX, scale, bgr, 1, cv2.LINE_AA)
     return out
 
@@ -499,6 +501,7 @@ class BaselineSession:
         ui_config: dict[str, Any],
         *,
         click: Callable[..., ClickResult] = confirm_tip,
+        publisher=None,
     ) -> None:
         """初始化会话并启动后台相机线程；任何异常路径均释放相机。"""
         self.config = config
@@ -508,6 +511,8 @@ class BaselineSession:
         self.calibration_path = Path(calibration_path)
         self.cfg = dict(DEFAULTS, **ui_config)
         self.click = click
+        self.publisher = publisher
+        self._push_round = 0
         self.queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self.phase = "select"
         self.tool: int | None = None
@@ -629,7 +634,7 @@ class BaselineSession:
             return (float(target[0]), float(target[1]))
         return ((image.shape[1] - 1) / 2.0, (image.shape[0] - 1) / 2.0)
 
-    def _annotate(self, images: dict[str, np.ndarray], detections: dict[str, Any]) -> None:
+    def _annotate(self, images: dict[str, np.ndarray], detections: dict[str, Any], *, result_images=None) -> None:
         """写常规实时画面，保持期间另写灰色标记版本供 UI 按时切换。"""
         snapshots = getattr(self, 'live_snapshots', {})
         manual = getattr(self, 'manual_points', {})
@@ -638,12 +643,32 @@ class BaselineSession:
             snap = snapshots.get(name) or {}
             hold = active_hold(snap.get('tip_hold')) if name not in manual and (not detection or detection.point_uv is None) else None
             held = self._annotate_view(raw, name, detection, hold['values'], hold) if hold else None
-            write_tip_images(self.events.directory, 'baseline_' + name, self._annotate_view(raw, name, detection, snap),
+            annotated = self._annotate_view(raw, name, detection, snap)
+            if result_images is not None:
+                result_images[name] = annotated
+            write_tip_images(self.events.directory, 'baseline_' + name, annotated,
                              held_image=held, hold=hold, quality=85)
 
-    def _annotate_view(self, raw, name, d, snap, hold=None):
+    def _view_overlay_args(self, raw, name, detection, snap, *, candidate=True):
         cfg = getattr(self, 'cfg', DEFAULTS)
         manual_pts = getattr(self, 'manual_points', {})
+        chosen = self.candidate if candidate else None
+        manual_uv = (
+            tuple(map(float, chosen["pixels"][name]))
+            if chosen and name in chosen.get("click", {}) and chosen["pixels"].get(name)
+            else tuple(map(float, manual_pts[name])) if name in manual_pts else None
+        )
+        detection_cfg = getattr(getattr(self.config, "tool_calibration", None), "detection", {}) or {}
+        threshold = (detection_cfg.get(name) or {}).get("threshold", 127)
+        center = self._target(raw) if name == 'front' else None
+        return raw, name, detection, snap, cfg, manual_uv, name in manual_pts, threshold, center
+
+    def _annotate_view(self, raw, name, d, snap, hold=None):
+        return self._render_view(*self._view_overlay_args(raw, name, d, snap), hold=hold)
+
+    @staticmethod
+    def _render_view(raw, name, d, snap, cfg, manual_uv, manually_confirmed, threshold, center_ref,
+                     *, hold=None, failure=False):
         base_bgr = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR) if raw.ndim == 2 else raw.copy()
         h, w = base_bgr.shape[:2]
         scale_um = float(cfg["main_um_per_px"] if name == "front" else cfg["aux_um_per_px"])
@@ -654,19 +679,12 @@ class BaselineSession:
         zoom = inset_size / crop_size
 
         tip_uv = tuple(float(x) for x in d.point_uv) if d and d.point_uv is not None else None
-        manual_uv = (
-            tuple(float(x) for x in self.candidate["pixels"][name])
-            if self.candidate and name in self.candidate.get("click", {}) and self.candidate["pixels"].get(name)
-            else (tuple(float(x) for x in manual_pts[name]) if name in manual_pts else None)
-        )
         held_uv = hold['values']['tip_uv'] if hold else None
         eval_uv = manual_uv or tip_uv or held_uv
         roi_center = eval_uv if eval_uv is not None else ((w - 1) / 2.0, (h - 1) / 2.0)
 
         # 放大图取原图加轮廓，避免整幅图线标遮挡细节。
         zoom_src = base_bgr.copy()
-        detection_cfg = getattr(getattr(self.config, "tool_calibration", None), "detection", {}) or {}
-        threshold = (detection_cfg.get(name) or {}).get("threshold", 127)
         mask = (raw <= threshold).astype(np.uint8)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if contours:
@@ -675,7 +693,6 @@ class BaselineSession:
             cv2.drawContours(zoom_src, [largest], -1, (255, 120, 0), 1)
 
         labels: list[tuple[tuple[int, int], str, str, tuple[int, int, int], int]] = []
-        center_ref = self._target(raw) if name == "front" else None
         if center_ref is not None:
             cx, cy = round(center_ref[0]), round(center_ref[1])
             cv2.drawMarker(base_bgr, (cx, cy), (160, 165, 175), cv2.MARKER_CROSS, 24, 1)
@@ -720,7 +737,7 @@ class BaselineSession:
                 "edge_width_px": snap.get("edge_width_px") if snap.get("edge_width_px") is not None else (d.edge_width_px if d else None),
             },
             config=cfg,
-            manual_confirmed=(name in manual_pts),
+            manual_confirmed=manually_confirmed,
         )
         color_map = {"green": (0, 155, 0), "yellow": (0, 145, 220), "red": (0, 0, 220), "gray": (100, 110, 125)}
 
@@ -730,7 +747,7 @@ class BaselineSession:
             labels.append(((12, 34 if name == 'front' else 10),
                            f'暂未识别 · 清晰度 {pct_str} · 边缘 {edge_text}',
                            f'Tip temporarily lost · Focus {pct_str} · Edge {edge_text}', (112, 112, 112), 20))
-        elif d and (d.point_uv is not None or name in manual_pts):
+        elif d and (d.point_uv is not None or manually_confirmed):
             edge_val = snap.get("edge_width_px") if snap.get("edge_width_px") is not None else d.edge_width_px
             edge_text = f"{edge_val:.2f}px" if edge_val is not None else "--"
             if edge_val is not None and math.isfinite(edge_val) and edge_val > 0:
@@ -751,7 +768,7 @@ class BaselineSession:
             elif readiness["ready"]:
                 focus_color = (0, 155, 0)
             coarse_cn = " 粗定位" if d.coarse else ""
-            manual_cn = " 人工确认" if name in manual_pts else ""
+            manual_cn = " 人工确认" if manually_confirmed else ""
             ready_tag = f" [{readiness['stage_text']}]" if not readiness["edge_near"] else ""
             labels.append((
                 (12, 34 if name == "front" else 10),
@@ -824,6 +841,8 @@ class BaselineSession:
         else:
             labels.append(((ix, ly + 44), status_cn, status_en, color_map.get(readiness["color_key"], (0, 0, 220)), 14))
 
+        if failure:
+            labels.append(((12, h - 35), '本次基准测量未通过', 'Baseline measurement failed', (0, 0, 220), 20))
         return _draw_labels(canvas, labels)
 
     def _archive(self, images: dict[str, np.ndarray]) -> dict[str, str]:
@@ -905,6 +924,46 @@ class BaselineSession:
 
     def _evaluate(self, images: dict[str, np.ndarray], ds: dict[str, Any], manual: dict[str, ClickResult] | None = None, aux_only: bool = False) -> None:
         """判定检测/点选、主相机容许圆、清晰度及 P0 稳定性并刷新标注图。"""
+        publisher = calibration_publisher(self)
+        result_images = {} if publisher is not None else None
+        try:
+            self._evaluate_measurement(images, ds, manual, aux_only, result_images)
+        except Exception:
+            if result_images and result_images.keys() >= {'front', 'side'}:
+                self._push_measurement(publisher, result_images, manual, '失败')
+            elif publisher is not None:
+                self._push_rejected_measurement(images, ds, manual=bool(manual))
+            raise
+        if result_images:
+            status = '成功' if aux_only or self.candidate.get('inside', True) else '候选（超出容差）'
+            self._push_measurement(publisher, result_images, manual, status)
+
+    def _measurement_push_fields(self, manual, status):
+        self._push_round += 1
+        source = '人工点选' if manual else '测量'
+        title = f'工具{self.tool} 人工基准 第{self._push_round}轮 {source}{status}'
+        return title, f'baseline-{self.directory}-{self._push_round}'
+
+    def _push_measurement(self, publisher, images, manual, status):
+        title, batch = self._measurement_push_fields(manual, status)
+        publish_pair(publisher, images, title, batch)
+
+    def _push_rejected_measurement(self, images, detections, *, manual):
+        publisher = calibration_publisher(self)
+        submit = getattr(self.events, 'submit_tooloffset_image', None)
+        if publisher is None or submit is None:
+            return
+        title, batch = self._measurement_push_fields(manual, '失败')
+        args = {view: self._view_overlay_args(images[view], view, detections.get(view), {}, candidate=False)
+                for view in ('front', 'side')}
+
+        def push():
+            overlays = {view: self._render_view(*values, failure=True) for view, values in args.items()}
+            publish_pair(publisher, overlays, title, batch)
+
+        submit(push, label='人工基准测量失败')
+
+    def _evaluate_measurement(self, images, ds, manual, aux_only, result_images):
         points: dict[str, list[float] | None] = {
             name: list(d.point_uv) if d.point_uv is not None else None
             for name, d in ds.items()
@@ -982,7 +1041,7 @@ class BaselineSession:
                 self.candidate["focus"][n].get("manual_override") for n in ("front", "side")
             )
             self.candidate["passed"] = True
-            self._annotate(images, ds)
+            self._annotate(images, ds, result_images=result_images)
             self.phase = "success"
             self.message = "辅助相机基准已重设，请保存"
             if self.measurement["rejected"]:
@@ -1013,7 +1072,7 @@ class BaselineSession:
             "ref_cone_frames": cone_frames,
             "p0": None,
         }
-        self._annotate(images, ds)
+        self._annotate(images, ds, result_images=result_images)
         mode = "manual" if clicked else "auto"
         margin_px = float(getattr(self, "cfg", DEFAULTS).get("edge_margin_px", 40.0))
         for name in ("front", "side"):
@@ -1029,7 +1088,7 @@ class BaselineSession:
                 raise ValueError(f"{label}{EDGE_MARGIN_MESSAGE}")
         self.candidate["p0"] = self._stable_position()
         self.candidate["passed"] = True
-        self._annotate(images, ds)
+        self._annotate(images, ds, result_images=result_images)
         self.phase = "success"
         override_notes = [focus[n]["override_note"] for n in ("front", "side") if focus[n].get("override_note")]
         self.message = "基准建立成功（待保存）"
@@ -1219,6 +1278,7 @@ class BaselineSession:
                             float(info.get("elapsed_s", 0.0)),
                         )
                     if not can_use_pre_manual or not manual_pre:
+                        self._push_rejected_measurement(images, ds, manual=False)
                         raise ValueError(_format_measure_failure(
                             self.measurement, self.config.tool_calibration.detection, self.cfg))
                 else:
@@ -1226,6 +1286,7 @@ class BaselineSession:
                     distortion = [reason for cam in target_views
                                   if (reason := _batch_distortion(self.measurement["views"][cam]))]
                     if distortion:
+                        self._push_rejected_measurement(images, ds, manual=True)
                         raise ValueError("；".join(distortion))
             manual: dict[str, ClickResult] = dict(manual_pre)
             if name != "baseline_measure":
