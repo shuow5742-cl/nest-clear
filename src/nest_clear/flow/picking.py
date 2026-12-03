@@ -14,7 +14,7 @@ from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.images import record_image_error
 from nest_clear.tooltip.store import current_tools_offsets
 from nest_clear.vision.fine import fine_camera_xy
-from nest_clear.vision.hair_integration import render, render_fine
+from nest_clear.vision.hair_integration import draw_fine_view, render, render_fine
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
 from .modes import Mode
@@ -415,10 +415,16 @@ class FinishCapture(Instant):
         detection = bb.read("detection")
         stage = bb.read("work_action")
         view = cycle.view_index
+        film = getattr(cycle, "film_mode", False)
+        pushing = getattr(self.ctx.publisher, "enabled", True)
+        review = False
         coarse_target = cycle.current_target() if stage == "fine" else None
         if stage == "coarse":
-            if getattr(cycle, "film_mode", False):
+            if film:
                 cycle.film_non_pickable_count = sum(o.status == "rejected" for o in detection["observations"])
+            elif pushing:
+                review = any(a["view_index"] == view and a["done"] and a["outcome"] is None
+                             for a in cycle.attempts_ledger)
             reply = cycle.on_coarse(bb.read("actual"), detection["observations"], bb.read("capture_id"))
         else:
             from dataclasses import replace
@@ -434,7 +440,8 @@ class FinishCapture(Instant):
         record_detection(self.ctx, bb, cycle, detection, stage, view, coarse_target)
         # 状态转移和应答不受可选画面处理的异常影响。
         archive = getattr(self.ctx.events, "archive", None)
-        if archive:
+        run_directory = getattr(self.ctx.events, "run_directory", None)
+        if archive or pushing:
             info = {"capture_id": bb.read("capture_id"), "wall": "",
                     "tray": getattr(self.ctx.events, "tray_id", None), "view": view + 1,
                     "shot": bb.read("capture_shot"), "task_id": bb.read("task_id"),
@@ -455,11 +462,14 @@ class FinishCapture(Instant):
                             eligible=reply.removable_count if stage == "coarse" else sum(o.status == "eligible" for o in detection.get("observations", [])),
                             failed=sum(o.status == "failed" for o in detection.get("observations", [])),
                             um_per_px=round(scale, 3) if scale is not None else None)
-                if getattr(cycle, "film_mode", False):
+                if film:
                     import cv2
                     overlay = bb.read("image").copy()
                     if overlay.ndim == 2:
                         overlay = cv2.cvtColor(overlay, cv2.COLOR_GRAY2BGR)
+                    if stage == "fine":
+                        draw_fine_view(overlay, bb.read("actual"), self.ctx.calibration,
+                                       self.ctx.config.vision.fine_box_half_mm)
                     selected = detection.get("fine_result")
                     for obs in detection.get("observations", []):
                         color = ((0, 0, 255) if obs.status == "failed" else
@@ -478,7 +488,6 @@ class FinishCapture(Instant):
                 else:
                     import cv2
                     import numpy as np
-                    from dataclasses import replace
                     coarse_uv = None
                     if coarse_target is not None:
                         camera_xyz = (np.asarray(coarse_target.target.xyz) - (np.asarray(bb.read("actual")) + self.ctx.calibration.translation)) @ self.ctx.calibration.rotation
@@ -487,24 +496,32 @@ class FinishCapture(Instant):
                     info.update(attempt_id=cycle.active_attempt["attempt_id"] if cycle.active_attempt else None,
                                 tool1=None, tool2=None, not_sent_reason=detection["fine_result"].status)
                     result = detection["fine_result"]
-                    if getattr(self.ctx.events, "run_directory", None) is not None:
+                    if run_directory is not None or pushing:
                         bb.write("fine_render_data", {"image": bb.read("image"), "observations": detection.get("observations", []),
                                  "result": result, "pose": bb.read("actual"), "calibration": self.ctx.calibration,
                                  "half_mm": self.ctx.config.vision.fine_box_half_mm, "info": info,
                                  "coarse_uv": coarse_uv, "capture_id": bb.read("capture_id"),
                                  "raw_path": bb.read("raw_path"), "scan": bb.read("next_index"),
                                  "preview": self.ctx.config.vision.preview_window}, self.name)
-                        result = replace(result, pick_uv=None, target_xyz=None)
-                    overlay = render_fine(bb.read("image"), detection.get("observations", []), result,
-                                          bb.read("actual"), self.ctx.calibration, self.ctx.config.vision.fine_box_half_mm,
-                                          info=info, coarse_uv=coarse_uv)
-                if getattr(cycle, "film_mode", False) or stage != "fine" or getattr(self.ctx.events, "run_directory", None) is None:
+                    if archive and run_directory is None:
+                        overlay = render_fine(bb.read("image"), detection.get("observations", []), result,
+                                              bb.read("actual"), self.ctx.calibration, self.ctx.config.vision.fine_box_half_mm,
+                                              info=info, coarse_uv=coarse_uv)
+                if pushing and (film or stage == "coarse"):
+                    tray = str(info["tray"] or cycle.tray)
+                    if stage == "coarse":
+                        label = "复检" if review else f"粗拍 第{reply.event['coarse_shots']}拍"
+                    else:
+                        label = "精拍"
+                    title = f"盘{tray} {'菲林 ' if film else ''}{label}"
+                    self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray)
+                if archive and (film or stage == "coarse" or run_directory is None):
                     archive.rendered(overlay, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),
                                      self.ctx.config.vision.preview_window,
-                                     **({"capture_id": bb.read("capture_id")} if getattr(self.ctx.events, "run_directory", None) is not None else {}))
+                                     **({"capture_id": bb.read("capture_id")} if run_directory is not None else {}))
             except Exception as exc:
                 record_image_error(self.ctx.events, f"{stage}叠加图 {bb.read('raw_path')}", exc, bb.read("task_id"))
-                if stage == "coarse":
+                if stage == "coarse" and archive:
                     try:
                         fallback = render(bb.read("image"), [], info=info)
                         archive.rendered(fallback, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),

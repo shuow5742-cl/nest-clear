@@ -108,8 +108,9 @@ def test_fine_overlay_reports_not_sent_and_has_legend(monkeypatch):
     assert any("NOT SENT: fine_empty" in text for text in calls)
     assert "未下发：空框" in chinese
     assert not any("T1=None" in text for text in calls)
-    assert any("FINE BOX" == text for text in calls)
-    assert np.any(np.all(output[-110:, -250:] == (255, 0, 255), axis=2))
+    assert "FINE VIEW 10x10mm" in calls
+    assert "精定位视野 10×10mm" in chinese
+    assert np.any(np.all(output[-110:, -250:] == integration.FINE_VIEW_COLOR, axis=2))
 
 
 @pytest.mark.parametrize("fallback", [False, True])

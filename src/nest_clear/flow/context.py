@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from nest_clear.config import Config
+from nest_clear.display.push import ImagePublisher, NOOP_PUBLISHER
 from nest_clear.record.events import EventRecorder
 
 
@@ -31,5 +32,6 @@ class FlowContext:
     calibration_updated: Any = None
     calibration_path: Any = None
     tools_updated: Any = None
+    publisher: ImagePublisher = NOOP_PUBLISHER
 
 

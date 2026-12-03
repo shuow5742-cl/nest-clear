@@ -10,6 +10,7 @@ from autoweaver.motion_policy.nodes.decorator.repeat_until import RepeatUntil
 from autoweaver.motion_policy.nodes.node import TreeNode
 
 from nest_clear.config import Config
+from nest_clear.display.push import ImagePublisher, NOOP_PUBLISHER
 from nest_clear.record.events import EventRecorder
 from .context import FlowContext, RequestTracker
 from .dispatch import Branch, build_dispatch
@@ -76,9 +77,10 @@ def build_batch(
     calibration_updated: Any = None,
     calibration_path: Any = None,
     tools_updated: Any = None,
+    publisher: ImagePublisher = NOOP_PUBLISHER,
 ) -> Batch:
     """创建全新树及私有 Blackboard，初始模式为空闲。"""
-    ctx = FlowContext(board, config, path, tracker, events, calibration, camcal_factory, camcal_save, calibration_updated, calibration_path, tools_updated)
+    ctx = FlowContext(board, config, path, tracker, events, calibration, camcal_factory, camcal_save, calibration_updated, calibration_path, tools_updated, publisher=publisher)
     params = {
         "work_cycle": None,
         "tooloffset_session": None,

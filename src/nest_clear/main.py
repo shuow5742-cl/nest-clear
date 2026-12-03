@@ -20,6 +20,7 @@ from autoweaver.worker.clock import BTClock
 from nest_clear.comm import Handshake, PLCClient, load_contract
 from nest_clear.config import Config, load_config
 from nest_clear.display import pick_z_fallback_notice
+from nest_clear.display.push import ImagePublisher, NOOP_PUBLISHER
 from nest_clear.flow.batch import FlowContext, RequestTracker, build_batch, build_tree
 from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import build_scan_path, scan_details
@@ -283,6 +284,7 @@ class Application:
         self.camera = None
         self.calib_camera = None
         self.clock = None
+        self.publisher = NOOP_PUBLISHER
         try:
             camera_sn = assembly.camera_sn(config)
             self.camera = CameraWorker(config.vision.camera_backend, camera_sn, camera, timeout_s=config.capture_timeout_s, exposure_us=config.exposure_us, gain_db=config.gain_db, balance_ratio=config.balance_ratio, principal=(float(calibration.K[0][2]), float(calibration.K[1][2])), image_size=config.camera_image_size)
@@ -359,11 +361,14 @@ class Application:
             baseline = self.plc.initialize()
             self.events.emit("baseline", task_id=baseline, ignored=bool(baseline))
             self.tracker = RequestTracker(baseline)
-            context = FlowContext(self.board, config, self.path, self.tracker, self.events, calibration)
+            self.publisher = ImagePublisher(config.image_push)
+            context = FlowContext(self.board, config, self.path, self.tracker, self.events, calibration,
+                                  publisher=self.publisher)
             self.branches = assembly.branches()
             logger.info("主程序行为树结构：\n%s", format_tree(build_tree(context, self.branches)))
             self.io.write("algorithm_ready", 1)
         except BaseException:
+            self.publisher.close(timeout=0)
             if self.clock is not None:
                 self.clock.shutdown()
             if self.calib_camera is not None:
@@ -434,12 +439,19 @@ class Application:
                         "BATCH-FAILED", f"一盘执行失败：{result}", "主程序", "查看前面的 PLC 或行为树错误。"
                     )
             self.handle = self.clock.submit(
-                build_batch(self.board, self.config, self.path, self.tracker, self.events, branches=self.branches, calibration=self.calibration, calibration_updated=self.update_calibration, calibration_path=self.calibration_path, tools_updated=self.update_tools)
+                build_batch(
+                    self.board, self.config, self.path, self.tracker, self.events,
+                    branches=self.branches, calibration=self.calibration,
+                    calibration_updated=self.update_calibration, calibration_path=self.calibration_path,
+                    tools_updated=self.update_tools, publisher=getattr(self, "publisher", NOOP_PUBLISHER),
+                )
             )
         self.clock.tick_once()
 
     def close(self) -> None:
         """释放时钟、相机和 PLC；当前流程没有设备动作收尾树。"""
+        publisher = getattr(self, "publisher", NOOP_PUBLISHER)
+        publisher.close(timeout=0)
         main_preview = getattr(self, 'main_preview', None)
         if main_preview is not None:
             try:
@@ -488,6 +500,7 @@ class Application:
         self.summary.finish("interrupted", self.events.clock().isoformat(), self.events.monotonic())
         self.archive.close()
         self.events.emit("process_stop")
+        publisher.close()
 
 
 def run(

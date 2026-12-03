@@ -25,3 +25,4 @@ autoweaver = { path = "../Auto_Weaver", editable = true }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+markers = ["tcp: requires local TCP sockets"]

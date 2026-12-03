@@ -10,7 +10,7 @@ from nest_clear.record.images import ImageArchive
 from nest_clear.record.report import report
 from nest_clear.vision.fine import FineResult
 from nest_clear.vision.geometry import Calibration
-from nest_clear.vision.hair_integration import render_fine
+from nest_clear.vision.hair_integration import FINE_VIEW_COLOR, render_fine
 
 
 def test_report_two_stage_events(tmp_path):
@@ -53,7 +53,7 @@ def test_fine_render_and_stage_archive(tmp_path):
     result = FineResult("ok", pick_uv=(50, 50))
     output = render_fine(image, [], result, (0, 0, 0), calibration, 20)
     assert output.shape == (100, 100, 3)
-    assert np.array_equal(output[30, 30], [255, 0, 255])
+    assert np.array_equal(output[30, 30], FINE_VIEW_COLOR)
     assert (output == [255, 255, 0]).all(axis=2).any()
     events = EventRecorder(tmp_path)
     events.tray_id = "t"

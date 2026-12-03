@@ -6,6 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from nest_clear.guard import GuardError
 from .detector import ModuleTarget, PixelTarget
 from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
@@ -203,22 +204,58 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
     return image
 
 
+FINE_VIEW_COLOR = (72, 255, 170)  # BGR，亮黄绿
+
+
+def draw_fine_view(image: np.ndarray, pose: tuple[float, float, float],
+                   calibration: Calibration, half_mm: float) -> None:
+    """在已分配的 BGR 叠加图上画出精定位在工作平面上的搜索范围。"""
+    if calibration is None or abs(calibration.plane_normal[2]) < 1e-12:
+        return
+    try:
+        center = pixel_to_module(calibration.K[0, 2], calibration.K[1, 2], pose, calibration)
+    except GuardError:
+        return
+    origin = np.asarray(pose) + calibration.translation
+    nx, ny, nz = calibration.plane_normal
+    corners = np.array([(center[0] + x, center[1] + y, center[2] - (nx*x + ny*y) / nz)
+                        for x, y in ((-half_mm, -half_mm), (half_mm, -half_mm),
+                                     (half_mm, half_mm), (-half_mm, half_mm))])
+    camera = (corners - origin) @ calibration.rotation
+    if np.any(camera[:, 2] <= 1e-12):
+        return
+    uv, _ = cv2.projectPoints(camera, np.zeros(3), np.zeros(3), calibration.K, calibration.distortion)
+    points = uv.reshape(-1, 2)
+    if not np.isfinite(points).all() or np.max(np.abs(points)) >= 1e7:
+        return
+    polygon = np.rint(points).astype(np.int32)
+    height, width = image.shape[:2]
+    x, y, box_width, box_height = cv2.boundingRect(polygon)
+    if x >= width or y >= height or x + box_width <= 0 or y + box_height <= 0:
+        return
+    outside = np.full((height, width), 255, np.uint8)
+    cv2.fillPoly(outside, [polygon], 0)
+    dark = cv2.convertScaleAbs(image, alpha=.65)
+    cv2.copyTo(dark, outside, image)
+    line_width = max(2, round(width / 256))
+    cv2.polylines(image, [polygon], True, FINE_VIEW_COLOR, line_width)
+    factor = max(.5, width / 1280)
+    size = max(12, round(23 * factor))
+    x, y = polygon[np.argmin(polygon.sum(axis=1))]
+    _chinese(image, f"精定位视野 {2*half_mm:g}×{2*half_mm:g}mm",
+             (min(int(x), width - size * 10), int(y) - size - line_width),
+             FINE_VIEW_COLOR, size)
+
+
 def render_fine(image: np.ndarray, observations: list[Observation], result: object,
                 pose: tuple[float, float, float], calibration: Calibration, half_mm: float,
                 *, info: dict | None = None, coarse_uv: tuple[float, float] | None = None) -> np.ndarray:
     """投影工作面精定位框，标出选中轮廓与裁剪后的新扎点。"""
-    selected = next ( (o for o in observations if o.candidate is result.candidate), None)
+    selected = next((o for o in observations if o.candidate is result.candidate), None)
     output = render(image, observations, selected, legend=False, header=False)
-    center = pixel_to_module(calibration.K[0, 2], calibration.K[1, 2], pose, calibration)
-    origin = np.asarray(pose) + calibration.translation
-    corners = np.array([[center[0] + x, center[1] + y, calibration.plane_z]
-                        for x, y in ((-half_mm, -half_mm), (half_mm, -half_mm),
-                                     (half_mm, half_mm), (-half_mm, half_mm))])
-    camera = (corners - origin) @ calibration.rotation
-    uv, _ = cv2.projectPoints(camera, np.zeros(3), np.zeros(3), calibration.K, calibration.distortion)
+    draw_fine_view(output, pose, calibration, half_mm)
     factor = max(.5, image.shape[1] / 1280)
     line_width = max(1, round(2*factor))
-    cv2.polylines(output, [np.rint(uv.reshape(-1, 2)).astype(np.int32)], True, (255, 0, 255), line_width)
     cv2.drawMarker(output, (round(calibration.K[0, 2]), round(calibration.K[1, 2])), (255,255,255), cv2.MARKER_CROSS, max(7, round(18*factor)), max(1, round(2*factor)))
     if coarse_uv is not None:
         cv2.circle(output, tuple(map(round, coarse_uv)), max(4, round(10*factor)), (0, 255, 255), max(1, round(2*factor)))
@@ -244,6 +281,6 @@ def render_fine(image: np.ndarray, observations: list[Observation], result: obje
             reasons = {"fine_empty": "空框", "fine_rejected": "门拒", "fine_point_outside": "点在框外", "fine_out_of_range": "超出可挑范围",
                        "ok": "等待下发", "reply_failed": "应答未提交"}
             _chinese(output, f"未下发：{reasons.get(reason, reason)}", (round(10*factor), round(80*factor)), (255,255,255), max(12,round(18*factor)))
-    _legend(output, (("FINE BOX", (255,0,255)), ("PRINCIPAL", (255,255,255)),
+    _legend(output, ((f"FINE VIEW {2*half_mm:g}x{2*half_mm:g}mm", FINE_VIEW_COLOR), ("PRINCIPAL", (255,255,255)),
                      ("COARSE PICK", (0,255,255)), ("SENT PICK", (255,255,0))), factor)
     return output

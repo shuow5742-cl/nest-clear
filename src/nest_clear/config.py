@@ -6,6 +6,7 @@ import logging
 import math
 from pathlib import Path
 from typing import Any, NoReturn
+from urllib.parse import SplitResult, urlsplit
 
 import yaml
 
@@ -128,6 +129,36 @@ class ToolCalibrationConfig:
 
 
 @dataclass(frozen=True)
+class ImagePushConfig:
+    """电气上位机关键帧推送参数。"""
+
+    enabled: bool = False
+    url: str = "http://192.168.10.50:8088/upload"
+    connect_timeout_s: float = 1.0
+    upload_timeout_s: float = 3.0
+    retry: int = 0
+    backoff_s: float = 5.0
+    queue_size: int = 8
+    max_width: int = 1920
+    jpeg_quality: int = 85
+
+
+def parse_image_push_url(url: str) -> SplitResult:
+    """校验 HTTP 上传地址，启动时不尝试连接。"""
+    if not isinstance(url, str) or any(not 33 <= ord(char) <= 126 for char in url):
+        raise ValueError("应为有效的 HTTP 上传地址")
+    endpoint = urlsplit(url)
+    if (endpoint.scheme != "http" or not endpoint.hostname or endpoint.username is not None
+            or "#" in url or "\\" in url or endpoint.netloc.endswith(":") or endpoint.port == 0):
+        raise ValueError("应为有效的 HTTP 上传地址")
+    if ":" not in endpoint.hostname and any(
+        not (char.isalnum() or char in ".-") for char in endpoint.hostname
+    ):
+        raise ValueError("HTTP 上传地址的主机名无效")
+    return endpoint
+
+
+@dataclass(frozen=True)
 class Config:
     """冻结完整业务配置，避免运行时被各组件意外更改。"""
 
@@ -165,6 +196,7 @@ class Config:
     arrival_settle: dict[str, Any] = field(default_factory=lambda: {"sample_interval_s": .05, "settle_samples": 4, "jitter_tol_mm": .02, "settle_timeout_s": 1.0})
     test_mode: dict[str, Any] = field(default_factory=lambda: {"non_pickable": [f"T{i:02d}" for i in range(3, 31, 3)]})
     depth_calibration: dict[str, Any] = field(default_factory=lambda: dict(DEPTH_DEFAULTS))
+    image_push: ImagePushConfig = field(default_factory=ImagePushConfig)
 
 
 def _fail(path: str, message: str) -> NoReturn:
@@ -328,6 +360,29 @@ def _number(value: Any, path: str, positive: bool = False) -> float:
     return result
 
 
+def _image_push(value: Any) -> ImagePushConfig:
+    if not isinstance(value, dict):
+        _fail("image_push", "应为映射")
+    if any(not isinstance(key, str) for key in value):
+        _fail("image_push", "字段名应为字符串")
+    defaults = {item.name: item.default for item in fields(ImagePushConfig)}
+    options = _mapping({**defaults, **value}, "image_push", list(defaults))
+    if type(options["enabled"]) is not bool:
+        _fail("image_push.enabled", "应为布尔值")
+    try:
+        parse_image_push_url(options["url"])
+    except ValueError as exc:
+        _fail("image_push.url", str(exc))
+    for key in ("connect_timeout_s", "upload_timeout_s", "backoff_s"):
+        options[key] = _number(options[key], f"image_push.{key}", positive=True)
+    for key, minimum in (("retry", 0), ("queue_size", 1), ("max_width", 1), ("jpeg_quality", 0)):
+        if type(options[key]) is not int or options[key] < minimum:
+            _fail(f"image_push.{key}", f"应为至少 {minimum} 的整数")
+    if options["jpeg_quality"] > 100:
+        _fail("image_push.jpeg_quality", "应为 0 至 100 的整数")
+    return ImagePushConfig(**options)
+
+
 def _vector(value: Any, path: str, size: int) -> tuple[float, ...]:
     """验证固定长度数字列表，供角点、补偿和行程使用。"""
     if not isinstance(value, list) or len(value) != size:
@@ -488,7 +543,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             _fail("run_mode", "通信联调模式已删除，请改用 config/nest_clear.yaml")
         if data.get("run_mode") == "production":
             data.pop("run_mode")
-        data = {"arrival_settle": {}, "depth_calibration": {}, "test_mode": {}, "pick_accuracy": {}, "tool_offset": {}, "camera_calibration": {}, "ui": {}, "ui_preview": {}, **data}
+        data = {"arrival_settle": {}, "depth_calibration": {}, "test_mode": {}, "pick_accuracy": {}, "tool_offset": {}, "camera_calibration": {}, "ui": {}, "ui_preview": {}, "image_push": {}, **data}
     root = _mapping(
         data,
         "根",
@@ -508,11 +563,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "travel",
             "camera",
             "record",
+            "image_push",
             "supervisor",
             "vision",
             "ui",
         ],
     )
+    image_push = _image_push(root["image_push"])
     test_mode = _mapping({"non_pickable": [f"T{i:02d}" for i in range(3, 31, 3)], **root["test_mode"]}, "test_mode", ["non_pickable"]) if isinstance(root["test_mode"], dict) else _fail("test_mode", "应为映射")
     if not isinstance(test_mode["non_pickable"], list) or any(not isinstance(x, str) or len(x) != 3 or x[0] != "T" or not x[1:].isdigit() or not 0 <= int(x[1:]) <= 31 for x in test_mode["non_pickable"]):
         _fail("test_mode.non_pickable", "须为 T00–T31 列表")
@@ -1200,4 +1257,5 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         camcal,
         UIConfig(**ui_data),
         preview_data, offset, accuracy, str(exposure_path), exposure_source, str(wb_path), wb_source, settle, test_mode, depth_calibration,
+        image_push=image_push,
     )

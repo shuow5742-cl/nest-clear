@@ -59,6 +59,18 @@ record:  # 运行记录参数
   image_queue_size: 32  # 后台最多容纳的图片张数（含正在写入），满时丢弃并记录
   image_retention_days: 30  # 图片保留天数，日志与事件不删除
 
+image_push:  # 电气上位机关键帧展示（只推识别结果渲染后的关键帧；发送在后台线程，不影响算法）
+  enabled: true
+  url: "http://192.168.10.99:8088/upload"  # 电气上位机，12-02 用户给定
+  # 上位机须在“允许的算法 IP”中加入工控机 IP，否则返回 403。
+  connect_timeout_s: 1.0
+  upload_timeout_s: 3.0
+  retry: 0
+  backoff_s: 5.0
+  queue_size: 8
+  max_width: 1920
+  jpeg_quality: 85
+
 supervisor:  # 父程序轮询和主程序活性监控
   poll_s: 0.1  # 设备状态轮询周期，秒
   watchdog_s: 6.0  # 活性文件超时，秒
