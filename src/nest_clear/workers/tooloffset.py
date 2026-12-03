@@ -949,7 +949,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
         if ctx.events.run_directory is not None:
             path = ctx.events.run_directory / session.get('kind', 'tooloffset') / session['directory'] / f"s{session['shots']:03d}_raw.png"
             raw = self._save_image_async(path, image, ctx.events.directory)
-        if session.get('kind') == 'pickacc' and session.get('sheet') in ('v3', 'v4'):
+        if session.get('kind') == 'pickacc' and session.get('sheet'):
             targets = detect(image, sheet=session['sheet'])
         else:
             targets = detect(image)
