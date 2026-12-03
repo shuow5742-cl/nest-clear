@@ -11,6 +11,7 @@ import pytest
 from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker.clock import BTClock
 
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.baseline import runout
 from nest_clear.baseline.session import publish_existing_baselines, summary
 from nest_clear.comm import Handshake, load_contract
@@ -70,7 +71,10 @@ def app_config(tmp_path):
     cfg = replace(config.tool_calibration, enabled=True, directory=str(tmp_path),
                   detection={'front': {'threshold': 127}, 'side': {'threshold': 127}},
                   cameras={name: {'backend': 'mock'} for name in ('front', 'side')})
+    camera_path = write_camera(tmp_path / 'camera.yaml')
+    seed_offset(tmp_path, camera_path, 1, config.tools[0])
     return replace(config, tool_calibration=cfg, record_directory=str(tmp_path),
+                   vision=replace(config.vision, calibration=str(camera_path)),
                    travel=((-100., 100.),) * 3)
 
 
@@ -80,7 +84,7 @@ def seed_baseline(config, detector=None):
         ViewCalib('front', (300, 452), ((74, 0, 0), (0, 0, 74))),
         ViewCalib('side', (300, 452), ((0, 74, 0), (0, 0, 74))),
     ]
-    save_baseline(ToolTipBaseline('tool1', (0, 0, 0), views, detector=detector),
+    save_baseline(with_chain(ToolTipBaseline('tool1', (0, 0, 0), views, detector=detector), 1),
                   path, tool=1, source='test')
     return path
 
@@ -206,7 +210,6 @@ def test_baseline_session_persists_trident_median_and_version(tmp_path, monkeypa
     from nest_clear.tooltip.store import initialize_tools, load_baseline
 
     config = app_config(tmp_path)
-    initialize_tools(tmp_path / 'tools.yaml')
     events = EventRecorder(tmp_path, 'main', run=True)
     worker = CalibCameraWorker(config.tool_calibration.cameras)
     def capture(position):

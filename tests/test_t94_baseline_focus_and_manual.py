@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import yaml
 
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.baseline.preparation import Preparation, analyze_tip
 from nest_clear.baseline.session import BaselineSession, DEFAULTS, settings as baseline_settings, summary as baseline_summary
 from nest_clear.tooltip.click import ClickResult
@@ -211,7 +212,8 @@ def test_session_publishes_live_focus_and_manual_confirm_saves_override(tmp_path
     initialize_tools(cal / "tools.yaml")
     save_tools(cal / "tools.yaml", 2, [1.0, 2.0, 3.0], source="test")
     calib_path = cal / "camera.yaml"
-    calib_path.write_text("camera: test\n", encoding="utf-8")
+    write_camera(calib_path)
+    seed_offset(cal, calib_path, 2, (1.0, 2.0, 3.0))
 
     detection = {n: {"method": "trident", "direction": [0, 1], "threshold": 127, "min_area": 5, "max_axis_rms_px": 0.7}
                  for n in ("front", "side")}

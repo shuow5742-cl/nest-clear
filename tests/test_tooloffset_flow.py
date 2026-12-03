@@ -1,4 +1,5 @@
 """工具偏移新协议骨架与挑取精度测试共享夹具。"""
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 import json
@@ -111,24 +112,22 @@ class Camera(AsyncRequestWorker):
         return image, {}
 
 
-@pytest.fixture
-def rig(tmp_path, request):
+@contextmanager
+def make_rig(tmp_path, camera_state, *, pick_prerequisites=False):
     cfg = load_config('config/nest_clear.yaml')
     directory = tmp_path / 'calibration'
     directory.mkdir()
     initialize_tools(directory / 'tools.yaml')
     camera_path = directory / 'camera.yaml'
-    camera_state = getattr(request, 'param', 'ready')
     v3 = camera_state == 'v3'
     v4 = camera_state == 'v4'
     v6 = camera_state == 'v6'
     tray_sheet = v4 or v6
-    if camera_state != 'missing':
-        camera_path.write_text('test')
     cfg = replace(
         cfg,
         tools=((29.349, 24.027, 0.), (29.996, -25.712, 0.)) if tray_sheet else ((0., 0., 0.), (0., 0., 0.)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(directory)),
+        vision=replace(cfg.vision, calibration=str(camera_path)),
         travel=((0, 260), (-60, 200), (-15, 0)) if v3 else cfg.travel if tray_sheet else ((80, 180), (-10, 150), (-15, 0)),
         camera_calibration={**cfg.camera_calibration, 'start_xyz': [106.715, 91.83, -5.] if v4 else
                             cfg.camera_calibration['start_xyz'] if v6 else [130., 70., -5.], 'board_thickness_mm': 0.},
@@ -136,6 +135,11 @@ def rig(tmp_path, request):
         pick_accuracy={**cfg.pick_accuracy, 'sheet': 'v3' if v3 else 'v4' if v4 else cfg.pick_accuracy['sheet']},
     )
     cal = Calibration(np.array([[2000., 0, 2000], [0, 2000., 1500], [0, 0, 1]]), np.zeros(5), np.diag([1., -1., -1.]), np.zeros(3), -105., placeholder=camera_state == 'placeholder')
+    from calibration_fixtures import seed_chain, write_camera
+    if camera_state != 'missing':
+        write_camera(camera_path, cal)
+        if pick_prerequisites:
+            seed_chain(directory, camera_path, cfg.tools, pick=False)
     events = EventRecorder(tmp_path, run=True)
     board = WorldBoard()
     plc = PLC()
@@ -166,8 +170,23 @@ def rig(tmp_path, request):
         until(lambda: task in plc.replies)
         return plc.replies[task]
 
-    yield SimpleNamespace(plc=plc, camera=camera, clock=clock, batch=batch, events=events, until=until, request=submit_request, root=tmp_path, cfg=cfg)
-    clock.shutdown()
+    try:
+        yield SimpleNamespace(plc=plc, camera=camera, clock=clock, batch=batch, events=events,
+                              until=until, request=submit_request, root=tmp_path, cfg=cfg)
+    finally:
+        clock.shutdown()
+
+
+@pytest.fixture
+def rig(tmp_path, request):
+    with make_rig(tmp_path, getattr(request, 'param', 'ready')) as tools:
+        yield tools
+
+
+@pytest.fixture
+def pick_accuracy_rig(tmp_path, request):
+    with make_rig(tmp_path, getattr(request, 'param', 'ready'), pick_prerequisites=True) as tools:
+        yield tools
 
 
 def test_removed_95_and_out_of_session_requests(rig):

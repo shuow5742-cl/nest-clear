@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from calibration_fixtures import seed_chain, with_chain, write_camera
 from nest_clear.config import Scan, load_config
 from nest_clear.main import Application
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
@@ -26,11 +27,12 @@ VIEWS = (
 @pytest.fixture
 def rig(tmp_path: Path):
     """建立可用基准，并让模拟相机根据 PLC 实时坐标生成剪影。"""
+    camera_path = write_camera(tmp_path / 'camera.yaml')
+    offsets = ((1., 2., 3.), (0., 0., 0.))
+    seed_chain(tmp_path, camera_path, offsets, z=load_config(ROOT / "config/nest_clear.yaml").pick_depth_z)
     for tool in (1, 2):
-        save_baseline(ToolTipBaseline(f"tool{tool}", P0, VIEWS, (1.0, 2.0, 3.0) if tool == 1 else (0.0, 0.0, 0.0)), tmp_path / f"tool{tool}_baseline.yaml", tool=tool, source="test")
-    initialize_tools(tmp_path / "tools.yaml")
-    save_tools(tmp_path / "tools.yaml", 1, (1.0, 2.0, 3.0), source="test")
-    (tmp_path / 'camera.yaml').write_bytes((ROOT / 'config/calibration/examples/camera.yaml').read_bytes())
+        baseline = ToolTipBaseline(f"tool{tool}", P0, VIEWS, offsets[tool - 1])
+        save_baseline(with_chain(baseline, tool), tmp_path / f"tool{tool}_baseline.yaml", tool=tool, source="test")
     with FakePLC() as plc:
         config = load_config(ROOT / "config/nest_clear.yaml")
         for detection in config.tool_calibration.detection.values(): detection['method'] = 'silhouette'
@@ -135,7 +137,7 @@ def test_scale_error_converges_automatically(rig, monkeypatch):
     plc, app, path = rig
     cfg = app.config.tool_calibration
     views = tuple(replace(view, target_uv=(320, 352), jacobian=(view.jacobian[0], (0, 0, -74))) for view in VIEWS)
-    save_baseline(ToolTipBaseline('tool1', P0, views, app.config.tools[0]),
+    save_baseline(with_chain(ToolTipBaseline('tool1', P0, views, app.config.tools[0]), 1),
                   path / 'tool1_baseline.yaml', tool=1, source='test')
     for view in views:
         z_scale = 1.05 if view.name == 'side' else 1.0
@@ -187,10 +189,10 @@ def test_failures_recover_to_idle(rig, case):
     elif case == "disabled":
         object.__setattr__(app.config.tool_calibration, "enabled", False)
     records = plc.start_tool_calibration(1, P0, timeout_s=5)
-    assert records[-1]["func_code"] == 131
+    assert records[-1]["func_code"] == (999 if case == "placeholder" else 131)
     assert records[-1]["pc_tool_id"] == 2
     task = plc.request(1)
-    assert plc.wait_reply(task, 5)["func_code"] == 1
+    assert plc.wait_reply(task, 5)["func_code"] == (999 if case == "placeholder" else 1)
     events = [json.loads(line) for line in next((path / "runs").glob("*/*/events.jsonl")).read_text().splitlines()]
     assert any(event["event"] == "tooltip_failed" for event in events)
 
@@ -282,7 +284,7 @@ def test_t118_task_98_field_arrival_replay(rig):
     p0 = (-11.307598749796549, 223.73861694335938, -34.425254821777344)
     actual = (-10.795762538909912, 222.96011352539062, -33.89090347290039)
     views = tuple(replace(view, jacobian=(tuple(view.jacobian[0]), (0, 0, -74))) for view in VIEWS)
-    save_baseline(ToolTipBaseline('tool1', p0, views, app.config.tools[0]),
+    save_baseline(with_chain(ToolTipBaseline('tool1', p0, views, app.config.tools[0]), 1),
                   path / 'tool1_baseline.yaml', tool=1, source='test')
     for view in views:
         app.calib_camera.cameras[view.name].config.update(p0=p0, jacobian=view.jacobian)

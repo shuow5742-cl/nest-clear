@@ -323,6 +323,7 @@ class MemoryCamera(AsyncRequestWorker):
 
 @pytest.fixture
 def plc_loop(tmp_path, monkeypatch, request):
+    from calibration_fixtures import seed_offset, write_camera
     options = getattr(request, 'param', 'off')
     guard_mode, minimum = options if isinstance(options, tuple) else (options, .2)
     raw = load_config('config/nest_clear.yaml')
@@ -330,6 +331,13 @@ def plc_loop(tmp_path, monkeypatch, request):
                         arrival_timeout_s=.25,
                         max_rounds=3, ref_cone_guard=guard_mode, jacobian_min_excitation_mm=minimum)
     config = replace(raw, travel=TRAVEL, tool_calibration=replace(raw.tool_calibration, auto_baseline=automatic, station_z_max_mm=10.0))
+    camera_path = write_camera(tmp_path / 'camera.yaml')
+    config = replace(config, vision=replace(config.vision, calibration=str(camera_path)),
+                     tool_calibration=replace(config.tool_calibration, directory=str(tmp_path)))
+    for tool in (1, 2):
+        seed_offset(tmp_path, camera_path, tool, config.tools[tool - 1])
+        example = Path(__file__).resolve().parents[1] / 'config/calibration/examples' / f'tool{tool}_baseline.yaml'
+        (tmp_path / example.name).write_bytes(example.read_bytes())
     registers = MemoryRegisters()
     board = WorldBoard()
     clock = BTClock(board)

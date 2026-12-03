@@ -11,13 +11,15 @@ from nest_clear.flow.picking import FinishCapture, WorkRequest
 from nest_clear.vision.fine import FineResult
 from nest_clear.vision.geometry import Calibration
 from nest_clear.vision.hair_integration import measure
+from calibration_fixtures import seed_chain
 from test_hair_integration import Board, Events, candidate
 
 
-def test_work_adapter_both_tools_and_terminal():
+def test_work_adapter_both_tools_and_terminal(calibrated_default_chain):
     """粗拍、精拍与挑完通过同一状态机传递，终态继续拒绝请求。"""
     config = replace(load_config("config/nest_clear.yaml"), travel=((-100., 100.),)*3)
     config = replace(config, tools=((1, 2, 3), (4, 5, 6)), travel=((-100, 100),) * 3)
+    seed_chain(calibrated_default_chain, calibrated_default_chain / 'camera.yaml', config.tools)
     calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
     ctx = FlowContext(None, config, [(0, 0, 0)], RequestTracker(0), Events(), calibration)
     bb = Board(work_cycle=None, request_func=1, task_id=1)
@@ -38,8 +40,8 @@ def test_work_adapter_both_tools_and_terminal():
     bb.write("detection", {"fine_result": FineResult("ok", target_xyz=(2, 3, 1))})
     finish.perform()
     assert bb.read("reply_func") == 3
-    assert bb.read("reply_coordinates") == {"pick1_xyz": (3, 5, config.pick_depth_z + 3),
-                                             "pick2_xyz": (6, 8, config.pick_depth_z + 6)}
+    assert bb.read("reply_coordinates") == {"pick1_xyz": (3, 5, -5. + 3),
+                                             "pick2_xyz": (6, 8, -5. + 6)}
     bb.write("request_func", 60)
     request.perform()
     assert bb.read("reply_func") == 60 and bb.read("reply_coordinates") == {}
@@ -89,28 +91,19 @@ def test_data_precedes_commit():
     assert io.writes == [contract[name].address for name in ("removable_count", "reply_func", "result_id")]
 
 
-def test_placeholder_rejects_pick_without_consuming_attempt():
-    """占位标定时拒绝挑取坐标，状态与尝试次数保持不变。"""
+def test_placeholder_rejects_tray():
     from nest_clear.guard import GuardError
-    config = replace(load_config("config/nest_clear.yaml"), travel=((-100., 100.),)*3)
-    calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
-    events = Events()
-    events.calibration_placeholder = True
-    ctx = FlowContext(None, config, [(0, 0, 0)], RequestTracker(0), events, calibration)
+    config = load_config("config/nest_clear.yaml")
+    ctx = FlowContext(None, config, [(0, 0, 0)], RequestTracker(0), Events())
     bb = Board(work_cycle=None, request_func=1, task_id=1)
     request = WorkRequest(ctx)
     request._blackboard = bb
-    request.perform()
-    cycle = bb.read("work_cycle")
-    observation = measure(candidate(), (0, 0, 0), calibration, config.vision.hair_detector)
-    cycle.on_coarse((0, 0, 0), [observation])
     with pytest.raises(GuardError, match="占位"):
-        cycle.on_fine((0, 0, 0), FineResult("ok", target_xyz=(1, 1, 1)))
-    assert cycle.attempt_count == 0
-    assert cycle.state.value == "WAIT_FINE"
+        request.perform()
+    assert bb.read("work_cycle") is None
 
 
-def test_fine_finish_capture_archives_without_observations(tmp_path):
+def test_fine_finish_capture_archives_without_observations(tmp_path, calibrated_default_chain):
     """精拍最小结果经过真实绘制和异步存档，仍正常下发挑取。"""
     from nest_clear.record.events import EventRecorder
     from nest_clear.record.images import ImageArchive
@@ -142,7 +135,7 @@ def test_fine_finish_capture_archives_without_observations(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["coarse", "fine"])
-def test_finish_capture_image_exception_keeps_reply(stage, monkeypatch, caplog):
+def test_finish_capture_image_exception_keeps_reply(stage, monkeypatch, caplog, calibrated_default_chain):
     """画图抛错只记录错误，不改变状态机已产生的应答。"""
     import logging
     import nest_clear.flow.picking as picking

@@ -27,7 +27,7 @@ from nest_clear.tooloffset.ref_tip_side import (
 )
 from nest_clear.tooloffset.store import load_offset
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
-from nest_clear.tooltip.store import initialize_tools, load_tools, save_baseline, save_tools
+from nest_clear.tooltip.store import initialize_tools, load_baseline, load_tools, save_baseline, save_tools
 from nest_clear.tooltip.trident import TridentTipDetector
 from nest_clear.vision.geometry import Calibration
 from sim.fake_plc import FakePLC
@@ -563,6 +563,12 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             assert got_99
             assert "间隙不足" in app.events.status.data["tooloffset"]["message"]
 
+            from nest_clear.calibration_chain import prepare_baseline
+            baseline_file = tmp_path / 'tool1_baseline.yaml'
+            old_baseline = load_baseline(baseline_file)
+            xyz, lineage, chain = prepare_baseline(app.config, tmp_path / 'camera.yaml', 1, old_baseline.p0)
+            baseline = replace(old_baseline, offset_xyz=xyz, tool_offset_lineage_id=lineage, baseline_chain_id=chain)
+            save_baseline(baseline, baseline_file, tool=1, source='test')
             # 7) 40905=2（换针对刀）防撞与缺标定尖均回 131
             plc.set_actual_xyz((100.0, 30.0, -6.8))
             # baseline target_uv=(320, 280), ref_uv=(320, 430), 间隙 = (430-280)/50 = 3.0mm;

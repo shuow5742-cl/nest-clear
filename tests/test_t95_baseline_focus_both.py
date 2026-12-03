@@ -14,6 +14,7 @@ import pytest
 import yaml
 from autoweaver.motion_policy.nodes.node import Status
 
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.baseline.focus_rules import (
     BASELINE_RULE,
     EDGE_MARGIN_MESSAGE,
@@ -431,7 +432,8 @@ def test_simulated_y_front_x_side_sweep_offcenter_ready_and_save(tmp_path, monke
     initialize_tools(cal / "tools.yaml")
     save_tools(cal / "tools.yaml", 1, [1.5, -0.5, 2.0], source="test")
     calib_path = cal / "camera.yaml"
-    calib_path.write_text("camera: test\n", encoding="utf-8")
+    write_camera(calib_path)
+    seed_offset(cal, calib_path, 1, (1.5, -0.5, 2.0))
 
     # 写一个旧格式基准，确认新格式保存后旧读取逻辑兼容，且读取旧基准也不受影响
     old_baseline_path = cal / "tool2_baseline.yaml"
@@ -727,7 +729,9 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
         tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), tip_tolerance_mm=0.03, station_z_max_mm=100.0),
         tools=((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
     )
-    initialize_tools(tmp_path / "tools.yaml")
+    camera_path = write_camera(tmp_path / "camera.yaml")
+    seed_offset(tmp_path, camera_path, 2, config.tools[1])
+    config = replace(config, vision=replace(config.vision, calibration=str(camera_path)))
     p0 = (10.0, 20.0, 30.0)
     offcenter_front_uv = (140.0, 182.0)  # 刻意远离开中心 (320, 240)；CalibCamera 线宽 4 使剪影末端 +2px
     side_uv = (410.0, 222.0)
@@ -740,7 +744,7 @@ def test_tool_change_100_110_uses_offcenter_baseline_target_uv(tmp_path):
         config.tools[1],
         baseline_rule=BASELINE_RULE,
     )
-    save_baseline(baseline, tmp_path / "tool2_baseline.yaml", tool=2, source="test")
+    save_baseline(with_chain(baseline, 2), tmp_path / "tool2_baseline.yaml", tool=2, source="test")
 
     events = _Events(tmp_path)
     ctx = SimpleNamespace(config=config, events=events)

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import yaml
 
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import VIEWS
 from nest_clear.camcal import CalibResult, save_calibration
@@ -123,6 +124,10 @@ def _make_auto_loop(tmp_path: Path, monkeypatch, *, guard_mode: str = "required"
         raw,
         tool_calibration=replace(raw.tool_calibration, directory=str(init_dir), auto_baseline=automatic),
     )
+    camera_path = write_camera(init_dir / 'camera.yaml')
+    config = replace(config, vision=replace(config.vision, calibration=str(camera_path)))
+    for tool in (1, 2):
+        seed_offset(init_dir, camera_path, tool, config.tools[tool - 1])
     registers = MemoryRegisters()
     board = WorldBoard()
     clock = BTClock(board)
@@ -393,10 +398,12 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
         tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), tip_tolerance_mm=0.03),
         tools=((1.0, 2.0, 3.0), (4.0, 5.0, 6.0)),
     )
-    initialize_tools(tmp_path / "tools.yaml")
+    camera_path = write_camera(tmp_path / 'camera.yaml')
+    config = replace(config, vision=replace(config.vision, calibration=str(camera_path)))
+    seed_offset(tmp_path, camera_path, 1, config.tools[0])
     j = {"front": ((74.0, 0.0, 0.0), (0.0, 0.0, 74.0)), "side": ((0.0, 74.0, 0.0), (0.0, 0.0, 74.0))}
     views = [ViewCalib(n, (320.0, 242.0), jac) for n, jac in j.items()]
-    save_baseline(ToolTipBaseline("tool1", STATION_ORIGIN, views, config.tools[0]), tmp_path / "tool1_baseline.yaml", tool=1, source="test")
+    save_baseline(with_chain(ToolTipBaseline("tool1", STATION_ORIGIN, views, config.tools[0]), 1), tmp_path / "tool1_baseline.yaml", tool=1, source="test")
     events = TooltipEvents(tmp_path)
     ctx = type("Ctx", (), {"config": config, "events": events})()
 
@@ -435,7 +442,7 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     # 2) 靠近 Z 上限时向下探测
     p_near_zero = (-27.0, 200.0, -0.1)
     save_baseline(
-        ToolTipBaseline("tool1", p_near_zero, [ViewCalib(n, (320.0, 242.0), None) for n in j], config.tools[0], jacobian_pending=True),
+        with_chain(ToolTipBaseline("tool1", p_near_zero, [ViewCalib(n, (320.0, 242.0), None) for n in j], config.tools[0], jacobian_pending=True), 1),
         tmp_path / "tool1_baseline.yaml",
         tool=1,
         source="test",

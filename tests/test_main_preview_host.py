@@ -45,7 +45,7 @@ def read(path):
 
 
 @pytest.fixture
-def rig(tmp_path):
+def rig(tmp_path, calibrated_default_chain):
     cfg = load_config('config/nest_clear.yaml')
     cfg = replace(cfg, record_directory=str(tmp_path), camera_sn='mock', camera_image_size=(320, 240),
                   vision=replace(cfg.vision, camera_backend='mock'),

@@ -158,6 +158,10 @@ def test_real_supervisor_child_tray(tmp_path: Path) -> None:
     import subprocess
 
     config = record_test_config(tmp_path)
+    from calibration_fixtures import seed_chain, write_camera
+
+    camera = write_camera(Path(config["vision"]["calibration"]))
+    seed_chain(camera.parent, camera, ((0., 0., 0.), (0., 0., 0.)), z=config["pick_depth_z"])
     with FakePLC() as plc:
         config["plc"].update(ip=plc.host, port=plc.port, timeout_s=1)
         config["supervisor"].update(

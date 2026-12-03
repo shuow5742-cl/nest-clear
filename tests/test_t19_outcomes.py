@@ -114,7 +114,7 @@ def test_fine_overlay_reports_not_sent_and_has_legend(monkeypatch):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_finish_capture_archives_real_coarse_overlay(tmp_path, monkeypatch, fallback):
+def test_finish_capture_archives_real_coarse_overlay(tmp_path, monkeypatch, fallback, calibrated_default_chain):
     import cv2
     from nest_clear.config import load_config
     from nest_clear.flow.context import FlowContext, RequestTracker

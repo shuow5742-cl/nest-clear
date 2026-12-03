@@ -19,7 +19,6 @@ from autoweaver.worker.clock import BTClock
 
 from nest_clear.comm import Handshake, PLCClient, load_contract
 from nest_clear.config import Config, load_config
-from nest_clear.display import pick_z_fallback_notice
 from nest_clear.display.push import ImagePublisher, NOOP_PUBLISHER
 from nest_clear.flow.batch import FlowContext, RequestTracker, build_batch, build_tree
 from nest_clear.guard import GuardError
@@ -278,6 +277,10 @@ class Application:
         if detector is None and config.vision.detector == "hair":
             detector = assembly.detector(config, calibration, self.path)
         self.events.calibration_placeholder = calibration.placeholder
+        self.events.camera_calibration_sha256 = metadata["calibration_sha256"]
+        from nest_clear import calibration_chain
+        chain_states = calibration_chain.inspect(config, calibration_path)
+        calibration_chain.publish(self.events, chain_states)
         contract = load_contract(ROOT / "config/plc_contract.yaml")
         self.io = PLCClient(config.plc.ip, config.plc.port, config.plc.timeout_s, contract)
         self.plc = PlcWorker(Handshake(self.io, contract, config.plc.write_readback, self.events))
@@ -305,10 +308,11 @@ class Application:
             self.calibration_path = calibration_path
             from nest_clear.flow.tool_offset import _existing
             from types import SimpleNamespace
+            chain_context = SimpleNamespace(config=config, calibration_path=calibration_path)
             self.events.emit('tooloffset_state', phase='idle', message='等待 PLC 请求',
-                             existing=_existing(SimpleNamespace(config=config), calibration_path.parent / 'tool_offset.yaml', metadata['calibration_sha256']))
+                             existing=_existing(chain_context, chain_states))
             from nest_clear.flow.pick_accuracy import existing as accuracy_existing
-            accuracy = accuracy_existing(SimpleNamespace(config=config), Path(config.tool_calibration.directory) / 'pick_compensation.yaml', metadata['calibration_sha256'])
+            accuracy = accuracy_existing(chain_context, chain_states)
             self.events.emit('pickacc_state', phase='idle', message='等待 PLC 请求', existing=accuracy,
                              sheet=config.pick_accuracy.get('sheet', 'v4'),
                              use_for_pick_z=config.pick_accuracy.get('use_for_pick_z', False))
@@ -344,14 +348,6 @@ class Application:
             if handoff and self.events.command_reader.last_seq:
                 self.events.emit('tooloffset_command', seq=self.events.command_reader.last_seq,
                                  command='tooltip_handoff', params={}, accepted=False)
-            for tool in (1, 2):
-                if not accuracy[f'tool{tool}'].get('type'):
-                    self.events.emit('warning', reason=f'工具{tool}挑取补偿未标定', tool=tool)
-                z_status = accuracy[f'tool{tool}']
-                if not (z_status['legacy_z_calibrated'] or (config.pick_accuracy.get('use_for_pick_z', False) and z_status['z_calibrated'])):
-                    notice = pick_z_fallback_notice(tool, calibrated=z_status['z_calibrated'])
-                    logger.info('%s=%.3f mm', notice, config.pick_depth_z)
-                    self.events.emit('warning', reason=notice, tool=tool)
             self.board = WorldBoard()
             self.clock = BTClock(self.board)
             tooloffset_worker = ToolOffsetWorker()

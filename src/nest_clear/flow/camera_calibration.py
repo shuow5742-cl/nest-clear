@@ -3,9 +3,10 @@ import json
 import math
 import logging
 import time
+from hashlib import sha256
+from pathlib import Path
 
 from autoweaver.motion_policy.nodes.node import Status
-from pathlib import Path
 
 from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
@@ -169,8 +170,13 @@ class Process(Instant):
                 ctx.calibration_updated(step.result.calibration)
             ctx.calibration = step.result.calibration
             ctx.events.calibration_placeholder = False
+            ctx.events.camera_calibration_sha256 = sha256(path.read_bytes()).hexdigest()
             from .pick_accuracy import refresh_existing
             refresh_existing(ctx)
+            from .tool_offset import _existing
+            from nest_clear.baseline.session import refresh_existing as refresh_baseline
+            ctx.events.emit('tooloffset_state', existing=_existing(ctx))
+            refresh_baseline(ctx)
             ctx.events.meta_update(task_id=bb.read("task_id"), request_func=80, calibration=str(path), backup=str(backup) if backup else None, report=step.result.report)
             report = dict(step.result.report)
             calibration = step.result.calibration

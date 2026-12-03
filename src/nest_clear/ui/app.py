@@ -811,6 +811,14 @@ class App:
         image.bind('<Configure>', resize_image)
         picture.aspect_changed = resize_image
         logs = self.card(self.home, '异常日志 · 双击查看详情', 1, 0, columnspan=2)
+        logs.grid_configure(columnspan=3)
+        self.calibration_chain_labels = {}
+        for tool in (1, 2):
+            key = f'tool{tool}'
+            label = self.label(logs.master, f'工具{tool}：等待标定状态', fg=MUTED, height=1, cursor='hand2')
+            label.grid(row=0, column=tool, sticky='e', padx=(8, 12))
+            label.bind('<Button-1>', lambda _event, key=key: self.show_calibration_chain_detail(key))
+            self.calibration_chain_labels[key] = label
         cols = ('时间', '类别', 'Task_ID', '功能码', '现象', '位置', '排查建议')
         self.table = self.table_widget(logs, cols, (90, 70, 70, 70, 250, 200, 250), stretch=('现象', '排查建议'), height=4)
         layout_state = {}
@@ -1521,8 +1529,8 @@ class App:
         notice = data.get('notice') or ''
         if not notice and tool in (1, 2):
             selected_old = existing.get(f'tool{tool}') or {}
-            if selected_old.get('tool_offset_missing'): notice = f'提示：工具{tool} 尚无工具偏移标定结果（不阻止建基准）'
-            elif selected_old.get('offset_newer'): notice = f'提示：工具{tool} 的工具偏移标定结果比现有对刀基准新（不阻止建基准）'
+            if selected_old.get('upstream_reason'): notice = f"工具{tool}：{selected_old['upstream_reason']}"
+            elif selected_old.get('offset_newer'): notice = f'提示：工具{tool} 的工具偏移标定结果比现有对刀基准新'
         camera_diffs = [f'工具{i}: ' + '、'.join((existing.get(f'tool{i}') or {}).get('camera_differences') or []) for i in (1,2) if (existing.get(f'tool{i}') or {}).get('camera_differences')]
         if camera_diffs: notice = '对刀相机设置已变更（' + '；'.join(camera_diffs) + '），基准需重建'
         self.baseline_notice.config(text=notice)
@@ -1962,7 +1970,7 @@ class App:
                 z_label='Z=平面'
             else:
                 z_label='Z=—'
-            summaries.append(f"工具{i}：{pickacc_type(old.get('type'))} {z_label} {display_time(old.get('time'))} 验证 {len(old.get('verification',[]))}点" + (f'　工具{i} 的工具偏移标定（90）或相机标定与挑取记录不一致，请重新标定挑取精度' if old.get('stale') else ''))
+            summaries.append(f"工具{i}：{pickacc_type(old.get('type'))} {z_label} {display_time(old.get('time'))} 验证 {len(old.get('verification') or [])}点" + (f"　{old['chain_reason']}" if old.get('chain_reason') else ''))
         self.pickacc_existing.config(text='　｜　'.join(summaries))
         jitter=data.get('z_jitter_mm')
         self.pickacc_z_info.config(text=pickacc_z_summary_text(data), fg=COLORS['red'] if isinstance(jitter, (int, float)) and jitter > 0.02 else COLORS['blue'] if phase=='z_step' else INK)
@@ -2276,11 +2284,12 @@ class App:
             rec = existing.get(f'tool{i}') or {}
             xy = rec.get('offset_xy_mm')
             cxy = rec.get('current_tools_xy')
-            xy_s = f"{xy[0]:+.3f},{xy[1]:+.3f}" if xy else '未标'
+            valid_xy = isinstance(xy, (list, tuple)) and len(xy) == 2 and all(type(value) in (int, float) for value in xy)
+            xy_s = f"{xy[0]:+.3f},{xy[1]:+.3f}" if valid_xy else '未标'
             cxy_s = f"{cxy[0]:+.3f},{cxy[1]:+.3f}" if cxy else '—'
             tool_summaries[i] = f"off=({xy_s})  tools=({cxy_s})"
-            if rec.get('calibration_changed'):
-                warnings.append(f'工具{i}：相机标定已变更')
+            if rec.get('chain_reason'):
+                warnings.append(f"工具{i}：{rec['chain_reason']}")
             if rec.get('baseline_stale'):
                 stale_flags.append(f'工具{i} 需重建基准')
         self.offset_compare_grid.set({
@@ -3224,6 +3233,12 @@ class App:
         text.insert('1.0', json.dumps(self.file_data(path), ensure_ascii=False, indent=2))
         text.config(state='disabled')
 
+    def show_calibration_chain_detail(self, key):
+        chain = self._last_main.get('calibration_chain') or {}
+        message = (chain.get(key) or {}).get('message')
+        if message:
+            messagebox.showinfo('标定链状态', message, parent=self.root)
+
     def detail(self, _event):
         selected = self.table.selection()
         if not selected: return
@@ -3360,6 +3375,14 @@ class App:
         self._last_supervisor = supervisor
         self._last_supervisor_age = supervisor_age
         self._last_main = main
+        chain = main.get('calibration_chain') or {}
+        for key, label in getattr(self, "calibration_chain_labels", {}).items():
+            item = chain.get(key) or {}
+            message = item.get('message') or f'工具{key[-1]}：等待标定状态'
+            # 详细文件诊断可点击查看。标题行只显示需处理的步骤。
+            summary = message.partition('（')[0].partition('\n')[0]
+            label.config(text=summary,
+                         fg=COLORS['green'] if item.get('ok') else COLORS['red'] if item else MUTED)
         from nest_clear.film_mode import may_change_mode, read_mode, tray_active
         try:
             enabled = read_mode(self.directory)

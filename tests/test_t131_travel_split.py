@@ -14,7 +14,7 @@ from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import build_scan_path, guard_position
 from nest_clear.vision.geometry import Calibration
 from test_camera_calibration_flow import FakeSession, rig as camcal_rig  # noqa: F401
-from test_tooloffset_flow import rig as pickacc_rig  # noqa: F401
+from test_tooloffset_flow import pick_accuracy_rig as pickacc_rig  # noqa: F401
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,6 +134,10 @@ def test_production_and_picking_enforce_new_global_travel(tmp_path: Path) -> Non
         tools=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
         tool_calibration=replace(cfg.tool_calibration, directory=str(tmp_path)),
     )
+    from calibration_fixtures import seed_chain, write_camera
+    camera = write_camera(tmp_path / 'camera.yaml', cal)
+    test_cfg = replace(test_cfg, vision=replace(test_cfg.vision, calibration=str(camera)))
+    seed_chain(tmp_path, camera, test_cfg.tools)
     from autoweaver.motion_policy.blackboard import Blackboard
 
     bb = Blackboard()

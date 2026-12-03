@@ -262,15 +262,15 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         assert ui.pickacc_record_z.options['state'] == 'disabled'
         ui.update_baseline({'baseline':{'phase':'select'},'command_seq':0})
         assert all(b.options['state'] == 'normal' for b in ui.baseline_tools)
-        ui.update_baseline({'baseline':{'phase':'live','tool':1,'live_delta':[0.01,-0.02],'live_inside':False,'existing':{'tool1':{'tool_offset_missing':True}}},'command_seq':0})
+        ui.update_baseline({'baseline':{'phase':'live','tool':1,'live_delta':[0.01,-0.02],'live_inside':False,'existing':{'tool1':{'tool_offset_missing':True, 'upstream_reason':'缺少有效工具偏移标定，需重做工具偏移标定'}}},'command_seq':0})
         assert ui.baseline_measure.options['state'] == 'disabled'
         assert '不可点' in ui.baseline_measure_reason.options['text']
         assert ui.baseline_live.options['fg'] == app.MUTED
-        ui.update_baseline({'baseline':{'phase':'live','tool':1,'live_delta':[0.01,-0.02],'live_inside':False,'live_readiness':{'ready':True,'banner_text':'✔ 两路针尖都最清晰，可作为对刀基准 → 点【对刀基准】','banner_color':'green','disabled_reason':''},'existing':{'tool1':{'tool_offset_missing':True}}},'command_seq':0})
+        ui.update_baseline({'baseline':{'phase':'live','tool':1,'live_delta':[0.01,-0.02],'live_inside':False,'live_readiness':{'ready':True,'banner_text':'✔ 两路针尖都最清晰，可作为对刀基准 → 点【对刀基准】','banner_color':'green','disabled_reason':''},'existing':{'tool1':{'tool_offset_missing':True, 'upstream_reason':'缺少有效工具偏移标定，需重做工具偏移标定'}}},'command_seq':0})
         assert ui.baseline_measure.options['state'] == 'normal'
         assert ui.baseline_measure_reason.options['text'] == ''
         assert ui.baseline_save.options['state'] == 'disabled'
-        assert '尚无工具偏移标定结果' in ui.baseline_notice.options['text']
+        assert '需重做工具偏移标定' in ui.baseline_notice.options['text']
         ui.update_baseline({'baseline':{'phase':'fail','tool':1,'message':'基准标定失败'},'command_seq':0})
         assert ui.baseline_message.options['fg'] == app.COLORS['red']
         ui.update_baseline({'baseline':{'phase':'success','tool':1,'candidate':{'p0':[1,2,3], 'pixels':{'front':[1,2], 'side':[3,4]}}},'command_seq':0})
@@ -488,6 +488,20 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
             original_file_data = ui.file_data
             ui.file_data = lambda path: main if path.name == 'main_status.json' else {}
             ui.refresh()
+            assert ui.calibration_chain_labels['tool1'].options['text'] == '工具1：等待标定状态'
+            message = '工具2：工具偏移标定结果无效，需重做工具偏移标定（文件无法解析）'
+            main['calibration_chain'] = {
+                'tool1': {'ok': True, 'message': '工具1：标定链有效'},
+                'tool2': {'ok': False, 'message': message},
+            }
+            ui.refresh()
+            tool1, tool2 = (ui.calibration_chain_labels[f'tool{tool}'] for tool in (1, 2))
+            assert (tool1.options['text'], tool1.options['fg']) == ('工具1：标定链有效', app.COLORS['green'])
+            assert (tool2.options['text'], tool2.options['fg']) == (
+                '工具2：工具偏移标定结果无效，需重做工具偏移标定', app.COLORS['red'])
+            with patch.object(app.messagebox, 'showinfo') as showinfo:
+                tool2.bindings['<Button-1>'](None)
+                showinfo.assert_called_once_with('标定链状态', message, parent=ui.root)
             ui.select_page('主页')
             for mode, expected in [('相机标定中', 1), ('挑毛中', 0),
                                    ('对刀中(工具1)', 5), ('对刀基准建立中', 4)]:
@@ -932,7 +946,7 @@ def test_exposure_sweep_ack_matches_request(monkeypatch):
     assert not ui.sweep_pending
 
 
-def test_pick_z_banner_shows_fallback_when_idle(tmp_path, monkeypatch):
+def test_pick_z_banner_shows_chain_issue_when_idle(tmp_path, monkeypatch):
     import sys
     for module in ('cv2', 'numpy', 'yaml'):
         monkeypatch.setitem(sys.modules, module, None)
@@ -958,11 +972,12 @@ def test_pick_z_banner_shows_fallback_when_idle(tmp_path, monkeypatch):
     monkeypatch.setattr(app, 'Picture', FakePicture)
     monkeypatch.setattr(app, 'KeyValueGrid', FakeKeyValueGrid)
     ui = app.App(tmp_path, page='pickacc', ignore_before_ns=0)
+    reason = '未做有效的挑取精度下针 Z 标定，请做挑取精度标定'
     original_fd = ui.file_data
-    ui.file_data = lambda path: ({'mode':'空闲','pickacc':{'existing':{'tool1':{'type':'constant'},'tool2':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True}}}} if path.name == 'main_status.json' else original_fd(path))
+    ui.file_data = lambda path: ({'mode':'空闲','pickacc':{'existing':{'tool1':{'type':'constant', 'chain_reason':reason},'tool2':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True}}}} if path.name == 'main_status.json' else original_fd(path))
     ui.refresh()
     assert ui.pick_z_banner.visible
-    assert ui.pick_z_banner.options['text'] == '提示：工具1 尚无挑取精度标定的下针 Z，主流程暂用 pick_depth_z'
+    assert ui.pick_z_banner.options['text'] == f'工具1：{reason}'
     ui.file_data = lambda path: ({'mode':'空闲','pickacc':{'existing':{'tool1':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True},'tool2':{'type':'constant','z_type':'constant','z_mm':-10.0,'z_calibrated':True}}}} if path.name == 'main_status.json' else original_fd(path))
     ui.refresh()
     assert not ui.pick_z_banner.visible

@@ -1,13 +1,12 @@
 from dataclasses import replace
-import hashlib
-import json
 from types import SimpleNamespace
 
 import pytest
 
 from nest_clear.film_mode import write_mode
 from nest_clear.flow.context import FlowContext, RequestTracker
-from nest_clear.flow.pick_accuracy import existing, offset_digest
+from nest_clear.flow.pick_accuracy import existing
+from calibration_fixtures import references, seed_pick
 from nest_clear.flow.picking import WorkRequest
 from nest_clear.pickaccuracy.store import evaluate, evaluate_z, read, save
 from nest_clear.tooloffset.commands import send
@@ -16,7 +15,7 @@ from nest_clear.tooltip.store import save_tools
 from nest_clear.vision.fine import FineResult
 from test_hair_integration import Board, Events
 from test_t126_pick_accuracy_v3 import CAL
-from test_tooloffset_flow import rig
+from test_tooloffset_flow import pick_accuracy_rig as rig
 
 
 OFFSET = (29.35, 24.03, -2.56)
@@ -109,6 +108,7 @@ def test_measured_xyz_layers_with_replacement_in_production_and_film(rig):
     calibrated_z = evaluate_z(result, TARGET[:2])
     assert comp == pytest.approx(COMP, abs=1e-12)
     assert calibrated_z == pytest.approx(PAPER_Z - rig.cfg.pick_accuracy['paper_thickness_mm'])
+    seed_pick(tools_path.parent, tools_path.with_name('camera.yaml'), 2, rig.cfg.tools[1])
     cycles = [work_cycle(rig, film_mode) for film_mode in (False, True)]
 
     save_tools(tools_path, 1, NEW_OFFSET, source='换针对刀')
@@ -160,46 +160,40 @@ def test_calibration_requires_restart_after_tools_file_changes(rig, during_reque
 
 def test_needle_change_keeps_prior_but_recalibration_invalidates_it(rig):
     rig.cfg.pick_accuracy['sheet'] = 'v2'
-    ctx = SimpleNamespace(config=rig.cfg)
+    ctx = SimpleNamespace(config=rig.cfg, calibration_path=None)
     path = rig.root / 'calibration'
     offset_path = path / 'tool_offset.yaml'
     comp_path = path / 'pick_compensation.yaml'
-    camera_digest = hashlib.sha256((path / 'camera.yaml').read_bytes()).hexdigest()
-    offset_result = {'offset_xy_mm': list(OFFSET[:2]), 'saved_at': '90-first', 'baseline_stale': True}
+    ids = references(path / 'camera.yaml', 1)
+    offset_result = {'offset_xy_mm': list(OFFSET[:2]), 'saved_at': '90-first', 'baseline_stale': True,
+                     'lineage_id': ids['tool_offset_lineage_id'],
+                     'camera_calibration_sha256': ids['camera_calibration_sha256']}
     save_result(offset_path, 1, offset_result)
-    result = {'type': 'constant', 'constant_xy': list(COMP),
-              'tool_offset_xy': list(OFFSET[:2]), 'offset_ref_xyz': list(OFFSET),
-              'tool_offset_result_sha256': offset_digest(ctx, 1),
-              'camera_calibration_sha256': camera_digest}
-    save(comp_path, 1, result)
+    seed_pick(path, path / 'camera.yaml', 1, OFFSET, constant_xy=list(COMP))
 
     save_tools(path / 'tools.yaml', 1, NEW_OFFSET, source='换针对刀')
     object.__setattr__(rig.cfg, 'tools', (NEW_OFFSET, rig.cfg.tools[1]))
-    assert existing(ctx, comp_path, camera_digest)['tool1']['stale'] is False
-    assert existing(ctx, comp_path, 'camera-recalibrated')['tool1']['stale'] is True
+    assert existing(ctx)['tool1']['stale'] is False
 
     save_result(offset_path, 1, {**offset_result, 'baseline_stale': False})
-    assert existing(ctx, comp_path, camera_digest)['tool1']['stale'] is False
-    old_digest = hashlib.sha256(json.dumps(offset_result, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    save(comp_path, 1, {**result, 'tool_offset_result_sha256': old_digest})
-    assert existing(ctx, comp_path, camera_digest)['tool1']['stale'] is False
+    assert existing(ctx)['tool1']['stale'] is False
     start_calibration(rig, tool=2)
     assert rig.batch.blackboard.read('pickaccuracy_session')['engine'].simple
     send(rig.root, 'abort')
     rig.until(lambda: rig.batch.blackboard.read('pickaccuracy_session') is None)
 
-    save_result(offset_path, 1, {**offset_result, 'saved_at': '90-second'})
-    assert existing(ctx, comp_path, camera_digest)['tool1']['stale'] is True
+    save_result(offset_path, 1, {**offset_result, 'lineage_id': 'new-lineage'})
+    assert existing(ctx)['tool1']['stale'] is True
     start_calibration(rig, task=2, tool=2)
     assert not rig.batch.blackboard.read('pickaccuracy_session')['engine'].simple
 
 
-def test_legacy_xy_fallback_uses_reference_when_available(tmp_path):
-    ctx = SimpleNamespace(config=SimpleNamespace(tools=(NEW_OFFSET, OFFSET)))
-    path = tmp_path / 'pick_compensation.yaml'
+def test_legacy_xy_result_is_stale(rig):
+    path = rig.root / 'calibration'
+    comp_path = path / 'pick_compensation.yaml'
+    ctx = SimpleNamespace(config=rig.cfg, calibration_path=None)
     result = {'type': 'constant', 'constant_xy': list(COMP),
-              'tool_offset_xy': list(OFFSET[:2]), 'camera_calibration_sha256': 'camera'}
-    save(path, 1, result)
-    assert existing(ctx, path, 'camera')['tool1']['stale'] is True
-    save(path, 1, {**result, 'offset_ref_xyz': list(OFFSET)})
-    assert existing(ctx, path, 'camera')['tool1']['stale'] is False
+              'tool_offset_xy': list(OFFSET[:2]), 'offset_ref_xyz': list(OFFSET),
+              'camera_calibration_sha256': references(path / 'camera.yaml', 1)['camera_calibration_sha256']}
+    save(comp_path, 1, result)
+    assert existing(ctx)['tool1']['stale'] is True

@@ -77,3 +77,16 @@ def isolate_default_video_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(v4l2_enum.usb_ids, '__defaults__', (sys_class,))
     monkeypatch.setattr(v4l2_enum.resolve_tooltip_roles, '__kwdefaults__',
                         {'directory': by_path, 'sys_class': sys_class})
+
+
+@pytest.fixture
+def calibrated_default_chain(calibration_dir):
+    """Opt in to complete synthetic calibration for tests of production workflows."""
+    from calibration_fixtures import seed_chain
+
+    camera = calibration_dir / 'camera.yaml'
+    data = yaml.safe_load(camera.read_text())
+    data['placeholder'] = False
+    camera.write_text(yaml.safe_dump(data))
+    seed_chain(calibration_dir, camera, ((0., 0., 0.), (0., 0., 0.)))
+    return calibration_dir

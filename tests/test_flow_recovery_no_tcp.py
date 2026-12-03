@@ -59,7 +59,7 @@ class EmptyVision(AsyncRequestWorker):
         return {"observations": []}
 
 
-def test_rejected_request_then_valid_arrival(tmp_path: Any) -> None:
+def test_rejected_request_then_valid_arrival(tmp_path: Any, calibrated_default_chain) -> None:
     """100 被拒绝后，新编号的 20 必须经过到位、拍照并得到应答。"""
     config = load_config("config/nest_clear.yaml")
     config = replace(config, vision=replace(config.vision, detector="stub", pixels=()))

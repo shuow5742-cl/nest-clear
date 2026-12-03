@@ -4,7 +4,7 @@ import pytest
 from nest_clear.pickaccuracy.session import Session
 from nest_clear.pickaccuracy.store import evaluate, save, read
 from nest_clear.vision.geometry import Calibration
-from test_tooloffset_flow import rig as base_rig
+from test_tooloffset_flow import pick_accuracy_rig as base_rig
 
 
 @pytest.fixture
@@ -173,15 +173,19 @@ def test_production_compensation_hot_load(tmp_path):
     from nest_clear.flow.context import FlowContext, RequestTracker
     from nest_clear.flow.picking import WorkRequest
     from test_hair_integration import Board, Events
+    from calibration_fixtures import seed_chain, seed_pick, write_camera
     cfg=load_config('config/nest_clear.yaml')
     cfg=replace(cfg,record_directory=str(tmp_path),tools=((1,2,0),(3,4,0)),travel=((-100,100),)*3,tool_calibration=replace(cfg.tool_calibration,directory=str(tmp_path)))
+    camera = write_camera(tmp_path / 'camera.yaml')
+    cfg = replace(cfg, vision=replace(cfg.vision, calibration=str(camera)))
+    seed_chain(tmp_path, camera, cfg.tools)
     events=Events(); bb=Board(work_cycle=None,request_func=1,task_id=1)
     request=WorkRequest(FlowContext(None,cfg,[(0,0,0)],RequestTracker(0),events)); request._blackboard=bb; request.perform()
     pick=bb.read('work_cycle')._pick_coords
     assert pick((1,2,0))[0][:2]==(2,4)
-    save(tmp_path/'pick_compensation.yaml',1,{'type':'constant','constant_xy':[.08,-.05]})
+    seed_pick(tmp_path, camera, 1, cfg.tools[0], constant_xy=[.08, -.05])
     assert pick((1,2,0))[0][:2]==pytest.approx((2.08,3.95))
-    save(tmp_path/'pick_compensation.yaml',1,{'type':'constant','constant_xy':[.10,-.03]})
+    seed_pick(tmp_path, camera, 1, cfg.tools[0], constant_xy=[.10, -.03])
     assert pick((1,2,0))[0][:2]==pytest.approx((2.10,3.97))
     assert events.rows[-1][0]=='pick_compensation_used'
 
@@ -218,23 +222,20 @@ def test_pickacc_status_model(tmp_path):
 
 @pytest.mark.parametrize('scenario', ['table','simple','constant'])
 def test_plc_table_simple_and_constant(rig, scenario):
-    import hashlib, math
+    import math
     from nest_clear.tooloffset.commands import send
     from nest_clear.tooloffset.session import nominal_targets
     rig.cfg.pick_accuracy.update(const_max_dev_mm=0.05, const_std_mm=0.025, z_settle_window_s=.001)
     tool=2 if scenario=='simple' else 1
     gradient=lambda x,y:(.002*(x-130),.001*(y-70))
     if tool==2:
-        from types import SimpleNamespace
-        from nest_clear.tooloffset.store import save_result
-        from nest_clear.flow.pick_accuracy import offset_digest
-        save_result(rig.root/'calibration'/'tool_offset.yaml',1,{'offset_xy_mm':list(rig.cfg.tools[0][:2])})
+        from calibration_fixtures import references
         angle=.02; matrix=1.005*np.array([[math.cos(angle),-math.sin(angle)],[math.sin(angle),math.cos(angle)]])
         nodes=[]
         for i in (2,3,4,5,10,11,12,13,18,19,20,21,26,27,28,29):
             xy=np.array([130.,70.])+matrix@nominal_targets()[i]; dx,dy=gradient(*xy)
             nodes.append(dict(target=f'T{i:02d}',x=float(xy[0]),y=float(xy[1]),dx=float(dx),dy=float(dy),n=1))
-        save(rig.root/'calibration'/'pick_compensation.yaml',1,{'type':'table','nodes':nodes,'camera_calibration_sha256':hashlib.sha256(b'test').hexdigest(),'tool_offset_xy':list(rig.cfg.tools[0][:2]),'tool_offset_result_sha256':offset_digest(SimpleNamespace(config=rig.cfg),1)})
+        save(rig.root/'calibration'/'pick_compensation.yaml',1,{'type':'table','nodes':nodes,'z_type':'constant','z_mm':-8.,'z_ref':0.,**references(rig.root/'calibration'/'camera.yaml', 1),'tool_offset_xy':list(rig.cfg.tools[0][:2])})
     rig.plc.request=(1,150,tool); rig.until(lambda:1 in rig.plc.replies)
     task=1
     for _ in range(100):
@@ -436,7 +437,7 @@ def test_z_table_interpolation_and_pluck_hair_parity(tmp_path):
     pluck_style_map = {(round(n['x'], 3), round(n['y'], 3)): n['z'] for n in nodes}
     for (kx, ky), kz in pluck_style_map.items():
         assert evaluate_z(z_table, (kx, ky)) == pytest.approx(kz)
-        assert resolve_pick_z(z_table, (kx, ky), -5.0, 0.0) == (pytest.approx(kz), True)
+        assert resolve_pick_z(z_table, (kx, ky), 0.0) == pytest.approx(kz)
     # 对照组2：凸包内中点与四分位点（线性平面 z = -10.0 - 0.01*(x-100) - (0.20/60)*(y-20)）
     for x, y, expected in [(120.0, 50.0, -10.30), (110.0, 35.0, -10.15), (130.0, 65.0, -10.45)]:
         assert evaluate_z(z_table, (x, y)) == pytest.approx(expected, abs=1e-9)
@@ -448,7 +449,9 @@ def test_z_table_interpolation_and_pluck_hair_parity(tmp_path):
     assert evaluate_z(collinear, (135.0, 25.0)) == pytest.approx(-10.40)
     # 对照组5：缺失/未标定回退 default pick_depth_z + offset_z（同 grasp_z_table 缺表回退）
     assert evaluate_z({}, (100.0, 20.0)) is None
-    assert resolve_pick_z({}, (100.0, 20.0), -5.0, 0.25) == (pytest.approx(-4.75), False)
+    from nest_clear.guard import GuardError
+    with pytest.raises(GuardError, match="下针 Z 标定"):
+        resolve_pick_z({}, (100.0, 20.0), 0.25)
 
 
 def test_z_ref_following_after_tool_change(tmp_path):
@@ -462,14 +465,17 @@ def test_z_ref_following_after_tool_change(tmp_path):
     from nest_clear.vision.geometry import Calibration
     from test_hair_integration import Board, Events
 
-    initialize_tools(tmp_path / 'tools.yaml')
+    from calibration_fixtures import references, seed_chain, write_camera
+
+    cam_path = write_camera(tmp_path / 'camera.yaml')
+    seed_chain(tmp_path, cam_path, ((1., 2., .5), (4., 5., -.4)), pick=False)
     save_tools(tmp_path / 'tools.yaml', 1, [1.0, 2.0, 0.5], source='baseline')
     save_tools(tmp_path / 'tools.yaml', 2, [4.0, 5.0, -0.4], source='baseline')
     comp_path = tmp_path / 'pick_compensation.yaml'
     # 工具1 用全盘常数，工具2 用 Z 表；保存时 Z_ref 分别为 0.5 与 -0.4。
-    save(comp_path, 1, {'type': 'constant', 'constant_xy': [0.0, 0.0], 'z_type': 'constant', 'z_mm': -10.2, 'z_ref': 0.5})
+    save(comp_path, 1, {'type': 'constant', 'constant_xy': [0.0, 0.0], 'z_type': 'constant', 'z_mm': -10.2, 'z_ref': 0.5, **references(cam_path, 1)})
     save(comp_path, 2, {
-        'type': 'constant', 'constant_xy': [0.0, 0.0], 'z_type': 'table', 'z_ref': -0.4,
+        'type': 'constant', 'constant_xy': [0.0, 0.0], 'z_type': 'table', 'z_ref': -0.4, **references(cam_path, 2),
         'z_nodes': [
             {'target': 'T01', 'x': 0.0, 'y': 0.0, 'z': -10.0, 'n': 1},
             {'target': 'T02', 'x': 10.0, 'y': 0.0, 'z': -10.4, 'n': 1},
@@ -480,6 +486,7 @@ def test_z_ref_following_after_tool_change(tmp_path):
     cfg = replace(cfg, record_directory=str(tmp_path), travel=((-100., 100.),) * 3,
                   tools=((1.0, 2.0, 0.5), (4.0, 5.0, -0.4)), pick_depth_z=-2.0,
                   tool_calibration=replace(cfg.tool_calibration, directory=str(tmp_path)))
+    cfg = replace(cfg, vision=replace(cfg.vision, calibration=str(cam_path)))
     events = Events()
     ctx = FlowContext(None, cfg, [(0., 0., 0.)], RequestTracker(0), events, Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 10))
     bb = Board(work_cycle=None, request_func=1, task_id=1)
@@ -508,58 +515,40 @@ def test_z_ref_following_after_tool_change(tmp_path):
     assert reply1.tool2_xyz[2] == pytest.approx(-10.4)
 
 
-def test_uncalibrated_z_startup_and_production_warning_without_blocking(tmp_path):
-    from dataclasses import replace
-    from types import SimpleNamespace
+def test_uncalibrated_z_startup_publishes_chain_status(tmp_path, monkeypatch):
+    from calibration_fixtures import references, seed_chain, write_camera
     from nest_clear.config import load_config
     from nest_clear.main import Application
-    from nest_clear.tooltip.store import initialize_tools, save_baseline
-    from nest_clear.tooltip import ToolTipBaseline, ViewCalib
-    from nest_clear.vision.fine import FineResult
-    from nest_clear.vision.geometry import Calibration
-    from nest_clear.flow.context import FlowContext, RequestTracker
-    from nest_clear.flow.picking import WorkRequest
     from nest_clear.record.events import EventRecorder
-    from sim.fake_plc import FakePLC
-    from test_hair_integration import Board, Events
+    from test_auto_baseline import MemoryRegisters
 
-    cal_dir = tmp_path / 'cal'; cal_dir.mkdir()
-    initialize_tools(cal_dir / 'tools.yaml')
-    views = (ViewCalib("front", (320, 242), ((20, 0, 0), (0, 0, 20))), ViewCalib("side", (320, 242), ((0, 20, 0), (0, 0, 20))))
-    for t in (1, 2):
-        save_baseline(ToolTipBaseline(f'tool{t}', (10., 20., 30.), views), cal_dir / f'tool{t}_baseline.yaml', tool=t, source='test')
-    (cal_dir / 'camera.yaml').write_bytes((__import__('pathlib').Path('config/calibration/examples/camera.yaml')).read_bytes())
-    # 只标定了工具1的 XY（无 Z），工具2 完全未标定
-    save(cal_dir / 'pick_compensation.yaml', 1, {'type': 'constant', 'constant_xy': [0.05, -0.02]})
-    events_rec = EventRecorder(tmp_path / 'runs', run=True)
-    with FakePLC() as plc:
-        cfg = load_config('config/nest_clear.yaml')
-        cfg = replace(cfg, record_directory=str(tmp_path / 'runs'), travel=((-200., 200.),) * 3,
-                      tools=((1., 2., 0.2), (4., 5., -0.3)), pick_depth_z=-8.5,
-                      plc=replace(cfg.plc, ip=plc.host, port=plc.port),
-                      vision=replace(cfg.vision, calibration=str(cal_dir / 'camera.yaml'), camera_backend='mock', detector='stub', allow_placeholder_calibration=True),
-                      tool_calibration=replace(cfg.tool_calibration, enabled=False, directory=str(cal_dir)))
-        app = Application(cfg, 'config/nest_clear.yaml', events=events_rec)
+    directory = tmp_path / 'cal'
+    directory.mkdir()
+    camera = write_camera(directory / 'camera.yaml')
+    cfg = load_config('config/nest_clear.yaml')
+    cfg = replace(cfg, record_directory=str(tmp_path / 'runs'), tools=((1., 2., .2), (4., 5., -.3)),
+                  vision=replace(cfg.vision, calibration=str(camera), camera_backend='mock', detector='stub'),
+                  tool_calibration=replace(cfg.tool_calibration, enabled=False, directory=str(directory)))
+    seed_chain(directory, camera, cfg.tools, pick=False)
+    save(directory / 'pick_compensation.yaml', 1,
+         {'type': 'constant', 'constant_xy': [.05, -.02], **references(camera, 1)})
+    registers = MemoryRegisters()
+    registers.connect = lambda: None
+    registers.close = lambda: None
+    from nest_clear.comm import load_contract
+    registers.contract = load_contract('config/plc_contract.yaml')
+    registers.read = lambda name: 0
+    registers.write = lambda name, value: None
+    monkeypatch.setattr('nest_clear.main.PLCClient', lambda *args, **kwargs: registers)
+    events = EventRecorder(tmp_path / 'runs', run=True)
+    app = Application(cfg, 'config/nest_clear.yaml', events=events)
+    try:
+        states = events.status.data['calibration_chain']
+        assert '下针 Z 标定' in states['tool1']['message']
+        assert '未做挑取精度标定' in states['tool2']['message']
+        assert events.status.data['pickacc']['existing']['tool1']['z_calibrated'] is False
+    finally:
         app.close()
-    import json as _json
-    rows = [_json.loads(line) for line in (events_rec.run_directory / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
-    reasons = [r.get('reason') for r in rows if r.get('event') == 'warning']
-    for tool in (1, 2):
-        assert f'提示：工具{tool} 尚无挑取精度标定的下针 Z，主流程暂用 pick_depth_z' in reasons
-    assert events_rec.status.data['pickacc']['existing']['tool1']['z_calibrated'] is False
-
-    # 生产挑取不阻止，回退到 config.pick_depth_z + offset[2]
-    ev = Events()
-    ctx = FlowContext(None, cfg, [(0., 0., 0.)], RequestTracker(0), ev, Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 10))
-    bb = Board(work_cycle=None, request_func=1, task_id=1)
-    req = WorkRequest(ctx); req._blackboard = bb; req.perform()
-    wc = bb.read('work_cycle')
-    obs = SimpleNamespace(target=SimpleNamespace(xyz=(2., 3., 0.)), identity=(2., 3., 0.), status='eligible', reason=None, area=1.)
-    wc.on_coarse((0., 0., 0.), [obs])
-    reply = wc.on_fine((0., 0., 0.), FineResult('ok', target_xyz=(2., 3., 0.)))
-    assert reply.func_code == 3
-    assert reply.tool1_xyz == pytest.approx((3.05, 4.98, -8.3))
-    assert reply.tool2_xyz == pytest.approx((6.0, 8.0, -8.8))
 
 
 def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):

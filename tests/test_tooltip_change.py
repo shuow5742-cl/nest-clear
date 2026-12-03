@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import pytest
 from autoweaver.motion_policy.nodes.node import Status
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.config import load_config
 from nest_clear.devices.calib_cameras import CalibCamera
 from nest_clear.flow.calibration import CheckPosition, ConfirmCalibration, DetectTips, StartCalibration, SaveCompensation, CalibrationFailed
@@ -43,7 +44,10 @@ def rig(tmp_path):
     # Mock cameras render the legacy silhouette, not a three-pronged needle.
     for settings in config.tool_calibration.detection.values(): settings['method'] = 'silhouette'
     config = replace(config, travel=((-100., 100.),)*3, tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), station_z_max_mm=100.0), tools=((1.,2.,3.),(4.,5.,6.)))
-    initialize_tools(tmp_path / 'tools.yaml')
+    cam_path = write_camera(tmp_path / 'camera.yaml')
+    for tool in (1, 2):
+        seed_offset(tmp_path, cam_path, tool, config.tools[tool - 1])
+    config = replace(config, vision=replace(config.vision, calibration=str(cam_path)))
     events = Events(tmp_path)
     ctx = SimpleNamespace(config=config, events=events)
     return ctx, tmp_path
@@ -53,7 +57,7 @@ def setup(rig, tool=1, pending=False, offset=(0.,0.,0.), *, p0=P0, actual=None, 
     ctx, root = rig
     views = [ViewCalib(n, (320, target_v), None if pending else j) for n,j in jacobians.items()]
     baseline = ToolTipBaseline(f'tool{tool}', p0, views, ctx.config.tools[tool-1], jacobian_pending=pending)
-    save_baseline(baseline, root / f'tool{tool}_baseline.yaml', tool=tool, source='test')
+    save_baseline(with_chain(baseline, tool), root / f'tool{tool}_baseline.yaml', tool=tool, source='test')
     bb = Board(request_func=100 if tool == 1 else 110, task_id=task_id, mode=Mode.IDLE, actual=p0 if actual is None else actual)
     start = StartCalibration(ctx); start._blackboard = bb; start.perform()
     check = CheckPosition(ctx, True); check._blackboard = bb; check.perform()
@@ -366,9 +370,9 @@ def test_t117_old_field_fit_reproduces_unobservable_y_column():
 def test_t117_field_baseline_starts_tool_change_probe(rig):
     ctx, root = rig
     path = root / 'tool2_baseline.yaml'
-    original = (FIELD_T117 / path.name).read_bytes()
-    path.write_bytes(original)
-    baseline = load_baseline(path)
+    baseline = with_chain(load_baseline(FIELD_T117 / path.name), 2)
+    save_baseline(baseline, path, tool=2, source="test")
+    original = path.read_bytes()
     bb = Board(request_func=110, task_id=357, mode=Mode.IDLE, actual=baseline.p0)
     start = StartCalibration(ctx)
     start._blackboard = bb
@@ -635,7 +639,7 @@ def test_t122_field_first_step(rig, run, name, task):
     if not directory.is_dir():
         pytest.skip('现场回放数据未安装')
     baseline_file = field / '20261201_change4/config/calibration/tool2_baseline.yaml'
-    (root / baseline_file.name).write_bytes(baseline_file.read_bytes())
+    save_baseline(with_chain(load_baseline(baseline_file), 2), root / baseline_file.name, tool=2, source="test")
     cfg = replace(ctx.config.tool_calibration, station_z_max_mm=0.0)
     ctx.config = replace(ctx.config, tool_calibration=cfg)
     rows = [json.loads(line) for line in (directory / 'events.jsonl').read_text().splitlines()]

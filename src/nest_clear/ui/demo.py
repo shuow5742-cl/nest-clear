@@ -103,8 +103,11 @@ def pickacc_demo(state, stamp):
     elif state in ('confirm','constant'):
         candidate={'type':'constant','constant_xy':[.081,-.048],**z_summary,'z_ref':0.0,'verification':[s for s in samples if s['verification']]}
     existing_tool2 = {'type':'table','time':stamp,'verification':[{}],'stale':True}
-    if state != 'z_step':
-        existing_tool2.update(z_type='constant', z_mm=-10.050, z_calibrated=True, z_ref=0.0)
+    if state == 'z_step':
+        existing_tool2['chain_reason'] = '未做有效的挑取精度下针 Z 标定，请做挑取精度标定'
+    else:
+        existing_tool2.update(z_type='constant', z_mm=-10.050, z_calibrated=True, z_ref=0.0,
+                              chain_reason='挑取精度标定已失效，需重做挑取精度标定')
     return {'phase':phase, 'tool':tool, 'pickacc_tool_id':tool, 'message':message,
             'target':f'T{current:02d}' if current is not None else None,
             'predicted':{f'T{i:02d}':position(i) for i in set(table) | set(simple)},
@@ -870,7 +873,7 @@ def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=
         phase,message = phases[baseline_state]
         data['mode']='对刀基准建立中'; data['baseline']={'phase':phase, 'message':message, 'tool':None if phase=='select' else 1,
             'candidate':candidate if phase in ('success','fail','confirm') else None, 'offset_xyz':None if phase=='select' else [1.2,-.3,.05],
-            'notice':'提示：工具1 的工具偏移标定结果比现有对刀基准新（不阻止建基准）' if phase != 'select' else '',
+            'notice':'提示：工具1 的工具偏移标定结果比现有对刀基准新' if phase != 'select' else '',
             'live_delta':candidate['delta_mm'] if phase != 'select' else None, 'live_inside':candidate['inside'],
             'existing':{'tool1':{'time':stamp,'p0':[125,73,110],'offset_xyz':[1.2,-.3,.05],'pixels':{'front':[319,240],'side':[322,240]},'jacobian_pending':True,'stale':True,'offset_newer':True},
                         'tool2':{'time':stamp,'p0':[126,73,110],'offset_xyz':[2.1,.4,.02],'pixels':{'front':[320,240],'side':[321,240]},'jacobian_pending':True}}}

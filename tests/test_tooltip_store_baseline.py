@@ -74,10 +74,13 @@ def test_pending_jacobian_starts_probe(tmp_path, monkeypatch):
     from nest_clear.flow.modes import Mode
     from autoweaver.motion_policy.nodes.node import Status
 
+    from calibration_fixtures import seed_offset, with_chain, write_camera
+    camera = write_camera(tmp_path / 'camera.yaml')
+    seed_offset(tmp_path, camera, 1, (0., 0., 0.))
     baseline = ToolTipBaseline("tool1", [1, 2, 3],
         [ViewCalib("front", [10, 20], None), ViewCalib("side", [30, 40], None)],
         jacobian_pending=True)
-    store.save_baseline(baseline, tmp_path / "tool1_baseline.yaml", tool=1, source="test")
+    store.save_baseline(with_chain(baseline, 1), tmp_path / "tool1_baseline.yaml", tool=1, source="test")
     class Blackboard:
         data = {"request_func": 100, "task_id": 1, "mode": Mode.IDLE}
         def read(self, key, default=None): return self.data.get(key, default)
@@ -85,7 +88,7 @@ def test_pending_jacobian_starts_probe(tmp_path, monkeypatch):
     events = SimpleNamespace(emit=lambda *args, **kwargs: None, clock=datetime.now)
     config = SimpleNamespace(tools=((0, 0, 0), (0, 0, 0)),
                              tool_calibration=SimpleNamespace(enabled=True, directory=tmp_path, detection={}))
-    node = StartCalibration(SimpleNamespace(events=events, config=config))
+    node = StartCalibration(SimpleNamespace(events=events, config=config, calibration_path=camera))
     node._blackboard = Blackboard()
     assert node.on_start() == Status.SUCCESS
     assert node._blackboard.read('tooltip_session')['probing'] is True

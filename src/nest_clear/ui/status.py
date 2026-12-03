@@ -27,6 +27,7 @@ class MainStatus:
     def observe(self, row):
         with self.lock:
             e = row.get('event',''); d = self.data
+            if e == 'calibration_chain_state': d['calibration_chain'] = row['tools']
             if e == 'film_mode_tray': d['film_mode'] = bool(row.get('enabled'))
             if e == 'cone_depth_mode_session': d['cone_depth_mode'] = bool(row.get('enabled'))
             if e == 'mode_change': d['mode'] = row.get('mode','空闲')

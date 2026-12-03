@@ -72,6 +72,8 @@ def load_baseline(path: str | Path) -> ToolTipBaseline:
                 "focus_criteria",
                 "ref_cone_uv",
                 "ref_cone_frames",
+                "tool_offset_lineage_id",
+                "baseline_chain_id",
             },
             "baseline",
         )
@@ -119,9 +121,16 @@ def load_baseline(path: str | Path) -> ToolTipBaseline:
             raw.get("jacobian_quality"),
             ref_cone_uv=raw.get("ref_cone_uv"),
             ref_cone_frames=raw.get("ref_cone_frames"),
+            tool_offset_lineage_id=raw.get("tool_offset_lineage_id"),
+            baseline_chain_id=raw.get("baseline_chain_id"),
         )
     except (yaml.YAMLError, GuardError, ValueError, TypeError, OSError) as exc:
         raise ToolCalSchemaError(f"{path}: {exc}") from exc
+
+
+def chain_fields(baseline: ToolTipBaseline) -> dict:
+    return {name: value for name in ("tool_offset_lineage_id", "baseline_chain_id")
+            if (value := getattr(baseline, name)) is not None}
 
 
 def ref_cone_fields(baseline: ToolTipBaseline) -> dict:
@@ -153,6 +162,7 @@ def save_baseline(baseline: ToolTipBaseline, path: str | Path) -> None:
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
         **ref_cone_fields(baseline),
+        **chain_fields(baseline),
         "views": [
             {
                 "name": v.name,

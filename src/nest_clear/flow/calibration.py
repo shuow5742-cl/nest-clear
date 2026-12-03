@@ -32,7 +32,8 @@ from nest_clear.tooltip.factory import baseline_detector_warning
 from nest_clear.tooltip.jacobian_quality import check_station_jacobians
 from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, display_frames
 from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_station_tip_frames
-from nest_clear.tooltip.store import load_baseline, save_tools
+from nest_clear.tooltip.store import save_tools
+from nest_clear import calibration_chain
 from nest_clear.tooltip.click import confirm_tip, _DISPLAY_ERROR
 from .context import FlowContext
 from .leaves import CallWorker, Instant, Predicate, SettlePosition
@@ -171,6 +172,13 @@ class SaveCompensation(Instant):
         new = tuple(float(x) for x in result.offset_xyz)
         delta = [float(x) for x in result.delta_xyz]
         tool = session["tool"]
+        state = calibration_chain.inspect(self.ctx.config, getattr(self.ctx, 'calibration_path', None))[tool]
+        state.require('change', '换针对刀保存补偿')
+        if (baseline.tool_offset_lineage_id != state.offset_lineage or
+                baseline.baseline_chain_id != state.baseline.baseline_chain_id or
+                baseline.p0 != state.baseline.p0 or baseline.offset_xyz != state.baseline.offset_xyz):
+            raise GuardError("CALIBRATION-CHAIN", f"工具{tool}对刀基准在会话期间已变更，请重新开始换针对刀",
+                             "换针对刀保存补偿", "重新执行换针对刀。")
         old = self.ctx.config.tools[tool - 1]
         try:
             save_tools(Path(cfg.directory) / "tools.yaml", tool, new, source="calibration",
@@ -182,6 +190,7 @@ class SaveCompensation(Instant):
         offsets = list(self.ctx.config.tools)
         offsets[tool - 1] = new
         object.__setattr__(self.ctx.config, "tools", tuple(offsets))
+        calibration_chain.refresh(self.ctx.events, self.ctx.config, getattr(self.ctx, 'calibration_path', None))
         self.ctx.events.meta_update(task_id=bb.read("task_id"), request_func=bb.read("request_func"),
                                     tool=tool, old=old, new=new)
         self.ctx.events.emit("tooltip_compensation", task_id=bb.read("task_id"), tool=tool,
@@ -238,7 +247,7 @@ class SettleTooltipPosition(SettlePosition):
 
 
 def finish_branch(ctx: FlowContext) -> TreeNode:
-    """130 完成校验及保存；失败统一回 131。"""
+    """130 完成校验及保存。"""
     steps = [
         RecordTask(ctx),
         CheckSession(),
@@ -280,16 +289,16 @@ class StartCalibration(Instant):
         bb.write("tooltip_session", session, self.name)
         if not self.ctx.config.tool_calibration.enabled:
             fail("对刀功能未启用（tool_calibration.enabled=false）")
+        state = calibration_chain.inspect(self.ctx.config, getattr(self.ctx, 'calibration_path', None))[tool]
+        state.require('change', '换针对刀')
+        baseline = state.baseline
         path = Path(self.ctx.config.tool_calibration.directory) / f"tool{tool}_baseline.yaml"
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("status") == "占位，未标定":
-            fail(f"工具 {tool} 基准为占位，未标定：{path}")
         from nest_clear.devices.tooltip_camera_store import baseline_differences
         differences = baseline_differences(self.ctx.config, data.get('camera_settings')) if isinstance(data, dict) else []
         warnings = []
         if differences:
             warnings.append('对刀相机设置已变更（' + '、'.join(differences) + '），基准需重建')
-        baseline = load_baseline(path)
         version_warning = baseline_detector_warning(baseline.detector, self.ctx.config.tool_calibration.detection)
         if version_warning:
             warnings.append(version_warning)
@@ -820,10 +829,14 @@ class CalibrationFailed(Instant):
         change_mode(bb, self.ctx, Mode.IDLE, self.name)
         bb.write("tooltip_session", None, self.name)
         bb.write("tooltip_baseline", None, self.name)
-        bb.write("reply_diagnostic", bb.read("error_diagnostic", None) or diagnostic(reason, code="TOOLTIP-FAILED", where="换针对刀", hint="检查对刀基准、相机和设备位置。"), self.name)
+        details = bb.read("error_diagnostic", None) or diagnostic(
+            reason, code="TOOLTIP-FAILED", where="换针对刀", hint="检查对刀基准、相机和设备位置。",
+        )
+        bb.write("reply_diagnostic", details, self.name)
         error_type = bb.read("error_type", None)
         unexpected = (session and session.get("measurement_exception")) or error_type not in (None, "GuardError")
-        bb.write("reply_func", 999 if unexpected else 131, self.name)
+        blocked = details["reason_code"] == "CALIBRATION-CHAIN"
+        bb.write("reply_func", 999 if blocked or unexpected else 131, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
 
@@ -1144,7 +1157,7 @@ class ConfirmCalibration(TreeNode):
 
 
 def calibration_branch(ctx: FlowContext, start: bool) -> TreeNode:
-    """组合启动或继续的对刀步骤，失败统一走 131。"""
+    """组合启动或继续的对刀步骤及失败处理。"""
     steps = []
     if start:
         steps.append(StartCalibration(ctx))

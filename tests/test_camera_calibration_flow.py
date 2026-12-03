@@ -1,5 +1,6 @@
 """通过注入会话验证真实行为树，不依赖标定求解器。"""
 from dataclasses import replace
+from pathlib import Path
 import json
 import time
 from types import SimpleNamespace
@@ -189,6 +190,9 @@ def test_wrong_position_and_abort(rig):
 
 
 def test_limit_and_picking(rig):
+    from calibration_fixtures import seed_chain, write_camera
+    write_camera(rig.path)
+    seed_chain(Path(rig.cfg.tool_calibration.directory), rig.path, rig.cfg.tools)
     FakeSession.target = (26., 0., 0.)
     assert rig.request(1, 80)[0] == 82
     assert rig.request(2, 1)[0] == 1
@@ -304,8 +308,9 @@ def test_reply_diagnostic_internal_and_tooltip(rig,monkeypatch):
     monkeypatch.setattr(FakeSession,'add',broken)
     assert rig.request(1,80)[0]==82
     row=reply_row(rig,1); assert_diagnostic(row,82); assert '模拟内部异常' in row['what']
-    assert rig.request(2,100)[0]==131
-    row=reply_row(rig,2); assert_diagnostic(row,131)
+    assert rig.request(2,100)[0]==999
+    row=reply_row(rig,2); assert_diagnostic(row,999)
+    assert '需重做对刀基准' in row['what']
 
 def test_internal_999_reply_diagnostic(rig, monkeypatch):
     from nest_clear.flow.camera_calibration import Prepare

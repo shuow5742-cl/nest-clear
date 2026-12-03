@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+from uuid import uuid4
 
 import yaml
 
@@ -34,11 +35,15 @@ def load_offset(path, tool):
         return None
     if not isinstance(result, dict):
         raise ValueError(f"{key} 结果格式无效")
-    xy = result.get("offset_xy_mm")
+    return offset_xy(result)
+
+
+def offset_xy(result):
+    xy = result.get("offset_xy_mm") if isinstance(result, dict) else None
     if not isinstance(xy, (list, tuple)) or len(xy) != 2 or any(
         type(v) not in (int, float) or not math.isfinite(v) for v in xy
     ):
-        raise ValueError(f"{key} offset_xy_mm 必须是两个有限数字")
+        raise ValueError("offset_xy_mm 必须是两个有限数字")
     return tuple(float(v) for v in xy)
 
 
@@ -69,11 +74,7 @@ def save_result(path, tool, result):
     key = _tool_key(tool)
     if not isinstance(result, dict):
         raise ValueError("工具偏移结果必须为字典")
-    xy = result.get("offset_xy_mm")
-    if not isinstance(xy, (list, tuple)) or len(xy) != 2 or any(
-        type(v) not in (int, float) or not math.isfinite(v) for v in xy
-    ):
-        raise ValueError("offset_xy_mm 必须是两个有限数字")
+    offset_xy(result)
     path = Path(path)
     data = _read(path)
     data[key] = result
@@ -111,23 +112,42 @@ def save_mapping(path, data, prefix):
     return backup
 
 
-def save_confirmed(path, tools_path, tool, result, *, task_id=None):
-    """确认后同步结果与现有挑取补偿；同步失败恢复原文件。"""
+def _sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_confirmed(path, tools_path, tool, result, *, task_id=None, tool_change_tol_mm=0.05):
+    """保存本次核查，或发布新的 90 谱系并同步当前 XY。"""
+    from nest_clear.calibration_chain import lineage_id
     from nest_clear.tooltip.store import load_tools, save_tools
 
     key = _tool_key(tool)
     path, tools_path = Path(path), Path(tools_path)
-    current = load_tools(tools_path)["tools"][key]["offset_xyz"]
-    xy = result.get("offset_xy_mm") if isinstance(result, dict) else None
-    if not isinstance(xy, (list, tuple)) or len(xy) != 2 or any(
-        type(v) not in (int, float) or not math.isfinite(v) for v in xy
-    ):
-        raise ValueError("offset_xy_mm 必须是两个有限数字")
+    item = load_tools(tools_path)["tools"][key]
+    current = tuple(item["offset_xyz"])
+    xy = offset_xy(result)
+    difference = math.dist(xy, current[:2])
+    old = _read(path).get(key)
     now = datetime.now().astimezone().isoformat()
-    result = dict(result, baseline_stale=True)
-    # 两个结果文件无法进行单个文件系统原子提交；失败时恢复第一份文件。
+    if lineage_id(old) and item["source"] != "占位，未标定" and difference <= tool_change_tol_mm:
+        verified = dict(old, camera_calibration_sha256=result["camera_calibration_sha256"], verification={
+            "time": now,
+            "camera_calibration_sha256": result["camera_calibration_sha256"],
+            "measured_offset_xy_mm": list(xy),
+            "difference_mm": difference,
+            "task_id": task_id,
+        })
+        return save_result(path, tool, verified), None, current
+
+    result = dict(result, lineage_id=uuid4().hex, baseline_stale=True)
+    # 发布新 XY 前先关闭新旧谱系。进程中断时，门禁会要求重新执行 90。
     original = path.read_bytes() if path.exists() else None
-    backup = save_result(path, tool, result)
+    backup = save_result(path, tool, dict(result, pending_tools_write=True))
+    _sync_directory(path.parent)
     try:
         history = tools_path.parent / "history"
         history.mkdir(parents=True, exist_ok=True)
@@ -138,7 +158,7 @@ def save_confirmed(path, tools_path, tool, result, *, task_id=None):
         except Exception:
             tools_backup.unlink(missing_ok=True)
             raise
-        xyz = (float(xy[0]), float(xy[1]), current[2])
+        xyz = (*xy, current[2])
         save_tools(tools_path, tool, xyz, source=f"工具偏移标定 {now}", task_id=task_id)
     except Exception:
         if original is None:
@@ -155,4 +175,8 @@ def save_confirmed(path, tools_path, tool, result, *, task_id=None):
                     raise
             os.replace(restore, path)
         raise
+    # XY 文件的替换须先落盘，才能发布可用的新谱系。
+    _sync_directory(tools_path.parent)
+    save_result(path, tool, result)
+    _sync_directory(path.parent)
     return backup, tools_backup, xyz

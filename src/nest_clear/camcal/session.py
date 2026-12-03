@@ -1,6 +1,7 @@
 """ChArUco 平移标定、质量检查与离线重解。"""
 from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 from datetime import datetime
 import math
 import os
@@ -213,7 +214,12 @@ def save_calibration(result, path, history_dir):
         backup = history_dir / ('camera_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.yaml')
         shutil.copy2(path, backup)
     c = result.calibration
-    data = {'K':c.K.tolist(),'distortion':c.distortion.tolist(),'rotation':c.rotation.tolist(),'translation':c.translation.tolist(),'plane_z':float(c.plane_z),'plane_point':c.plane_point.tolist(),'plane_normal':c.plane_normal.tolist(),'placeholder':False}
+    data = {
+        'K': c.K.tolist(), 'distortion': c.distortion.tolist(), 'rotation': c.rotation.tolist(),
+        'translation': c.translation.tolist(), 'plane_z': float(c.plane_z),
+        'plane_point': c.plane_point.tolist(), 'plane_normal': c.plane_normal.tolist(),
+        'placeholder': False, 'calibration_id': uuid4().hex,
+    }
     name = None
     try:
         with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as f:

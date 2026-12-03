@@ -4,7 +4,6 @@ from dataclasses import replace
 from datetime import datetime
 import copy
 import csv
-import hashlib
 import json
 import math
 import multiprocessing as mp
@@ -26,7 +25,8 @@ from nest_clear.guard import GuardError
 from nest_clear.tooloffset.store import _read, save_mapping
 from nest_clear.tooltip import SilhouetteTipDetector, ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import baseline_detector_warning, make_tip_detector
-from nest_clear.tooltip.schema import ref_cone_fields
+from nest_clear.tooltip.schema import chain_fields, ref_cone_fields
+from nest_clear import calibration_chain
 from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, station_ref_config
 from nest_clear.baseline.tip_display import TipDisplay, TipDisplayConfig, active_hold
 from nest_clear.baseline.tip_display_image import held_marker
@@ -319,6 +319,7 @@ def baseline_mapping(baseline: ToolTipBaseline) -> dict[str, Any]:
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
         **ref_cone_fields(baseline),
+        **chain_fields(baseline),
         "views": views,
     }
 
@@ -339,12 +340,10 @@ def baseline_cone_uv(cone_frames):
     return points if set(points) == {"front", "side"} else None
 
 
-def persist_baseline(baseline, tool, directory, calibration_path, camera_settings=None):
+def persist_baseline(baseline, tool, directory, camera_settings=None):
     """Save through the manual baseline path, including stale-offset clearing."""
     path = directory / f"tool{tool}_baseline.yaml"
-    offsets_path = calibration_path.parent / "tool_offset.yaml"
-    if not offsets_path.exists() and (directory / "tool_offset.yaml").exists():
-        offsets_path = directory / "tool_offset.yaml"
+    offsets_path = directory / "tool_offset.yaml"
     old = path.read_bytes() if path.exists() else None
     mapping = baseline_mapping(baseline)
     if camera_settings is not None:
@@ -413,22 +412,13 @@ def summary(path: str | Path, stale: bool = False, detection=None) -> dict[str, 
 def existing_baselines(config: Any, calibration_path: str | Path) -> dict[str, dict[str, Any]]:
     """汇总两把工具的现有基准、tool_offset 时效与 tools.yaml 补偿。"""
     cal_dir = Path(config.tool_calibration.directory)
-    offsets_path = Path(calibration_path).parent / "tool_offset.yaml"
-    if not offsets_path.exists() and (cal_dir / "tool_offset.yaml").exists():
-        offsets_path = cal_dir / "tool_offset.yaml"
-    try:
-        offsets = _read(offsets_path)
-    except Exception:
-        offsets = {}
-    try:
-        tools_data = load_tools(cal_dir / "tools.yaml")["tools"]
-    except Exception:
-        tools_data = {}
+    states = calibration_chain.inspect(config, calibration_path)
     result: dict[str, dict[str, Any]] = {}
     for n in (1, 2):
         key = f"tool{n}"
-        entry = offsets.get(key) if isinstance(offsets.get(key), dict) else {}
-        item = summary(cal_dir / f"{key}_baseline.yaml", bool(entry.get("baseline_stale")),
+        state = states[n]
+        entry = state.offset_result or {}
+        item = summary(cal_dir / f"{key}_baseline.yaml", bool(state.baseline_reason),
                        getattr(config.tool_calibration, 'detection', {}))
         try:
             from nest_clear.devices.tooltip_camera_store import baseline_differences
@@ -437,11 +427,11 @@ def existing_baselines(config: Any, calibration_path: str | Path) -> dict[str, d
         except Exception:
             item['camera_differences'] = []
         item["tool_offset_time"] = entry.get("time")
-        item["tool_offset_missing"] = not bool(entry)
+        item["tool_offset_missing"] = not bool(state.offset_lineage)
+        item["upstream_reason"] = state.camera_reason or state.tools_reason or state.offset_reason
         item["offset_newer"] = _is_newer(entry.get("time"), item.get("time"))
-        tool_entry = tools_data.get(key) if isinstance(tools_data.get(key), dict) else {}
-        if "offset_xyz" in tool_entry:
-            item["offset_xyz"] = list(tool_entry["offset_xyz"])
+        if state.offset_xyz is not None:
+            item["offset_xyz"] = list(state.offset_xyz)
         result[key] = item
     return result
 
@@ -551,12 +541,12 @@ class BaselineSession:
         return existing_baselines(self.config, self.calibration_path)
 
     def _selection_notice(self, tool: int, existing: dict[str, dict[str, Any]]) -> str:
-        """选工具时检查 tool_offset 是否缺失或较新，仅作提示不阻止。"""
+        """显示所选工具的上游门禁和测量时间。"""
         info = existing.get(f"tool{tool}") or {}
-        if info.get("tool_offset_missing"):
-            return f"提示：工具{tool} 尚无工具偏移标定结果（不阻止建基准）"
+        if info.get("upstream_reason"):
+            return f"工具{tool}：{info['upstream_reason']}"
         if info.get("offset_newer"):
-            return f"提示：工具{tool} 的工具偏移标定结果比现有对刀基准新（不阻止建基准）"
+            return f"提示：工具{tool} 的工具偏移标定结果比现有对刀基准新"
         return ""
 
     def publish(self, **extra: Any) -> None:
@@ -1105,7 +1095,8 @@ class BaselineSession:
         if not c or not c.get("p0") or not c.get("passed"):
             raise ValueError("没有可保存的基准")
         directory = Path(self.config.tool_calibration.directory)
-        offset = load_tools(directory / "tools.yaml")["tools"][f"tool{self.tool}"]["offset_xyz"]
+        offset, lineage, chain = calibration_chain.prepare_baseline(
+            self.config, self.calibration_path, self.tool, c["p0"])
         views = []
         override_notes = []
         for name, label in (("front", "正面"), ("side", "侧面")):
@@ -1160,17 +1151,19 @@ class BaselineSession:
             focus_criteria=criteria,
             ref_cone_uv=baseline_cone_uv(c.get("ref_cone_frames", {})),
             ref_cone_frames=c.get("ref_cone_frames") or None,
+            tool_offset_lineage_id=lineage, baseline_chain_id=chain,
         )
         camera_settings = ({name: camera.settings_snapshot() for name, camera in self.cameras.cameras.items()}
                            if hasattr(self.cameras, 'cameras') else None)
-        path, offsets_path = persist_baseline(baseline, self.tool, directory, self.calibration_path, camera_settings)
+        path, _ = persist_baseline(baseline, self.tool, directory, camera_settings)
+        from nest_clear.flow.pick_accuracy import refresh_existing as refresh_pickacc
+        refresh_pickacc(self)
         self.saved_path = str(path)
         self.events.emit("baseline_saved", tool=self.tool, path=str(path), p0=c["p0"], offset_xyz=list(offset),
                          detector=baseline.detector, **ref_cone_fields(baseline))
         try:
             from nest_clear.flow.tool_offset import _existing
-            digest = hashlib.sha256(self.calibration_path.read_bytes()).hexdigest()
-            self.events.emit("tooloffset_state", existing=_existing(self, offsets_path, digest))
+            self.events.emit("tooloffset_state", existing=_existing(self))
         except Exception as exc:
             self.events.emit("baseline_error", reason=f"刷新工具偏移状态失败：{exc}")
         self.phase = "saved"

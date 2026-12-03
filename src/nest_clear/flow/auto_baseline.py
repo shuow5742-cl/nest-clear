@@ -30,7 +30,8 @@ from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.factory import detector_identity
 from nest_clear.tooltip.jacobian_quality import check_station_jacobians
 from nest_clear.tooltip.schema import ref_cone_fields
-from nest_clear.tooltip.store import load_baseline, load_tools
+from nest_clear.tooltip.store import load_baseline
+from nest_clear import calibration_chain
 from .calibration import change_mode, view_settings
 from .modes import Mode
 from .sampling import DeviceSampling
@@ -297,8 +298,9 @@ class AutoBaseline(DeviceSampling):
     def fail(self, exc, *, preserve=False, blocked_manual=False):
         business = isinstance(exc, AutoBaselineFailed)
         code = 131 if business else 999
-        reason = str(exc) if business else f'自动建立程序异常：{exc}，请检查设备连接和主程序日志后重试'
-        details = diagnostic(reason, code='AUTO-BASELINE' if business else 'AUTO-BASELINE-ERROR',
+        reason = str(exc) if business or isinstance(exc, GuardError) else f'自动建立程序异常：{exc}，请检查设备连接和主程序日志后重试'
+        details = diagnostic(exc if isinstance(exc, GuardError) else reason,
+                             code='AUTO-BASELINE' if business else 'AUTO-BASELINE-ERROR',
                              where=self.name, hint='查看对刀基准页和自动建立记录。')
         self._blackboard.write('error', reason, self.name)
         self._blackboard.write('reply_diagnostic', details, self.name)
@@ -479,7 +481,7 @@ class AutoBaseline(DeviceSampling):
         tool = session.tool
         directory = Path(cfg.tool_calibration.directory)
         calibration = Path(self.ctx.calibration_path or cfg.vision.calibration)
-        offset = load_tools(directory / 'tools.yaml')['tools'][f'tool{tool}']['offset_xyz']
+        offset, lineage, chain = calibration_chain.prepare_baseline(cfg, calibration, tool, search.best.xyz)
         ratios = search.ratios(search.best)
         pending = not search.jacobian
         cone_frames = {}
@@ -508,10 +510,13 @@ class AutoBaseline(DeviceSampling):
                                    detector={n: detector_identity(cfg.tool_calibration.detection[n])
                                                                          for n in VIEWS},
                                    baseline_rule='auto_focus_intersection_v1', focus_criteria=asdict(session.cfg),
-                                   ref_cone_uv=baseline_cone_uv(cone_frames), ref_cone_frames=cone_frames or None)
+                                   ref_cone_uv=baseline_cone_uv(cone_frames), ref_cone_frames=cone_frames or None,
+                                   tool_offset_lineage_id=lineage, baseline_chain_id=chain)
         cone_fields = ref_cone_fields(baseline)
         session.confirmation.update(cone_fields)
-        path, _ = persist_baseline(baseline, tool, directory, calibration, getattr(images, 'camera_settings', None))
+        path, _ = persist_baseline(baseline, tool, directory, getattr(images, 'camera_settings', None))
+        from .pick_accuracy import refresh_existing as refresh_pickacc
+        refresh_pickacc(self.ctx)
         session.saved_path = str(path)
         session.result('saved')
         self.ctx.events.emit('baseline_saved', tool=tool, path=str(path), p0=baseline.p0, offset_xyz=list(offset),

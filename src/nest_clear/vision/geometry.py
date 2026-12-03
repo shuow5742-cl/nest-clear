@@ -33,7 +33,7 @@ class Calibration:
         object.__setattr__(self, "plane_normal", normal / np.linalg.norm(normal))
 
 
-def load_calibration(path: str | Path) -> Calibration:
+def load_calibration(path: str | Path, *, warn_placeholder: bool = True) -> Calibration:
     """加载并验证标定数据，拒绝形状或旋转矩阵错误。"""
     try:
         with open(path, encoding="utf-8") as file:
@@ -51,7 +51,7 @@ def load_calibration(path: str | Path) -> Calibration:
         result = Calibration(k, d, r, t, z, placeholder, data.get("plane_point"), data.get("plane_normal"))
     except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
         raise GuardError("CALIBRATION-INVALID", f"标定文件无效：{exc}", str(path), "检查内参、畸变、外参及工作平面。") from exc
-    if placeholder:
+    if placeholder and warn_placeholder:
         logger.warning("相机标定为占位值，未标定：%s", path)
     return result
 

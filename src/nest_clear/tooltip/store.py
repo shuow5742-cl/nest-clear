@@ -25,7 +25,7 @@ def _read(path: Path) -> object:
     try:
         with path.open(encoding="utf-8") as stream:
             return yaml.load(stream, Loader=schema._Loader)
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise _error(f"读取 {path} 失败：{exc}") from exc
 
 
@@ -64,17 +64,18 @@ def load_tools(path: str | Path) -> dict:
 
 
 def current_tools_offsets(config) -> tuple[tuple[float, float, float], ...]:
-    """读取实时对刀偏移，文件缺失、无效或该工具未标定时沿用配置。"""
-    offsets = tuple(tuple(float(v) for v in xyz) for xyz in config.tools)
+    """生产和菲林只使用经过校验的实时偏移文件。"""
     try:
-        stored = load_tools(Path(config.tool_calibration.directory) / 'tools.yaml')['tools']
-    except (GuardError, ValueError):
-        return offsets
-    return tuple(
-        tuple(float(v) for v in item['offset_xyz'])
-        if item['source'] != '占位，未标定' or fallback == (0., 0., 0.) else fallback
-        for item, fallback in zip((stored['tool1'], stored['tool2']), offsets)
-    )
+        tools = load_tools(Path(config.tool_calibration.directory) / 'tools.yaml')['tools']
+    except OverflowError as exc:
+        raise _error('tools.yaml 中的工具偏移超出数值范围') from exc
+    offsets = []
+    for key in ('tool1', 'tool2'):
+        item = tools[key]
+        if item['source'] == '占位，未标定':
+            raise _error(f'tools.yaml：{key} 当前偏移为占位，需重做工具偏移标定')
+        offsets.append(tuple(float(value) for value in item['offset_xyz']))
+    return tuple(offsets)
 
 
 def _write(
@@ -158,6 +159,7 @@ def save_baseline(
         **({"baseline_rule": baseline.baseline_rule} if baseline.baseline_rule else {}),
         **({"focus_criteria": dict(baseline.focus_criteria)} if baseline.focus_criteria else {}),
         **schema.ref_cone_fields(baseline),
+        **schema.chain_fields(baseline),
         "views": [
             {
                 "name": view.name,

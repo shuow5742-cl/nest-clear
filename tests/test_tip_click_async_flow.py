@@ -10,6 +10,7 @@ from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker.clock import BTClock
 from autoweaver.worker import AsyncRequestWorker
 
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
 from nest_clear.flow.context import RequestTracker
@@ -97,10 +98,13 @@ def test_delayed_click_does_not_block_ticks_or_heartbeat(tmp_path, monkeypatch, 
     monkeypatch.setattr(flow.DetectTips, 'perform', request_click)
     views = [ViewCalib('front', (0, 0), ((74, 0, 0), (0, 0, 74)), width_px=20.),
              ViewCalib('side', (0, 0), ((0, 74, 0), (0, 0, 74)))]
-    save_baseline(ToolTipBaseline('tool1', (0, 0, 0), views), tmp_path / 'tool1_baseline.yaml', tool=1, source='test')
+    save_baseline(with_chain(ToolTipBaseline('tool1', (0, 0, 0), views), 1), tmp_path / 'tool1_baseline.yaml', tool=1, source='test')
     cfg = load_config('config/nest_clear.yaml')
     for settings in cfg.tool_calibration.detection.values(): settings['method'] = 'silhouette'
+    camera_path = write_camera(tmp_path / 'camera.yaml')
+    seed_offset(tmp_path, camera_path, 1, cfg.tools[0])
     cfg = replace(cfg, record_directory=str(tmp_path / 'runs'),
+                  vision=replace(cfg.vision, calibration=str(camera_path)),
                   tool_calibration=replace(cfg.tool_calibration, enabled=True, directory=str(tmp_path), unreliable_action='click', click_timeout_s=10))
     events = EventRecorder(tmp_path / 'runs', 'main')
     board, plc = WorldBoard(), MemoryPLC()

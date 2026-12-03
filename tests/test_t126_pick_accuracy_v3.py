@@ -18,7 +18,7 @@ from nest_clear.tooloffset.detection import detect
 from nest_clear.vision.fine import FineResult
 from nest_clear.vision.geometry import Calibration
 from test_hair_integration import Board, Events
-from test_tooloffset_flow import Camera, PLC, rig
+from test_tooloffset_flow import Camera, PLC, pick_accuracy_rig as rig
 
 
 CAL = Calibration(np.array([[2000., 0, 2000], [0, 2000., 1500], [0, 0, 1]]),
@@ -225,19 +225,27 @@ def test_plc_v3_one_click_reads_stable_xyz_and_saves(rig):
 @pytest.mark.parametrize('film_mode', [False, True])
 @pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('legacy', [False, True])
-def test_production_z_switch_and_legacy_fallback(tmp_path, enabled, film_mode, legacy):
+def test_production_z_switch_and_legacy_selection(tmp_path, enabled, film_mode, legacy):
+    from calibration_fixtures import references, seed_chain, seed_pick, write_camera
+    from nest_clear.guard import GuardError
+
+    cam_path = write_camera(tmp_path / 'camera.yaml')
+    ids = references(cam_path, 1)
     path = tmp_path / 'pick_compensation.yaml'
     legacy_z = -7.3
     if legacy:
         save(path, 1, {'type': 'constant', 'constant_xy': [.02, -.01], 'z_type': 'constant',
-                       'z_mm': legacy_z, 'z_ref': .45})
+                       'z_mm': legacy_z, 'z_ref': .45, **ids})
     save(path, 1, {'type': 'constant', 'constant_xy': [.02, -.01], 'sheet': 'v3',
-                   'z_type': 'plane', 'z_plane': {'a': .03, 'b': .01, 'c': -9.}, 'z_ref': .45})
+                   'z_type': 'plane', 'z_plane': {'a': .03, 'b': .01, 'c': -9.}, 'z_ref': .45, **ids})
     cfg = load_config('config/nest_clear.yaml')
     cfg = replace(cfg, record_directory=str(tmp_path), travel=((-100., 100.),) * 3,
                   tools=((1., 2., .5), (4., 5., -.4)),
                   pick_accuracy={**cfg.pick_accuracy, 'use_for_pick_z': enabled},
                   tool_calibration=replace(cfg.tool_calibration, directory=str(tmp_path)))
+    cfg = replace(cfg, vision=replace(cfg.vision, calibration=str(cam_path)))
+    seed_chain(tmp_path, cam_path, cfg.tools, pick=False)
+    seed_pick(tmp_path, cam_path, 2, cfg.tools[1], z=-6.)
     write_mode(tmp_path, film_mode)
     cal = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 10.)
     events = Events()
@@ -245,6 +253,10 @@ def test_production_z_switch_and_legacy_fallback(tmp_path, enabled, film_mode, l
     bb = Board(work_cycle=None, request_func=1, task_id=1)
     req = WorkRequest(ctx)
     req._blackboard = bb
+    if not enabled and not legacy:
+        with pytest.raises(GuardError, match='工具1.*下针 Z 标定'):
+            req.perform()
+        return
     req.perform()
     cycle = bb.read('work_cycle')
     xyz = (5., 2., 0.)
@@ -254,11 +266,8 @@ def test_production_z_switch_and_legacy_fallback(tmp_path, enabled, film_mode, l
     assert reply.tool1_xyz[:2] == pytest.approx((6.02, 3.99))
     if enabled:
         expected = .03*5 + .01*2 - 9. + (.5 - .45)
-    elif legacy:
-        expected = legacy_z + (.5 - .45)
     else:
-        expected = cfg.pick_depth_z + .5
+        expected = legacy_z + (.5 - .45)
     assert reply.tool1_xyz[2].hex() == (expected - .5 + .5).hex()
-    fallback = cfg.pick_depth_z + cfg.tools[1][2]
-    assert reply.tool2_xyz[2].hex() == (fallback - cfg.tools[1][2] + cfg.tools[1][2]).hex()
-    assert any(name == 'warning' and row.get('tool') == 2 for name, row in events.rows)
+    expected2 = -6. + cfg.tools[1][2]
+    assert reply.tool2_xyz[2].hex() == (expected2 - cfg.tools[1][2] + cfg.tools[1][2]).hex()

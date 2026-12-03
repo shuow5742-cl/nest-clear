@@ -17,6 +17,9 @@ from nest_clear.vision.geometry import Calibration
 from test_flow_recovery_no_tcp import MemoryPLC, MemoryCamera, EmptyVision
 
 
+pytestmark = pytest.mark.usefixtures('calibrated_default_chain')
+
+
 def run_arrival_flow(tmp_path, values, timeout, warning, stable, film_mode):
     class PLC(MemoryPLC):
         def read(self, key): return 0
@@ -111,6 +114,10 @@ def test_actual_pose_drives_pick_coordinates(tmp_path):
                      travel=((-100., 100.),) * 3,
                      tool_calibration=replace(config.tool_calibration, directory=str(tmp_path)))
     cal = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
+    from calibration_fixtures import seed_chain, write_camera
+    camera = write_camera(tmp_path / 'camera.yaml', cal)
+    seed_chain(tmp_path, camera, config.tools)
+    config = replace(config, vision=replace(config.vision, calibration=str(camera)))
     def pick(x):
         ctx = FlowContext(None, config, [(0, 0, 0)], RequestTracker(0), Events(), cal)
         bb = Board(work_cycle=None, request_func=1, task_id=1)
@@ -147,7 +154,7 @@ def test_warning_does_not_overwrite_status(tmp_path):
     assert item['category'] == '算法' and item['color'] == 'yellow'
 
 
-def test_invalid_actual_still_fails(tmp_path):
+def test_invalid_actual_still_fails(tmp_path, calibrated_default_chain):
     class PLC(MemoryPLC):
         def execute(self, payload):
             if payload['operation'] == 'actual': return (float('nan'), 0., 0.)

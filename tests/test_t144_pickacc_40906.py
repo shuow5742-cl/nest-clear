@@ -12,7 +12,7 @@ from nest_clear.pickaccuracy.store import evaluate_z, read
 from nest_clear.tooloffset.commands import send
 from nest_clear.ui.model import pickacc_z_banner_text
 from nest_clear.workers.plc import PlcWorker
-from test_tooloffset_flow import rig  # noqa: F401
+from test_tooloffset_flow import pick_accuracy_rig as rig
 
 
 class MemoryRegisters:
@@ -196,8 +196,9 @@ def test_failure_reply_preserves_both_echoes(registers, rig, monkeypatch, failur
 
 
 def test_banner_is_neutral_and_hidden_during_pick_calibration():
-    accuracy = {'existing': {'tool1': {}, 'tool2': {'legacy_z_calibrated': True}}}
-    assert pickacc_z_banner_text('空闲', accuracy) == '提示：工具1 尚无挑取精度标定的下针 Z，主流程暂用 pick_depth_z'
+    reason = '未做有效的挑取精度下针 Z 标定，请做挑取精度标定'
+    accuracy = {'existing': {'tool1': {'chain_reason': reason}}}
+    assert pickacc_z_banner_text('空闲', accuracy) == f'工具1：{reason}'
     assert pickacc_z_banner_text('挑取精度标定中', accuracy) == ''
     assert pickacc_z_banner_text('挑毛中', {'existing': {'tool1': {'z_calibrated': True, 'legacy_z_calibrated': False}},
                                           'use_for_pick_z': True}) == ''

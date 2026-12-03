@@ -6,7 +6,7 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
-from nest_clear.display import format_number, pick_z_fallback_notice
+from nest_clear.display import format_number
 from nest_clear.flow.modes import Mode
 from nest_clear.paths import tooltip_preview_file
 from nest_clear.baseline.focus_rules import (
@@ -281,29 +281,12 @@ def pickacc_z_summary_text(data):
     return f'该点 Z：{current_z}　|　当前极差：{jitter_text}　|　已测 Z：{list_text}\n下针 Z 模式：{mode_text}'
 
 
-def pickacc_z_missing_tools(existing, *, use_for_pick_z=False):
-    """返回当前模式缺少可用下针 Z 的工具。"""
-    if not isinstance(existing, dict) or not existing:
-        return []
-    missing = []
-    for tool in (1, 2):
-        old = existing.get(f'tool{tool}')
-        if not isinstance(old, dict):
-            continue
-        calibrated = old.get('z_calibrated') or old.get('z_type') in ('constant', 'table', 'plane')
-        legacy = old.get('legacy_z_calibrated', calibrated)
-        if not (legacy or (use_for_pick_z and calibrated)):
-            missing.append(tool)
-    return missing
-
-
 def pickacc_z_banner_text(mode, accuracy):
     if mode == Mode.PICK_ACCURACY.value:
         return ''
     existing = accuracy.get('existing') or {}
-    missing = pickacc_z_missing_tools(existing, use_for_pick_z=accuracy.get('use_for_pick_z', False))
-    return '；'.join(pick_z_fallback_notice(tool, calibrated=existing[f'tool{tool}'].get('z_calibrated'))
-                    for tool in missing)
+    return '；'.join(f'工具{tool}：{reason}' for tool in (1, 2)
+                    if '下针 Z' in (reason := (existing.get(f'tool{tool}') or {}).get('chain_reason') or ''))
 
 
 def pickacc_stage(value):

@@ -13,6 +13,8 @@ import yaml
 from nest_clear.baseline.session import BaselineSession, DEFAULTS
 from nest_clear.tooltip.click import ClickResult
 from nest_clear.workers.calib_camera import CaptureImages
+from calibration_fixtures import references, seed_offset, write_camera
+from nest_clear.config import CalibrationChainConfig
 from nest_clear.tooltip.store import initialize_tools, save_tools, load_baseline
 
 
@@ -69,11 +71,15 @@ def wait(predicate, timeout=6):
 @pytest.fixture
 def rig(tmp_path):
     cal = tmp_path / 'cal'; cal.mkdir(); initialize_tools(cal/'tools.yaml'); save_tools(cal/'tools.yaml',1,[1,2,3],source='test')
-    calibration = cal/'camera.yaml'; calibration.write_text('camera: test\n')
-    (cal/'tool_offset.yaml').write_text(yaml.safe_dump({'tool1':{'offset_xy_mm':[1,2], 'baseline_stale':True},'tool2':{'offset_xy_mm':[4,5], 'baseline_stale':True}}))
+    calibration = write_camera(cal/'camera.yaml')
+    seed_offset(cal, calibration, 1, (1,2,3))
+    offsets = yaml.safe_load((cal/'tool_offset.yaml').read_text())
+    offsets['tool1']['baseline_stale'] = True
+    offsets['tool2'] = {'offset_xy_mm':[4,5], 'baseline_stale':True}
+    (cal/'tool_offset.yaml').write_text(yaml.safe_dump(offsets))
     detection = {v: {'method':'silhouette', 'direction':[0,1], 'threshold':127, 'min_area':5} for v in ('front','side')}
     cfg = SimpleNamespace(tool_calibration=SimpleNamespace(directory=str(cal), detection=detection, click_timeout_s=2, frame_std_max_px=.3),
-                          tool_offset={'settle_samples':3,'settle_window_s':.03,'jitter_tol_mm':.02}, tools=((1,2,3),(0,0,0)))
+                          tool_offset={'settle_samples':3,'settle_window_s':.03,'jitter_tol_mm':.02}, tools=((1,2,3),(0,0,0)), calibration_chain=CalibrationChainConfig())
     cameras, plc, events = Cameras(), Plc(), Events(tmp_path)
     points = iter(())
     def click(image, point, title): return ClickResult(tuple(point), 'manual', 8., 1.)
@@ -245,13 +251,17 @@ def test_existing_baselines_notice_and_calibration_paths(tmp_path):
     initialize_tools(cal / 'tools.yaml')
     save_tools(cal / 'tools.yaml', 1, [1.5, -0.5, 2.0], source='test')
     cam_yaml = cal / 'camera.yaml'
-    cam_yaml.write_text('camera: test\n')
+    write_camera(cam_yaml)
+    ids = references(cam_yaml, 1)
     (cal / 'tool_offset.yaml').write_text(
-        yaml.safe_dump({'tool1': {'offset_xy_mm': [1.5, -0.5], 'time': '2026-11-21T02:00:00+08:00', 'baseline_stale': False}})
+        yaml.safe_dump({'tool1': {'offset_xy_mm': [1.5, -0.5], 'time': '2026-11-21T02:00:00+08:00', 'baseline_stale': False,
+                                   'lineage_id': ids['tool_offset_lineage_id'],
+                                   'camera_calibration_sha256': ids['camera_calibration_sha256']}})
     )
     (cal / 'tool1_baseline.yaml').write_text(
         yaml.safe_dump({
             'version': 1, 'tool_name': 'tool1', 'p0': [1, 2, 3], 'offset_xyz': [1.5, -0.5, 2.0],
+            'tool_offset_lineage_id': ids['tool_offset_lineage_id'], 'baseline_chain_id': ids['baseline_chain_id'],
             'timestamp': '2026-11-21T01:00:00+08:00', 'jacobian_pending': True,
             'views': [{'name': 'front', 'target_uv': [320, 240], 'jacobian': None},
                       {'name': 'side', 'target_uv': [320, 240], 'jacobian': None}],
@@ -267,7 +277,7 @@ def test_existing_baselines_notice_and_calibration_paths(tmp_path):
     assert info['tool2']['missing'] is True
     fake = object.__new__(BaselineSession)
     assert '工具偏移标定结果比现有对刀基准新' in fake._selection_notice(1, info)
-    assert '尚无工具偏移标定结果' in fake._selection_notice(2, info)
+    assert '需重做工具偏移标定' in fake._selection_notice(2, info)
 
 
 def test_disconnected_camera_releases_and_allows_retry(rig, monkeypatch):

@@ -13,6 +13,7 @@ import pytest
 import yaml
 from autoweaver.motion_policy.nodes.node import Status
 
+from calibration_fixtures import seed_offset, with_chain, write_camera
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import AutoSearch, Sample
 from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
@@ -103,7 +104,9 @@ def _make_rig(tmp_path):
     save_tools(tmp_path / "tools.yaml", 2, (4.0, 5.0, 6.0), source="test")
     events = Events(tmp_path)
     ctx = SimpleNamespace(config=config, events=events, calibration_path=tmp_path / "camera.yaml")
-    (tmp_path / "camera.yaml").write_text("camera: test\n", encoding="utf-8")
+    write_camera(ctx.calibration_path)
+    for tool in (1, 2):
+        seed_offset(tmp_path, ctx.calibration_path, tool, config.tools[tool - 1])
     return ctx, tmp_path
 
 
@@ -182,7 +185,7 @@ def _run_change_session(
             for v in ("front", "side")
         } if with_ref_cone else None,
     )
-    save_baseline(baseline, root / "tool1_baseline.yaml", tool=1, source="test")
+    save_baseline(with_chain(baseline, 1), root / "tool1_baseline.yaml", tool=1, source="test")
 
     # 换针后启动对刀：相机相对机架像面平移 camera_shift（针尖与标定尖同移）。
     actual = P0
@@ -298,7 +301,8 @@ def test_manual_baseline_saves_ref_cone_uv(tmp_path):
     initialize_tools(cal / "tools.yaml")
     save_tools(cal / "tools.yaml", 1, [1.0, 2.0, 3.0], source="test")
     calibration = cal / "camera.yaml"
-    calibration.write_text("camera: test\n", encoding="utf-8")
+    write_camera(calibration)
+    seed_offset(cal, calibration, 1, (1.0, 2.0, 3.0))
     detection = {v: {"method": "silhouette", "direction": [0, 1], "threshold": 127, "min_area": 5} for v in ("front", "side")}
     cfg = SimpleNamespace(
         tool_calibration=SimpleNamespace(directory=str(cal), detection=detection, click_timeout_s=2, frame_std_max_px=0.3),

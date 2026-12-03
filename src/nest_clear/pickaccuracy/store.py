@@ -7,6 +7,8 @@ import yaml
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import QhullError
 
+from nest_clear.guard import GuardError
+
 
 def evaluate(result, xy):
     """凸包内分段线性插值，凸包外使用最近节点。"""
@@ -105,25 +107,21 @@ def evaluate_z(result, xy):
     raise ValueError('未知挑取下针 Z 类型')
 
 
-def resolve_pick_z(result, xy, default_pick_depth_z, current_offset_z):
-    """解析生产/菲林模式下发给 PLC 的模组挑取 Z，返回 (pick_z, is_calibrated)。
-
-    符号推导（同 calculate_pick_coords 与 tooltip/core.py）：
-    - calculate_pick_coords 约定 pick_z = pick_depth_z + offset[2]；
-    - 换针后若新针更长，对准基准需要模组上移（+Z），tools.yaml 的 offset_xyz[2] 增大 (+Δz)，
-      生产挑取的模组 Z 也相应增大 (+Δz) 才不会戳底；
-    - 挑取精度标定记录的 z_calib 是在当时工具（tools.yaml 中记录为 z_ref）下实测的模组 Z，
-      已包含 z_ref；换针后 offset_xyz[2] 变为 current_offset_z，变化量为 (current_offset_z - z_ref)，
-      因此下针模组 Z = z_calib(xy) + (current_offset_z - z_ref)；
-    - 若未标定下针 Z，回退到 default_pick_depth_z + current_offset_z，并返回 False。
-    """
-    z_calib = evaluate_z(result, xy)
-    if z_calib is None:
-        return float(default_pick_depth_z) + float(current_offset_z), False
-    z_ref = result.get('z_ref', 0.0) if 'z_ref' in result else 0.0
-    if isinstance(z_ref, bool) or not isinstance(z_ref, (int, float)) or not math.isfinite(z_ref):
-        raise ValueError('挑取下针 Z 结果缺少有效的 z_ref')
-    return float(z_calib) + (float(current_offset_z) - float(z_ref)), True
+def resolve_pick_z(result, xy, current_offset_z):
+    """下针目标 = 标定时的模组 Z + 换针后的 Z 偏移变化量。"""
+    try:
+        z_calib = evaluate_z(result, xy)
+        if z_calib is None:
+            raise ValueError('未做有效的挑取精度下针 Z 标定')
+        z_ref = result.get('z_ref')
+        if type(z_ref) not in (int, float) or not math.isfinite(z_ref):
+            raise ValueError('挑取下针 Z 结果缺少有效的 z_ref')
+        value = float(z_calib) + (float(current_offset_z) - float(z_ref))
+        if not math.isfinite(value):
+            raise ValueError('挑取下针 Z 结果超出数值范围')
+        return value
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise GuardError('PICK-Z-CALIBRATION', str(exc), '挑取下针 Z', '请做挑取精度标定。') from exc
 
 
 def read(path):
@@ -148,11 +146,13 @@ def save(path, tool, result):
     data = read(path)
     key = f'tool{tool}'
     if uses_v3_z(result):
-        # 覆盖产物时保留旧 Z，供开关关闭或新结果缺少下针 Z 时回退。
-        legacy = pick_z_entry(data.get(key))
-        if has_calibrated_z(legacy):
+        from nest_clear.calibration_chain import PICK_REFERENCES
+        old = data.get(key)
+        legacy = pick_z_entry(old)
+        # 旧 Z 只随同一标定链保存，避免重标后把过期 Z 贴上新的谱系。
+        if has_calibrated_z(legacy) and all(legacy.get(k) == result.get(k) for k in PICK_REFERENCES):
             result = dict(result, legacy_pick_z={
-                k: legacy[k] for k in ('z_type', 'z_mm', 'z_nodes', 'z_ref') if k in legacy
+                k: legacy[k] for k in ('z_type', 'z_mm', 'z_nodes', 'z_ref', *PICK_REFERENCES) if k in legacy
             })
     data[key] = result
     from nest_clear.tooloffset.store import save_mapping

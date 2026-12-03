@@ -31,6 +31,7 @@ from nest_clear.tooloffset.cone_depth import (
 )
 from nest_clear.tooloffset.cone_depth_plot import render_cone_depth_plot
 from nest_clear.tooloffset.store import save_confirmed
+from nest_clear import calibration_chain
 from .calibration import change_mode, view_settings
 from .sampling import DeviceSampling
 from .modes import Mode
@@ -151,26 +152,16 @@ def finish(ctx, bb, outcome, reason=None):
     ctx.events.abort_tooloffset = None
 
 
-def _existing(ctx, path, digest):
-    """读取现有两把工具偏移标定结果及标定失效标记。"""
-    try:
-        data = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError, yaml.YAMLError):
-        data = {}
-    existing = {}
-    for i in (1, 2):
-        key = f'tool{i}'
-        result = data.get(key)
-        if not isinstance(result, dict):
-            result = {}
-        existing[key] = {
-            **result,
-            'calibration_changed': bool(result and result.get('camera_calibration_sha256') != digest),
-            'current_tools_xy': list(ctx.config.tools[i - 1][:2]),
-        }
-    return existing
+def _existing(ctx, states=None):
+    """汇总现有两把工具偏移与标定链状态。"""
+    states = states or calibration_chain.inspect(ctx.config, getattr(ctx, 'calibration_path', None))
+    return {
+        f'tool{tool}': {**(state.offset_result or {}),
+                      'chain_reason': state.camera_reason or state.tools_reason or state.offset_reason,
+                      'baseline_stale': bool(state.baseline_reason),
+                      'current_tools_xy': list((state.offset_xyz or ctx.config.tools[tool - 1])[:2])}
+        for tool, state in states.items()
+    }
 
 
 def _failure_fields(reason, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
@@ -203,7 +194,7 @@ class ToolOffset(DeviceSampling):
             'command_seq': reader(self.ctx).last_seq,
         }
         if s:
-            fields['existing'] = _existing(self.ctx, s['path'], s['hash'])
+            fields['existing'] = _existing(self.ctx)
             fields['abort_requested'] = bool(s.get('abort_requested'))
             fields['cone_depth_mode'] = bool(s.get('cone_depth_mode'))
             if s.get('cone_depth_mode'):
@@ -500,7 +491,8 @@ class ToolOffset(DeviceSampling):
                         raise GuardError('CALIBRATION-MISSING', '相机标定文件不存在', '工具偏移标定', '请先完成主相机标定。')
                     if getattr(ctx.calibration, 'placeholder', False) and not ctx.config.vision.allow_placeholder_calibration:
                         raise GuardError('CALIBRATION-PLACEHOLDER', '相机标定为占位值，不能执行工具偏移标定', '工具偏移标定', '请先完成主相机标定。')
-                    s['hash'] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    s['hash'] = calibration_chain.camera_digest(path)
+                    calibration_chain.require_loaded_camera(ctx.events, s['hash'], '工具偏移标定')
                     change_mode(bb, ctx, Mode.TOOL_OFFSET, self.name)
                     ctx.events.abort_tooloffset = self.interrupt
                 self.tri_attempts = []
@@ -1703,7 +1695,13 @@ class ToolOffset(DeviceSampling):
             'saved_at': saved_at,
             'task_id': bb.read('task_id'),
         }
-        _, _, xyz = save_confirmed(s['path'], tools_path, tool, result_doc, task_id=bb.read('task_id'))
+        if calibration_chain.camera_digest(ctx.calibration_path or ctx.config.vision.calibration) != s['hash']:
+            raise GuardError('CALIBRATION-CHANGED', '相机标定已更新，请重新开始工具偏移标定',
+                             '工具偏移标定 130', '请重新执行工具偏移标定。')
+        _, tools_backup, xyz = save_confirmed(
+            s['path'], tools_path, tool, result_doc, task_id=bb.read('task_id'),
+            tool_change_tol_mm=ctx.config.calibration_chain.tool_change_tol_mm,
+        )
         tools = list(ctx.config.tools)
         tools[tool - 1] = xyz
         ctx.config = replace(ctx.config, tools=tuple(tools))
@@ -1711,8 +1709,13 @@ class ToolOffset(DeviceSampling):
             ctx.tools_updated(ctx.config.tools)
         refresh_pickacc_existing(ctx)
         refresh_baseline_existing(ctx)
-        ctx.events.emit('tooloffset_saved', **result_doc)
-        self.publish('done', f"工具 {tool} 偏移标定完成并已保存：修正后偏移 ({offset_xy[0]:+.4f}, {offset_xy[1]:+.4f}) mm")
+        if tools_backup is None:
+            difference = math.dist(offset_xy, xyz[:2])
+            message = f'工具位置未变化（差 {difference:.3f} mm），沿用现有标定'
+        else:
+            message = f"工具 {tool} 偏移标定完成并已保存：修正后偏移 ({offset_xy[0]:+.4f}, {offset_xy[1]:+.4f}) mm"
+        ctx.events.emit('tooloffset_saved', **result_doc, verification_only=tools_backup is None, message=message)
+        self.publish('done', message)
         status = self.set_reply(130)
         finish(ctx, bb, 'done')
         return status

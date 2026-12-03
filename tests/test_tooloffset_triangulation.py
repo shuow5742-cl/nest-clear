@@ -351,7 +351,8 @@ def run_90(tmp_path):
         initialize_tools(cal_dir / "tools.yaml")
         cam_path = cal_dir / "camera.yaml"
         if calibration_path is None:
-            cam_path.write_text("test", encoding="utf-8")
+            from calibration_fixtures import write_camera
+            write_camera(cam_path, cal)
         else:
             cam_path = calibration_path
         cfg = replace(

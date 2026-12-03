@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from calibration_fixtures import seed_offset, write_camera
 from nest_clear.config import load_config
 from nest_clear.flow.modes import Mode
 from nest_clear.main import Application
@@ -50,7 +51,8 @@ def paused_rig(tmp_path: Path):
     shutil.copytree(ROOT / "config/calibration/examples", cal)
     if not (cal / "tools.yaml").exists():
         initialize_tools(cal / "tools.yaml")
-    save_tools(cal / "tools.yaml", 1, [1.0, 2.0, 3.0], source="test")
+    camera_path = write_camera(cal / "camera.yaml")
+    seed_offset(cal, camera_path, 1, (1., 2., 3.))
     runs = tmp_path / "runs"
     runs.mkdir()
     _write_paused(runs, True)
@@ -173,7 +175,7 @@ def test_paused_baseline_full_session_and_command_ack(paused_rig) -> None:
     )
 
 
-@pytest.mark.parametrize("func,tool_id,expected_reply", [(20, 0, 999), (100, 2, 131)])
+@pytest.mark.parametrize("func,tool_id,expected_reply", [(20, 0, 999), (100, 2, 999)])
 def test_paused_ignores_new_plc_requests_even_during_baseline_until_resumed(
     paused_rig, func: int, tool_id: int, expected_reply: int
 ) -> None:

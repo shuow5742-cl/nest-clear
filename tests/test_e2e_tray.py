@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from calibration_fixtures import seed_chain, write_camera
 from nest_clear.config import Scan, load_config
 from nest_clear.main import Application
 from nest_clear.vision.detector import PixelTarget
@@ -53,6 +54,8 @@ def running(tmp_path: Path) -> Iterator[tuple[FakePLC, Application, SequenceDete
                            responsibility_zone=False),
             tool_calibration=replace(config.tool_calibration, enabled=False, directory=str(calibration_dir)),
         )
+        camera_path = write_camera(calibration_dir / 'camera.yaml')
+        seed_chain(calibration_dir, camera_path, config.tools, z=config.pick_depth_z)
         detector = SequenceDetector()
         app = Application(config, ROOT / "config/nest_clear.yaml", detector=detector)
         stopped = threading.Event()
@@ -178,6 +181,8 @@ def test_nonzero_baseline_ignored(tmp_path: Path, caplog: pytest.LogCaptureFixtu
             vision=replace(config.vision, calibration=str(calibration_dir / "camera.yaml"), camera_backend="mock", detector="stub", allow_placeholder_calibration=True),
             tool_calibration=replace(config.tool_calibration, enabled=False, directory=str(calibration_dir)),
         )
+        camera_path = write_camera(calibration_dir / 'camera.yaml')
+        seed_chain(calibration_dir, camera_path, config.tools, z=config.pick_depth_z)
         app = Application(config, ROOT / "config/nest_clear.yaml")
         try:
             assert plc.io.read("result_id") == 2

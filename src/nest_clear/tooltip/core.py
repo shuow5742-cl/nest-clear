@@ -104,6 +104,8 @@ class ToolTipBaseline:
     jacobian_quality: dict[str, Any] | None = None
     ref_cone_uv: dict[str, tuple[float, float]] | None = None
     ref_cone_frames: dict[str, Any] | None = None
+    tool_offset_lineage_id: str | None = None
+    baseline_chain_id: str | None = None
 
     def __post_init__(self) -> None:
         """校验并冻结基准数据，供求解与 YAML 共用。"""
@@ -140,6 +142,10 @@ class ToolTipBaseline:
             object.__setattr__(self, "ref_cone_uv", {
                 name: _tuple(uv, (2,), f"ref_cone_uv.{name}") for name, uv in self.ref_cone_uv.items()
             })
+        for name in ("tool_offset_lineage_id", "baseline_chain_id"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise _error(f"{name} must be a non-empty string", locals())
         if self.ref_cone_frames is not None and not isinstance(self.ref_cone_frames, Mapping):
             raise _error("ref_cone_frames must be a mapping", locals())
 

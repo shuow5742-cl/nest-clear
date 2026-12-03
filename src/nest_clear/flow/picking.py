@@ -13,6 +13,7 @@ from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.images import record_image_error
 from nest_clear.tooltip.store import current_tools_offsets
+from nest_clear import calibration_chain
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.hair_integration import draw_fine_view, render, render_fine
 from .context import FlowContext
@@ -150,8 +151,11 @@ class WorkRequest(Instant):
         """按新盘规则完整初始化 WorkCycle、菲林模式、补偿与下针 Z 检查。"""
         from pathlib import Path
         from nest_clear.film_mode import start_tray
-        from nest_clear.pickaccuracy.store import evaluate, has_calibrated_z, pick_z_entry, read, resolve_pick_z, uses_v3_z
+        from nest_clear.pickaccuracy.store import evaluate, read, resolve_pick_z
 
+        states = calibration_chain.require_tray(
+            self.ctx.events, self.ctx.config, getattr(self.ctx, "calibration_path", None), bb.read("task_id"),
+        )
         # 先获取新盘菲林模式，失败时不破坏原有状态。
         film_mode = start_tray(self.ctx.config.record_directory)
         if restarted:
@@ -181,7 +185,6 @@ class WorkRequest(Instant):
 
         calibration = self.ctx.calibration
         comp_path = Path(self.ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
-        warned_z: set[int] = set()
         cycle: WorkCycle | None = None
 
         def fine_coord(target: tuple[float, float, float], pose: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -193,20 +196,13 @@ class WorkRequest(Instant):
             guard_position(xyz, self.ctx.config.travel, "精定位拍照坐标")
             return xyz
 
-        def z_entry(entry: Any, tool: int | None = None) -> Any:
-            enabled = self.ctx.config.pick_accuracy.get('use_for_pick_z', False)
-            selected = pick_z_entry(entry, enabled)
-            if tool is not None and tool not in warned_z:
-                if not has_calibrated_z(selected):
-                    reason = f'工具{tool} 未做下针深度标定'
-                    logger.warning('%s，将回退使用配置 pick_depth_z=%.3f mm', reason, self.ctx.config.pick_depth_z)
-                elif enabled and not uses_v3_z(selected):
-                    reason = f'工具{tool} 缺少 V3 下针 Z 标定，沿用旧下针 Z 标定'
-                    logger.warning('%s', reason)
-                else:
-                    return selected
-                warned_z.add(tool)
-                self.ctx.events.emit('warning', reason=reason, tool=tool)
+        def z_entry(entry: Any, tool: int) -> Any:
+            selected = calibration_chain.selected_pick_z(
+                entry, states[tool].references, self.ctx.config.pick_accuracy.get('use_for_pick_z', False),
+            )
+            if selected is None:
+                raise GuardError("PICK-Z-CALIBRATION", f"工具{tool}缺少当前标定链的下针 Z 标定",
+                                 "挑取坐标守卫", "请做挑取精度标定。")
             return selected
 
         def pick_coords(target: tuple[float, float, float]) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -226,9 +222,9 @@ class WorkRequest(Instant):
             result = []
             for tool in (1, 2):
                 entry = z_entry(data.get(f'tool{tool}'), tool)
-                pick_z, calibrated = resolve_pick_z(entry, target[:2], self.ctx.config.pick_depth_z, offsets[tool - 1][2])
+                pick_z = resolve_pick_z(entry, target[:2], offsets[tool - 1][2])
                 # calculate_pick_coords 内部计算 z = pick_depth_z + offset[2]；
-                # 传入 base_z = pick_z - offset[2]，使最终下发 Z = z_calib(xy) + (offset_z_now - Z_ref)（未标定时为 pick_depth_z + offset_z_now）。
+                # 传入 base_z = pick_z - offset[2]，使最终下发 Z = z_calib(xy) + (offset_z_now - Z_ref)。
                 base_z = pick_z - offsets[tool - 1][2]
                 xyz = calculate_pick_coords(
                     target, offsets, base_z,
@@ -236,10 +232,10 @@ class WorkRequest(Instant):
                 )
                 result.append(xyz)
                 z_sources[f'tool{tool}'] = {
-                    'source': 'pick_compensation' if calibrated else 'pick_depth_z',
-                    'z_type': entry.get('z_type') if calibrated else None,
+                    'source': 'pick_compensation',
+                    'z_type': entry['z_type'],
                     'z_mm': float(xyz[2]),
-                    'z_ref': entry.get('z_ref') if calibrated else None,
+                    'z_ref': entry['z_ref'],
                 }
             result_tuple = (result[0], result[1])
             if getattr(cycle, "film_mode", False):
@@ -269,8 +265,8 @@ class WorkRequest(Instant):
             offsets = current_tools_offsets(cfg)
             for tool, offset in enumerate(offsets, 1):
                 entry = data.get(f'tool{tool}')
+                z = resolve_pick_z(z_entry(entry, tool), target[:2], offset[2])
                 delta = evaluate(entry, target[:2])
-                z, _ = resolve_pick_z(z_entry(entry), target[:2], cfg.pick_depth_z, offset[2])
                 if not inside((target[0] + offset[0] + delta[0],
                                target[1] + offset[1] + delta[1], z)):
                     return False
@@ -282,9 +278,6 @@ class WorkRequest(Instant):
             fields.setdefault("xid", getattr(self.ctx.events, "xid", 0))
             self.ctx.events.emit(event, **fields)
 
-        comp_data = read(comp_path)
-        for tool in (1, 2):
-            z_entry(comp_data.get(f'tool{tool}'), tool)
         cycle = WorkCycle(
             self.ctx.path,
             fine_coord,

@@ -104,6 +104,13 @@ def test_home_tables_fit_window(tmp_path, geometry):
         pytest.skip('DISPLAY 不可连接')
     probe.destroy()
     write_demo(tmp_path, initial=True)
+    status_path = main_status_file(tmp_path)
+    status = json.loads(status_path.read_text())
+    status['calibration_chain'] = {
+        'tool1': {'ok': True, 'message': '工具1：标定链有效'},
+        'tool2': {'ok': False, 'message': '工具2：挑取精度标定结果无效，请重做挑取精度标定（' + '详细诊断' * 100 + '）'},
+    }
+    status_path.write_text(json.dumps(status, ensure_ascii=False))
     app = App(tmp_path, 50, page='main', ignore_before_ns=0)
     try:
         try:
@@ -124,6 +131,14 @@ def test_home_tables_fit_window(tmp_path, geometry):
         for table in (app.process_table, app.reply_table):
             bbox = table.bbox(table.get_children()[-1])
             assert table.winfo_height() - bbox[1] - bbox[3] <= 4
+        chain_labels = app.calibration_chain_labels
+        assert chain_labels['tool1'].cget('text') == '工具1：标定链有效'
+        assert chain_labels['tool2'].cget('text') == '工具2：挑取精度标定结果无效，请重做挑取精度标定'
+        for label in chain_labels.values():
+            assert label.winfo_viewable()
+            assert label.winfo_width() >= label.winfo_reqwidth()
+            assert label.winfo_rootx() + label.winfo_width() <= app.home.winfo_rootx() + app.home.winfo_width()
+            assert label.winfo_rooty() + label.winfo_height() <= app.table.winfo_rooty()
         from tkinter import font as tkfont
         assert tkfont.Font(root=app.root, font=app.bits[0].cget('font')).actual('size') == 12
         assert tkfont.Font(root=app.root, font=app.pick_values['盘号'].cget('font')).actual('size') == 12

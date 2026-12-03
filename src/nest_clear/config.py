@@ -159,6 +159,11 @@ def parse_image_push_url(url: str) -> SplitResult:
 
 
 @dataclass(frozen=True)
+class CalibrationChainConfig:
+    tool_change_tol_mm: float = 0.05
+
+
+@dataclass(frozen=True)
 class Config:
     """冻结完整业务配置，避免运行时被各组件意外更改。"""
 
@@ -197,6 +202,7 @@ class Config:
     test_mode: dict[str, Any] = field(default_factory=lambda: {"non_pickable": [f"T{i:02d}" for i in range(3, 31, 3)]})
     depth_calibration: dict[str, Any] = field(default_factory=lambda: dict(DEPTH_DEFAULTS))
     image_push: ImagePushConfig = field(default_factory=ImagePushConfig)
+    calibration_chain: CalibrationChainConfig = field(default_factory=CalibrationChainConfig)
 
 
 def _fail(path: str, message: str) -> NoReturn:
@@ -543,7 +549,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             _fail("run_mode", "通信联调模式已删除，请改用 config/nest_clear.yaml")
         if data.get("run_mode") == "production":
             data.pop("run_mode")
-        data = {"arrival_settle": {}, "depth_calibration": {}, "test_mode": {}, "pick_accuracy": {}, "tool_offset": {}, "camera_calibration": {}, "ui": {}, "ui_preview": {}, "image_push": {}, **data}
+        data = {"calibration_chain": {}, "arrival_settle": {}, "depth_calibration": {}, "test_mode": {}, "pick_accuracy": {}, "tool_offset": {}, "camera_calibration": {}, "ui": {}, "ui_preview": {}, "image_push": {}, **data}
     root = _mapping(
         data,
         "根",
@@ -555,6 +561,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "arrival_settle",
             "pick_depth_z",
             "tool_calibration",
+            "calibration_chain",
             "camera_calibration",
             "tool_offset",
             "pick_accuracy",
@@ -1234,6 +1241,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         settle[key] = _number(settle[key], "arrival_settle." + key, True)
     if type(settle["settle_samples"]) is not int or not 2 <= settle["settle_samples"] <= 40:
         _fail("arrival_settle.settle_samples", "应为 2 至 40 的整数")
+    chain = root["calibration_chain"]
+    if not isinstance(chain, dict):
+        _fail("calibration_chain", "应为映射")
+    chain = _mapping({"tool_change_tol_mm": 0.05, **chain}, "calibration_chain", ["tool_change_tol_mm"])
+    tool_change_tol = _number(chain["tool_change_tol_mm"], "calibration_chain.tool_change_tol_mm", True)
     return Config(
         plc,
         scan,
@@ -1257,5 +1269,5 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         camcal,
         UIConfig(**ui_data),
         preview_data, offset, accuracy, str(exposure_path), exposure_source, str(wb_path), wb_source, settle, test_mode, depth_calibration,
-        image_push=image_push,
+        image_push=image_push, calibration_chain=CalibrationChainConfig(tool_change_tol),
     )

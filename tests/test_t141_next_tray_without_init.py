@@ -144,6 +144,9 @@ class _Harness:
             vision=vision_cfg,
             tool_calibration=replace(cfg.tool_calibration, enabled=False, directory=str(cal_dir)),
         )
+        from calibration_fixtures import seed_chain, write_camera
+        camera_path = write_camera(cal_dir / 'camera.yaml')
+        seed_chain(cal_dir, camera_path, self.config.tools)
         self.path = [(10.0, 20.0, 0.0), (30.0, 40.0, 0.0)]
         self.calibration = load_calibration(cal_dir / "camera.yaml")
         self.events = EventRecorder(tmp_path, machine_id=self.config.machine_id, run=True)

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def prepared(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+def prepared(tmp_path: Path, caplog: pytest.LogCaptureFixture, calibrated_default_chain):
     """创建尚未 tick 的主程序，方便测试先注入通信故障。"""
     caplog.set_level(logging.INFO, logger="nest_clear.main")
     with FakePLC() as plc:

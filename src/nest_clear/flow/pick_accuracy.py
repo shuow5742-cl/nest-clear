@@ -1,5 +1,4 @@
 """PLC 150/155/156 挑取精度标定。"""
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -7,42 +6,13 @@ import subprocess
 from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.pickaccuracy.session import Session
-from nest_clear.pickaccuracy.store import has_calibrated_z, pick_z_entry, read, save
-from nest_clear.tooltip.store import current_tools_offsets
+from nest_clear.pickaccuracy.store import has_calibrated_z, pick_z_entry, save
+from nest_clear.tooltip.store import load_tools
+from nest_clear import calibration_chain
 from .calibration import change_mode
 from .modes import Mode
 from .picking import calculate_pick_coords
 from .tool_offset import ToolOffset, reader
-
-
-def _offset_result(ctx, tool):
-    import yaml
-    path=Path(ctx.config.tool_calibration.directory)/'tool_offset.yaml'
-    try:
-        data=yaml.safe_load(path.read_text(encoding='utf-8')) or {}
-        result=data.get(f'tool{tool}')
-        return result if isinstance(result, dict) else None
-    except (OSError, ValueError, AttributeError, yaml.YAMLError):
-        return None
-
-
-def _result_digest(result):
-    try:
-        encoded=json.dumps(result,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8')
-        return hashlib.sha256(encoded).hexdigest()
-    except (ValueError, TypeError):
-        return None
-
-
-def _calibration_digest(result):
-    if result is None:
-        return None
-    return _result_digest({k: v for k, v in result.items() if k != 'baseline_stale'})
-
-
-def offset_digest(ctx, tool):
-    """只跟踪该工具的 90 标定结果，排除对刀基准的状态标记。"""
-    return _calibration_digest(_offset_result(ctx, tool))
 
 
 def finish(ctx, bb, outcome, reason=None):
@@ -65,36 +35,22 @@ def finish(ctx, bb, outcome, reason=None):
     bb.write('pickaccuracy_session',None,'结束挑取精度标定'); ctx.events.abort_pickaccuracy=None
 
 
-def is_stale(ctx, result, tool, camera_digest):
-    if not result:
-        return False
-    if result.get('camera_calibration_sha256') != camera_digest:
-        return True
-    if 'tool_offset_result_sha256' in result:
-        saved_digest = result['tool_offset_result_sha256']
-        current = _offset_result(ctx, tool)
-        if saved_digest == _calibration_digest(current):
-            return False
-        # 旧版指纹包含 baseline_stale，重建对刀基准可单独清除此标记。
-        if current is not None and 'baseline_stale' in current:
-            return all(saved_digest != _result_digest(dict(current, baseline_stale=flag)) for flag in (True, False))
-        return True
-    # 旧结果缺少 90 的指纹时，有参考偏移就以标定时的 XY 比较，剔除换针增量。
-    reference = result.get('offset_ref_xyz')
-    if (not isinstance(reference, (list, tuple)) or len(reference) != 3
-            or any(type(v) not in (int, float) or not math.isfinite(v) for v in reference)):
-        reference = ctx.config.tools[tool - 1]
-    return result.get('tool_offset_xy') != list(reference[:2])
+def is_stale(result, state):
+    return bool(result) and not calibration_chain.pick_matches(result, state.references)
 
 
-def existing(ctx,path,digest):
-    data=read(path); result={}
-    for i in (1,2):
-        old=data.get(f'tool{i}') or {}
-        result[f'tool{i}']={**old,
-                            'z_calibrated': has_calibrated_z(old),
-                            'legacy_z_calibrated': has_calibrated_z(pick_z_entry(old)),
-                            'stale':is_stale(ctx, old, i, digest)}
+def existing(ctx, states=None):
+    if states is None:
+        states = calibration_chain.inspect(ctx.config, getattr(ctx, 'calibration_path', None))
+    result = {}
+    for tool, state in states.items():
+        key = f'tool{tool}'
+        old = state.pick_result or {}
+        result[key] = {**old,
+                       'z_calibrated': has_calibrated_z(old),
+                       'legacy_z_calibrated': has_calibrated_z(pick_z_entry(old)),
+                       'stale': is_stale(old, state),
+                       'chain_reason': state.pick_reason}
     return result
 
 
@@ -121,10 +77,9 @@ def _check_tools_snapshot(session):
 def refresh_existing(ctx):
     """其他标定完成后刷新失效提示，不能影响原标定协议。"""
     try:
-        camera = Path(ctx.calibration_path or ctx.config.vision.calibration)
-        digest = hashlib.sha256(camera.read_bytes()).hexdigest()
-        path = Path(ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
-        ctx.events.emit('pickacc_state', existing=existing(ctx, path, digest))
+        states = calibration_chain.inspect(ctx.config, getattr(ctx, 'calibration_path', None))
+        calibration_chain.publish(ctx.events, states)
+        ctx.events.emit('pickacc_state', existing=existing(ctx, states))
     except Exception as exc:
         ctx.events.emit('warning', reason=f'刷新挑取补偿状态失败：{exc}')
 
@@ -139,7 +94,7 @@ class PickAccuracy(ToolOffset):
                 'pickacc_tool_id':self._blackboard.read('pickacc_tool_id'),'command_seq':reader(self.ctx).last_seq,
                 'sheet':self.ctx.config.pick_accuracy.get('sheet', 'v6'),
                 'z_jitter_mm':getattr(self,'z_jitter_mm',None)}
-        if s: fields['existing']=existing(self.ctx,s['path'],s['hash'])
+        if s: fields['existing']=existing(self.ctx)
         if e:
             z_points=[{'target':item['target'],'stage':item['stage'],'pick_z_mm':item['pick_z_mm']}
                       for item in e.samples if not item.get('discarded') and item.get('pick_z_mm') is not None]
@@ -203,13 +158,19 @@ class PickAccuracy(ToolOffset):
         self.call=None; bb=self._blackboard; ctx=self.ctx; s=bb.read('pickaccuracy_session',None); func=bb.read('request_func')
         try:
             if func==150 and s is None:
-                start=ctx.config.camera_calibration.get('start_xyz'); path=Path(ctx.calibration_path or ctx.config.vision.calibration)
+                tool = bb.read('pickacc_tool_id')
+                states = calibration_chain.inspect(ctx.config, getattr(ctx, 'calibration_path', None))
+                state = states[tool]
+                state.require('baseline', self.name)
+                calibration_chain.require_loaded_camera(ctx.events, state.camera_sha, self.name)
+                start = ctx.config.camera_calibration.get('start_xyz')
                 if start is None: raise ValueError('未配置相机标定起始坐标')
-                if ctx.calibration is None or getattr(ctx.calibration,'placeholder',False) or not path.is_file(): raise ValueError('相机标定文件不存在或未完成标定')
+                if ctx.calibration is None or getattr(ctx.calibration, 'placeholder', False):
+                    raise ValueError('相机标定未加载或未完成标定')
                 travel=ctx.config.travel
                 if any(not lo<=v<=hi for v,(lo,hi) in zip(start,travel)): raise ValueError('起始坐标超出行程')
-                now=ctx.events.clock(); s=dict(tool=bb.read('pickacc_tool_id'),engine=None,start=tuple(start),travel=travel,
-                    path=Path(ctx.config.tool_calibration.directory)/'pick_compensation.yaml',hash=hashlib.sha256(path.read_bytes()).hexdigest(),shots=0,commands=[],
+                now=ctx.events.clock(); s=dict(tool=tool,engine=None,start=tuple(start),travel=travel,
+                    path=Path(ctx.config.tool_calibration.directory)/'pick_compensation.yaml',references=state.references,shots=0,commands=[],
                     start_time=now.isoformat(),directory=now.strftime('%Y%m%d_%H%M%S_%f'),requests=[{'task_id':bb.read('task_id'),'func':func}],kind='pickacc')
                 bb.write('pickaccuracy_session',s,self.name); change_mode(bb,ctx,Mode.PICK_ACCURACY,self.name)
                 ctx.events.abort_pickaccuracy=lambda reason: finish(ctx,bb,'aborted',reason)
@@ -217,14 +178,13 @@ class PickAccuracy(ToolOffset):
                 tool=s['tool']
                 tools_path = s['path'].with_name('tools.yaml')
                 s.update(tools_path=tools_path, tools_file_version=_tools_file_version(tools_path))
-                offsets = current_tools_offsets(ctx.config)
+                tools = load_tools(tools_path)['tools']
+                offsets = tuple(tuple(tools[key]['offset_xyz']) for key in ('tool1', 'tool2'))
                 _check_tools_snapshot(s)
-                prior=read(s['path']).get('tool1') if tool==2 else None
-                if is_stale(ctx, prior, 1, s['hash']):
-                    prior = None
+                prior = states[1].pick_result if tool == 2 and states[1].pick_reason is None else None
                 cfg={**ctx.config.tool_offset,**ctx.config.pick_accuracy}
                 engine = Session(ctx.calibration,s['start'],s['travel'],cfg,tool,offsets,ctx.config.vision.fine_box_half_mm,ctx.config.camera_calibration['board_thickness_mm'],prior)
-                s.update(engine=engine, sheet=engine.cfg['sheet'], phase='wait155', tool_offset_digest=offset_digest(ctx, tool))
+                s.update(engine=engine, sheet=engine.cfg['sheet'], phase='wait155')
                 self.publish('moving','相机移动至起始位置'); return self.set_reply(150,{'scan_xyz':s['start']})
             if s is None: raise ValueError('无挑取精度会话')
             s['requests'].append({'task_id':bb.read('task_id'),'func':func})
@@ -365,10 +325,16 @@ class PickAccuracy(ToolOffset):
                 try: commit=subprocess.run(['git','rev-parse','HEAD'],capture_output=True,text=True,timeout=2,check=True).stdout.strip()
                 except (OSError,subprocess.SubprocessError): commit=None
                 result = s['engine'].result()
+                state = calibration_chain.inspect(ctx.config, ctx.calibration_path)[s['tool']]
+                state.require('baseline', self.name)
+                if state.references != s['references']:
+                    raise GuardError('CALIBRATION-CHANGED', '标定链在会话期间已变更，请重新开始挑取精度标定',
+                                     self.name, '请完成上游标定后重试。')
                 result.update(time=ctx.events.clock().isoformat(), git_commit=commit,
-                              camera_calibration_sha256=s['hash'], tool_offset_xy=result['offset_ref_xyz'][:2],
-                              tool_offset_result_sha256=s['tool_offset_digest'])
+                              tool_offset_xy=result['offset_ref_xyz'][:2], **s['references'])
                 _check_tools_snapshot(s)
-                save(s['path'],s['tool'],result); self.publish('done','保存成功',candidate=result); finish(ctx,bb,'done'); return self.set_reply(151)
+                save(s['path'],s['tool'],result)
+                calibration_chain.refresh(ctx.events, ctx.config, ctx.calibration_path)
+                self.publish('done','保存成功',candidate=result); finish(ctx,bb,'done'); return self.set_reply(151)
             raise ValueError('未知等待阶段')
         except Exception as exc: return self.fail(str(exc),business=self.stage not in ('settle_arrival','settle_z'))
