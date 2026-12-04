@@ -346,7 +346,6 @@ class StubToolOffsetWorker(ToolOffsetWorker):
         self.z_touch_true = z_touch_true
         self.align_target_xy = align_target_xy
         self.fail_detect_tool = fail_detect_tool
-        self.true_px_per_mm = 1000.0 / 15.2
         self.first_detection = None
 
     @staticmethod
@@ -384,16 +383,15 @@ class StubToolOffsetWorker(ToolOffsetWorker):
             }
         return super()._execute_triangulate_shot(payload)
 
-    def _dual_points(self, actual):
+    def _dual_points(self, actual, scales_um_per_px):
         ref = {"front": (960.0, 720.0), "side": (960.0, 720.0)}
         dx = actual[0] - self.align_target_xy[0]
         dy = actual[1] - self.align_target_xy[1]
         gap = actual[2] - self.z_touch_true
-        s = self.true_px_per_mm
-        tool = {
-            "front": (ref["front"][0] + dx * s, ref["front"][1] - gap * s),
-            "side": (ref["side"][0] + dy * s, ref["side"][1] - gap * s),
-        }
+        tool = {}
+        for view, delta in (("front", dx), ("side", dy)):
+            px_per_mm = 1000.0 / scales_um_per_px[view]
+            tool[view] = (ref[view][0] + delta * px_per_mm, ref[view][1] - gap * px_per_mm)
         return tool, ref
 
     def _execute_align_step(self, payload):
@@ -402,8 +400,9 @@ class StubToolOffsetWorker(ToolOffsetWorker):
         if self.fail_detect_tool:
             return {"ok": False, "reason": "正面相机未识别到工具尖", "warnings": [], "tool_points": {}, "ref_points": {}, "raw_paths": {}, "overlay_paths": {}, "decision": None, "per_view_delta": {}, "per_view_gap": {}}
         actual = tuple(float(v) for v in payload["actual"])
-        tool_pts, ref_pts = self._dual_points(actual)
-        decision = payload["align_session"].step(actual, tool_pts, ref_pts)
+        session = payload["align_session"]
+        tool_pts, ref_pts = self._dual_points(actual, session.scales_um_per_px)
+        decision = session.step(actual, tool_pts, ref_pts)
         return {
             "ok": True,
             "reason": "",
@@ -421,7 +420,7 @@ class StubToolOffsetWorker(ToolOffsetWorker):
         if self.fail_detect_tool:
             return {"ok": False, "reason": "侧面相机未识别到标定尖", "warnings": [], "tool_points": {}, "ref_points": {}, "raw_paths": {}, "overlay_paths": {}, "decision": None, "per_view_gap": {}, "camera_drift": None}
         actual = tuple(float(v) for v in payload["actual"])
-        tool_pts, ref_pts = self._dual_points(actual)
+        tool_pts, ref_pts = self._dual_points(actual, payload["approach_session"].scales_um_per_px)
         decision = payload["approach_session"].step(actual, tool_pts, ref_pts)
         return {
             "ok": True,
@@ -661,17 +660,20 @@ def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch, unstable
         assert len(writes) == focus_writes
         assert cv2.imread(str(sdir / "focus_curve.png")).shape == (600, 1600, 3)
 
-        # 阶段 2：100+40905=1 测姿（含 Z-2 探测）+ XY 对准 + Z 逼近 → 111
-        rig.plc.actual = (130.0, 70.0, -21.5)  # 初始间隙 3.9mm，满足测姿 Z-2 后仍 > 1.0mm
-        for _ in range(60):
+        # 阶段 2：100+40905=1 测姿（第四步改为 P0+4）+ XY 对准 + Z 逼近 → 111
+        rig.plc.actual = (130.0, 70.0, -21.5)  # 初始间隙 3.9 mm，向下探测达不到 2.0 mm
+        for step in range(60):
             rig.plc.jitter_on_arrival()
             reply_func, coords = rig.request(100, 1)
+            assert reply_func in (100, 111), rig.events.status.data["tooloffset"]["message"]
             arrival = rig.batch.blackboard.read("tooloffset_session")["arrivals"][-1]
             assert arrival["actual"] == pytest.approx(rig.plc.actual)
             assert arrival["sample_count"] >= 9
             if reply_func == 111:
                 break
-            assert reply_func == 100
+            if step == 3:
+                assert coords["calibration1_xyz"][2] == pytest.approx(-17.5)
+                assert "抬 Z 探测再识别" in rig.events.status.data["tooloffset"]["message"]
             rig.plc.actual = tuple(coords["calibration1_xyz"])
         assert reply_func == 111
         assert cv2.imread(str(sdir / "approach_fit.png")).shape == (600, 1600, 3)

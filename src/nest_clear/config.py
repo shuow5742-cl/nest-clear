@@ -664,6 +664,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "max_step_mm": 0.5,
             "max_total_mm": 3.0,
             "min_gap_mm": 1.0,
+            "align_clearance_mm": 2.0,
             "consistency_tolerance_mm": 0.05,
             "final_check_tol_mm": 0.10,
             "position_tolerance_mm": 0.1,
@@ -817,6 +818,10 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         align_cfg[key] = _number(align_cfg[key], "tool_offset.align." + key, True)
     if align_cfg["probe_step_z_mm"] > 2.0:
         _fail("tool_offset.align.probe_step_z_mm", "Z 向探测步长不得超过 2.0 mm")
+    clearance_key = "tool_offset.align.align_clearance_mm"
+    align_cfg["align_clearance_mm"] = _number(align_cfg["align_clearance_mm"], clearance_key, True)
+    if align_cfg["align_clearance_mm"] < align_cfg["min_gap_mm"]:
+        _fail(clearance_key, "须大于或等于 min_gap_mm")
     if align_cfg["max_jacobian_condition"] < 1.0:
         _fail("tool_offset.align.max_jacobian_condition", "条件数门限须 >= 1.0")
     offset["align"] = align_cfg

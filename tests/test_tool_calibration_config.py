@@ -38,6 +38,25 @@ def test_bad_calibration_config(tmp_path: Path, field: str, value: object) -> No
         load_config(path)
 
 
+def test_tooloffset_align_clearance_default_and_minimum(tmp_path: Path) -> None:
+    data = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    align = data["tool_offset"]["align"]
+    align.pop("align_clearance_mm")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data))
+    assert load_config(path, require_tools=False).tool_offset["align"]["align_clearance_mm"] == 2.0
+
+    align["align_clearance_mm"] = align["min_gap_mm"]
+    path.write_text(yaml.safe_dump(data))
+    assert load_config(path, require_tools=False).tool_offset["align"]["align_clearance_mm"] == align["min_gap_mm"]
+
+    align["align_clearance_mm"] = align["min_gap_mm"] - 0.1
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(GuardError, match=r"tool_offset\.align\.align_clearance_mm") as err:
+        load_config(path, require_tools=False)
+    assert "min_gap_mm" in err.value.what
+
+
 def test_ref_tip_side_backend_and_ref_cone_overrides(tmp_path: Path) -> None:
     """tool_offset.ref_tip_side.backend 默认 ref_cone、支持 legacy，ref_cone 支持在两处配置覆盖并做校验。"""
     from nest_clear.tooloffset.ref_tip_side import RefTipSideDetector, resolve_ref_tip_side_config

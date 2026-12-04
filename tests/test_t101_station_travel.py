@@ -214,11 +214,11 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
 
 @pytest.mark.usefixtures('legacy_station_scales')
 def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_path: Path) -> None:
-    """40905=1：90 仍走全局 travel；100/110 在 (-27, 200, -41) 正常完成，越 X0±3 / Z>0 / 防撞均回 99 且不写寄存器。"""
+    """40905=1：90 走全局行程，100/110 使用对刀站行程，低间隙时抬 Z 探测。"""
     main_cal, main_size = _oblique_main_cal()
     tip_true = (92.0, 30.0, 12.0)
     tool_offset_true = (-119.35, 169.58)
-    ref_uv = {"front": (320.0, 415.0), "side": (320.0, 415.0)}
+    ref_uv = {"front": (320.0, 555.0), "side": (320.0, 555.0)}
     j_front, j_side = _tilted_jacobians(tilt_deg=3.0, scale_px_per_mm=50.0)
     tip_z_contact = -44.2
 
@@ -294,7 +294,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
                     dtype=float,
                 )
                 tool_uv = np.asarray(ref_uv[view], dtype=float) + J @ (pose - aligned)
-                return _render_backlit_scene((float(tool_uv[0]), float(tool_uv[1])), ref_uv[view], tilt_deg=2.0)
+                return _render_backlit_scene(tuple(tool_uv), ref_uv[view], size=(640, 620), tilt_deg=2.0)
 
             return cap
 
@@ -356,22 +356,20 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
             assert got_99
             assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in app.events.status.data["tooloffset"]["message"]
 
-            # 3) 防撞下限仍生效：Z=-42.0 时间隙 2.2mm，Z-2 后 0.2mm < 1.0mm -> 回 99
+            # 3) 对刀站低间隙：第四步改为 P0+4 mm，继续到 111。
             tip_z_state["z"] = tip_z_contact
             run_triangulation()
             plc.set_actual_xyz((p0[0], p0[1], -42.0))
-            got_col = False
-            for _ in range(6):
-                plc.writes.clear()
+            for step in range(10):
                 rep = plc.wait_reply(plc.request(100, tool_id=1), 8)
-                if rep["func_code"] == 99:
-                    written_addrs = [a for a, _ in plc.writes]
-                    assert plc.contract["calibration1_x"].address not in written_addrs
-                    got_col = True
+                if rep["func_code"] == 111:
                     break
+                assert rep["func_code"] == 100, app.events.status.data["tooloffset"]["message"]
+                if step == 3:
+                    assert rep["calibration1_xyz"][2] == pytest.approx(-38.0)
+                    assert "抬 Z 探测再识别" in app.events.status.data["tooloffset"]["message"]
                 plc.set_actual_xyz(rep["calibration1_xyz"])
-            assert got_col
-            assert "标准尖间隙不足" in app.events.status.data["tooloffset"]["message"]
+            assert rep["func_code"] == 111
         finally:
             stop.set()
             thread.join(3)

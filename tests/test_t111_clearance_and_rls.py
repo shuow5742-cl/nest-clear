@@ -208,7 +208,7 @@ def test_auto_baseline_xy_probe_step_0_5mm_and_rls_online_update():
 
 
 def test_tool_offset_alignment_conservative_clearance_and_rls():
-    """工具偏移标定：模型残差 ~4px 放行、40px 跳变疑似识别错误拦截、低间隙不足拦截、在线 RLS 更新。"""
+    """工具偏移标定：模型残差 ~4px 放行、40px 跳变拦截、低间隙抬 Z、在线 RLS 更新。"""
     j_f = np.array([[75.0, -2.0, 1.0], [2.0, 6.0, -75.0]])
     j_s = np.array([[1.0, 75.0, 1.5], [4.0, -1.0, -75.0]])
     ref = {'front': (320.0, 420.0), 'side': (320.0, 420.0)}
@@ -238,6 +238,7 @@ def test_tool_offset_alignment_conservative_clearance_and_rls():
     assert sess.jacobian_estimator.initialized
 
     # 1) 模型残差 ~4px（间隙 ~3.5mm）-> 不再拦截，正常继续对准
+    pose = (pose[0], pose[1], -3.0)
     tp_res, rp = obs(pose, shift={'front': (0.0, 8.0)})
     dec_ok = sess.step(pose, tp_res, rp)
     assert dec_ok['status'] in ('move', 'converged'), dec_ok
@@ -248,12 +249,14 @@ def test_tool_offset_alignment_conservative_clearance_and_rls():
     assert dec_jump['status'] == 'failed'
     assert '疑似识别错误' in dec_jump['reason']
 
-    # 3) 真实间隙逼近 1.0mm（1.02mm 扣除 0.05mm 余量后 0.97mm < 1.0mm）-> 标准尖间隙不足拦截
+    # 3) 真实间隙逼近 1.0mm（1.02mm 扣除余量后 < 1.0mm）-> 先纯抬 Z 再识别
     low_pose = (pose[0], pose[1], true_aligned[2] + 1.02)
     tp_low, rp = obs(low_pose)
     dec_low = sess.step(low_pose, tp_low, rp)
-    assert dec_low['status'] == 'collision'
-    assert '标准尖间隙不足' in dec_low['reason']
+    assert (dec_low['status'], dec_low['kind']) == ('move', 'lift')
+    assert dec_low['target'][:2] == low_pose[:2]
+    assert dec_low['predicted_gap_mm'] >= 2.0
+    assert sess.step(dec_low['target'], *obs(dec_low['target']))['status'] in ('move', 'converged')
 
 
 @pytest.mark.usefixtures('legacy_station_scales')

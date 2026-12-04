@@ -656,6 +656,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 round_label = f'对准 第{max(1, align_session.align_iteration)}轮 收敛'
             elif not dual['ok'] or status in ('failed', 'collision'):
                 round_label = f'对准 第{step_idx}拍 失败'
+            elif decision and decision.get('kind') == 'lift':
+                round_label = '抬 Z 再识别'
             elif stage == 'probing':
                 round_label = f"测姿 第{decision['probe_step']}轮"
             else:
@@ -694,6 +696,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 status_text = '会碰到标定尖'
             elif decision and decision['status'] == 'converged':
                 status_text = '已对准'
+            elif decision and decision.get('kind') == 'lift':
+                status_text = '抬 Z 再识别'
             elif not jacs:
                 status_text = f'测姿 {min(4, max(1, align_session.probe_index))}/4'
             ovl = render_tooloffset_side_overlay(

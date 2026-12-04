@@ -164,20 +164,21 @@ def test_tool_alignment_rounds_and_hold(ctx, worker, publisher, monkeypatch):
     monkeypatch.setattr('nest_clear.baseline.tip_display.TipDisplay.observe', lambda *a, **k: keep)
 
     decisions = iter([dict(status='move', phase='probing', probe_step=1),
+                      dict(status='move', phase='probing', kind='lift', probe_step=4),
                       dict(status='move', phase='aligning', align_iteration=3),
                       dict(status='converged', align_iteration=3), dict(status='failed')])
     align = SimpleNamespace(jacobians={}, probe_index=1, align_iteration=3, scales_um_per_px=None,
                             step=lambda *a: next(decisions))
     frame = np.full((240, 320), 160, np.uint8)
     batches = []
-    for shot, title in enumerate(('测姿 第1轮', '对准 第3轮', '收敛', '失败'), 1):
+    for shot, title in enumerate(('测姿 第1轮', '抬 Z 再识别', '对准 第3轮', '收敛', '失败'), 1):
         result = worker.execute(dict(operation='align_step', images=capture_pair(frame), actual=(0., 0., -3.),
                                      context=ctx, session={'directory': 'align', 'tool': 1}, step_index=shot,
                                      align_session=align, task_id=shot))
         assert result['ok']
         batches.append(check_pair(publisher.frames[-2:], title))
-    assert len(set(batches)) == 4
-    assert len(publisher.frames) == 8
+    assert len(set(batches)) == 5
+    assert len(publisher.frames) == 10
     assert np.all(frame == 160)
 
 

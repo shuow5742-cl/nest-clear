@@ -1,12 +1,12 @@
 """对刀相机姿态测量（四步探测拟合雅可比）、水平对准解算与防撞间隙预测。"""
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
 from nest_clear.baseline.session import station_scales_um_per_px
-from nest_clear.guard import station_travel
+from nest_clear.guard import GuardError, station_travel
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.tooltip.core import fit_view_jacobian
 from nest_clear.tooltip.ref_cone_gap import (
@@ -38,6 +38,7 @@ class AlignConfig:
     max_step_mm: float = 0.5
     max_total_mm: float = 3.0
     min_gap_mm: float = 1.0
+    align_clearance_mm: float = 2.0
     consistency_tolerance_mm: float = 0.05
     position_tolerance_mm: float = 0.1
     max_jacobian_rms_px: float = 2.0
@@ -246,6 +247,7 @@ class ToolAlignmentSession:
         self.jacobian_estimator = OnlineJacobianEstimator(innovation_gate_px=self.cfg.gross_residual_px)
         self.jacobian_fit_info: dict[str, dict] = {}
         self.align_iteration: int = 0
+        self._clearance_lift_pending = False
         self.last_target: tuple[float, float, float] | None = None
         self.last_delta_xy: tuple[float, float] | None = None
         self.last_gap_mm: float | None = None
@@ -322,6 +324,73 @@ class ToolAlignmentSession:
             list(zip(self.probe_poses, self.probe_tool_uv)),
         )
 
+    def _raise_for_clearance(
+        self,
+        target: tuple[float, float, float],
+        prediction: ClearanceEvaluation,
+        predict: Callable[[tuple[float, float, float]], ClearanceEvaluation],
+    ) -> tuple[tuple[float, float, float], ClearanceEvaluation]:
+        for _ in range(3):
+            gap = prediction.conservative_gap_mm
+            if gap >= self.cfg.align_clearance_mm:
+                break
+            lift_mm = self.cfg.align_clearance_mm - gap + 0.2
+            target = (target[0], target[1], target[2] + lift_mm)
+            guard_position(target, self.travel, "对准间隙不足抬升 Z")
+            _clamp_relative_to_p0(target, self.p0, self.cfg.max_total_mm)
+            prediction = predict(target)
+        return target, prediction
+
+    def _collision(self, current_gap: float, prediction: ClearanceEvaluation, reason: str) -> dict:
+        self.last_predicted_gap_mm = float(prediction.conservative_gap_mm)
+        return {
+            "status": "collision",
+            "reason": f"标准尖间隙不足：已尝试抬高 Z 仍不足（{reason}）",
+            "current_gap_mm": current_gap,
+            "predicted_gap_mm": self.last_predicted_gap_mm,
+            "uncertainty_margin_mm": prediction.uncertainty_margin_mm,
+            "per_view_gap_mm": {"front": prediction.front_gap_mm, "side": prediction.side_gap_mm},
+            "clearance_eval": prediction.to_dict(),
+        }
+
+    def _record_move(
+        self, actual, target, phase, current_gap, prediction, *,
+        kind, lift_reason=None, before_lift=None, **details,
+    ) -> dict:
+        self.last_target = target
+        self.last_predicted_gap_mm = float(prediction.conservative_gap_mm)
+        entry = {
+            "kind": kind,
+            **details,
+            "current_gap_mm": current_gap,
+            "predicted_gap_mm": self.last_predicted_gap_mm,
+            "uncertainty_margin_mm": prediction.uncertainty_margin_mm,
+        }
+        if lift_reason:
+            entry.update(
+                reason=lift_reason,
+                predicted_gap_before_lift_mm=float(before_lift.conservative_gap_mm),
+            )
+        self.history.append({**entry, "actual_xyz": list(actual), "target_xyz": list(target)})
+        return {"status": "move", "phase": phase, "target": target, **entry}
+
+    def _recover_current_clearance(self, actual, current, predict) -> dict:
+        gap = float(current.conservative_gap_mm)
+        if self._clearance_lift_pending:
+            return self._collision(gap, current, f"纯抬 Z 后重新识别的保守间隙仅 {gap:.3f} mm")
+        try:
+            target, prediction = self._raise_for_clearance(actual, current, predict)
+        except (GuardError, ValueError, np.linalg.LinAlgError) as exc:
+            return self._collision(gap, current, str(exc))
+        if prediction.conservative_gap_mm < self.cfg.align_clearance_mm:
+            return self._collision(gap, prediction, "纯抬 Z 三次预测仍未达到对准间隙")
+        self._clearance_lift_pending = True
+        return self._record_move(
+            actual, target, "aligning" if self.jacobians else "probing", gap, prediction,
+            kind="lift", lift_reason="当前间隙不足，已抬 Z 再识别", before_lift=current,
+            probe_step=self.probe_index, align_iteration=self.align_iteration, delta_xy_mm=(0.0, 0.0),
+        )
+
     def step(
         self,
         actual_xyz: tuple[float, float, float],
@@ -333,71 +402,74 @@ class ToolAlignmentSession:
         if self.jacobians and self.jacobian_estimator.initialized:
             self.jacobian_estimator.update(actual, tool_points)
             self.jacobians = self.jacobian_estimator.jacobians
-        jacs = self._preliminary_jacobians() if not self.jacobians else self.jacobians
-        try:
-            cur_eval, cur_gaps = evaluate_collision_gap(
-                tool_points, ref_points, jacs, **self._clearance_kwargs()
+
+        def predict(target):
+            move = tuple(t - a for t, a in zip(target, actual))
+            evaluation, _ = evaluate_collision_gap(
+                tool_points, ref_points, jacs, move, **self._clearance_kwargs()
             )
+            return evaluation
+
+        try:
+            jacs = self._preliminary_jacobians()
+            cur_eval = predict(actual)
         except (ValueError, np.linalg.LinAlgError) as exc:
             return {"status": "failed", "reason": str(exc)}
         cur_gap = float(cur_eval.conservative_gap_mm)
         self.last_gap_mm = cur_gap
         self.last_clearance_eval = cur_eval
 
-        if cur_gap < self.cfg.min_gap_mm:
-            self.last_predicted_gap_mm = cur_gap
-            return {
-                "status": "collision",
-                "reason": (
-                    f"标准尖间隙不足：当前保守竖直间隙 {cur_gap:.3f} mm"
-                    f"（余量 {cur_eval.uncertainty_margin_mm:.3f} mm）小于安全下限 {self.cfg.min_gap_mm:g} mm"
-                ),
-                "current_gap_mm": cur_gap,
-                "predicted_gap_mm": cur_gap,
-                "uncertainty_margin_mm": cur_eval.uncertainty_margin_mm,
-                "per_view_gap_mm": cur_gaps,
-                "clearance_eval": cur_eval.to_dict(),
-            }
-
         if self.p0 is None:
             self.p0 = actual
-        if self.travel is None:
-            self.travel = station_travel(
-                self.p0,
-                xy_half=self.station_xy_half_mm,
-                z_max=self.station_z_max_mm,
-            )
         try:
+            if self.travel is None:
+                self.travel = station_travel(
+                    self.p0,
+                    xy_half=self.station_xy_half_mm,
+                    z_max=self.station_z_max_mm,
+                )
             guard_position(actual, self.travel, "对刀相机对准当前坐标")
-        except Exception as exc:
+        except GuardError as exc:
             return {"status": "failed", "reason": str(exc)}
 
-        # 阶段 1：姿态探测（P0, X+0.2, Y+0.2, Z+2, Z-2）
+        if cur_gap < self.cfg.min_gap_mm:
+            return self._recover_current_clearance(actual, cur_eval, predict)
+
+        # 阶段 1：姿态探测，第四步可改为向上，拟合使用实际到达坐标。
         if not self.jacobians:
             self.probe_poses.append(actual)
             self.probe_tool_uv.append({k: tuple(map(float, v)) for k, v in tool_points.items()})
             self.probe_ref_uv.append({k: tuple(map(float, v)) for k, v in ref_points.items()})
 
             if len(self.probe_poses) <= 4:
-                targets = self._probe_targets(self.p0)
+                probe_origin = self.probe_poses[0]
+                targets = self._probe_targets(probe_origin)
                 nxt = targets[len(self.probe_poses) - 1]
                 self.probe_index = len(self.probe_poses)
+                self._clearance_lift_pending = False
+                where = f"姿态测量第 {self.probe_index}/4 步"
+                before_lift = None
                 try:
-                    guard_position(nxt, self.travel, f"姿态测量第 {self.probe_index}/4 步")
-                except Exception as exc:
-                    return {"status": "failed", "reason": str(exc)}
-                # 第 4 步 (Z-2) 前已有 Z+2 数据，可用临时雅可比预测移动后间隙
-                move = tuple(nxt[i] - actual[i] for i in range(3))
-                jacs_pred = self._preliminary_jacobians()
-                try:
-                    pred_eval, _ = evaluate_collision_gap(
-                        tool_points, ref_points, jacs_pred, move, **self._clearance_kwargs()
-                    )
-                except (ValueError, np.linalg.LinAlgError) as exc:
+                    jacs = self._preliminary_jacobians()
+                    if self.probe_index < 4:
+                        guard_position(nxt, self.travel, where)
+                    pred_eval = predict(nxt)
+                    if self.probe_index == 4 and pred_eval.conservative_gap_mm < self.cfg.align_clearance_mm:
+                        before_lift = pred_eval
+                        nxt = (*probe_origin[:2], probe_origin[2] + 2 * self.cfg.probe_step_z_mm)
+                        guard_position(nxt, self.travel, where)
+                        pred_eval = predict(nxt)
+                    elif self.probe_index == 4:
+                        guard_position(nxt, self.travel, where)
+                except (GuardError, ValueError, np.linalg.LinAlgError) as exc:
+                    if before_lift is not None:
+                        return self._collision(cur_gap, before_lift, str(exc))
                     return {"status": "failed", "reason": str(exc)}
                 pred_gap = float(pred_eval.conservative_gap_mm)
                 self.last_predicted_gap_mm = pred_gap
                 if pred_gap < self.cfg.min_gap_mm:
+                    if before_lift is not None:
+                        return self._collision(cur_gap, pred_eval, f"向上探测的预测间隙仅 {pred_gap:.3f} mm")
                     return {
                         "status": "collision",
                         "reason": (
@@ -409,60 +481,31 @@ class ToolAlignmentSession:
                         "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
                         "clearance_eval": pred_eval.to_dict(),
                     }
-                self.last_target = nxt
-                entry = {
-                    "kind": "probe",
-                    "probe_step": self.probe_index,
-                    "actual_xyz": list(actual),
-                    "target_xyz": list(nxt),
-                    "current_gap_mm": cur_gap,
-                    "predicted_gap_mm": pred_gap,
-                    "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
-                }
-                self.history.append(entry)
-                return {
-                    "status": "move",
-                    "phase": "probing",
-                    "probe_step": self.probe_index,
-                    "target": nxt,
-                    "current_gap_mm": cur_gap,
-                    "predicted_gap_mm": pred_gap,
-                    "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
-                }
+                return self._record_move(
+                    actual, nxt, "probing", cur_gap, pred_eval, probe_step=self.probe_index,
+                    kind="lift" if before_lift is not None else "probe",
+                    lift_reason="向下探测预测间隙不足，已改为抬 Z 探测再识别" if before_lift is not None else None,
+                    before_lift=before_lift,
+                )
 
-            # 已集齐全部 5 点（P0 + X+step + Y+step + Z+2 + Z-2），拟合相机雅可比
+            # 已集齐起始位置和四个探测点，拟合相机雅可比。
             try:
                 self._fit_all_jacobians()
-                cur_eval, cur_gaps = evaluate_collision_gap(
-                    tool_points, ref_points, self.jacobians, **self._clearance_kwargs()
-                )
+                jacs = self.jacobians
+                cur_eval = predict(actual)
             except (ValueError, np.linalg.LinAlgError) as exc:
                 return {"status": "failed", "reason": str(exc)}
             cur_gap = float(cur_eval.conservative_gap_mm)
+            self.last_gap_mm = cur_gap
             self.last_clearance_eval = cur_eval
+            if cur_gap < self.cfg.min_gap_mm:
+                return self._recover_current_clearance(actual, cur_eval, predict)
 
+        self._clearance_lift_pending = False
         # 阶段 2：用已拟合雅可比解算 Δx / Δy 并判收敛或下发对准移动
         dx, _, _ = solve_view_delta(tool_points["front"], ref_points["front"], self.jacobians["front"][:, 0], self.jacobians["front"][:, 2])
         dy, _, _ = solve_view_delta(tool_points["side"], ref_points["side"], self.jacobians["side"][:, 1], self.jacobians["side"][:, 2])
         self.last_delta_xy = (dx, dy)
-        self.last_gap_mm = cur_gap
-
-        if cur_gap < self.cfg.min_gap_mm:
-            self.last_predicted_gap_mm = cur_gap
-            return {
-                "status": "collision",
-                "reason": (
-                    f"标准尖间隙不足：当前保守竖直间隙 {cur_gap:.3f} mm"
-                    f"（余量 {cur_eval.uncertainty_margin_mm:.3f} mm）小于安全下限 {self.cfg.min_gap_mm:g} mm"
-                ),
-                "delta_xy_mm": (dx, dy),
-                "current_gap_mm": cur_gap,
-                "predicted_gap_mm": cur_gap,
-                "uncertainty_margin_mm": cur_eval.uncertainty_margin_mm,
-                "per_view_gap_mm": cur_gaps,
-                "clearance_eval": cur_eval.to_dict(),
-            }
-
         if abs(dx) <= self.cfg.align_tol_mm and abs(dy) <= self.cfg.align_tol_mm:
             self.p_final = actual
             offset_xy_uncorrected = (
@@ -504,13 +547,14 @@ class ToolAlignmentSession:
 
         step_x = float(np.clip(dx, -self.cfg.max_step_mm, self.cfg.max_step_mm))
         step_y = float(np.clip(dy, -self.cfg.max_step_mm, self.cfg.max_step_mm))
-        nxt = (actual[0] + step_x, actual[1] + step_y, actual[2])
+        nxt = (actual[0] + step_x, actual[1] + step_y, max(actual[2], self.p0[2]))
 
         try:
-            assert self.p0 is not None
             guard_position(nxt, self.travel, f"对准第 {self.align_iteration} 轮")
-            _clamp_relative_to_p0(nxt, self.p0, self.cfg.max_total_mm)
-        except Exception as exc:
+            # 第四步向上探测可能已超过对准累计上限。保持该高度时只检查 XY，
+            # 任何继续抬升仍由 _raise_for_clearance 检查三轴累计上限。
+            _clamp_relative_to_p0((*nxt[:2], self.p0[2]), self.p0, self.cfg.max_total_mm)
+        except (GuardError, ValueError) as exc:
             return {
                 "status": "failed",
                 "reason": str(exc),
@@ -519,13 +563,8 @@ class ToolAlignmentSession:
             }
 
         try:
-            pred_eval, pred_gaps = evaluate_collision_gap(
-                tool_points,
-                ref_points,
-                self.jacobians,
-                (step_x, step_y, 0.0),
-                **self._clearance_kwargs(),
-            )
+            pred_eval = predict(nxt)
+            before_lift = predict((*nxt[:2], actual[2])) if nxt[2] > actual[2] else pred_eval
         except (ValueError, np.linalg.LinAlgError) as exc:
             return {
                 "status": "failed",
@@ -533,42 +572,22 @@ class ToolAlignmentSession:
                 "delta_xy_mm": (dx, dy),
                 "current_gap_mm": cur_gap,
             }
-        pred_gap = float(pred_eval.conservative_gap_mm)
-        self.last_predicted_gap_mm = pred_gap
+        try:
+            nxt, pred_eval = self._raise_for_clearance(nxt, pred_eval, predict)
+        except (GuardError, ValueError, np.linalg.LinAlgError) as exc:
+            return self._collision(cur_gap, pred_eval, str(exc))
+        pred_gap = pred_eval.conservative_gap_mm
         if pred_gap < self.cfg.min_gap_mm:
-            return {
-                "status": "collision",
-                "reason": (
-                    f"标准尖间隙不足：移动后预测保守竖直间隙 {pred_gap:.3f} mm"
-                    f"（余量 {pred_eval.uncertainty_margin_mm:.3f} mm）小于安全下限 {self.cfg.min_gap_mm:g} mm"
-                ),
-                "delta_xy_mm": (dx, dy),
-                "current_gap_mm": cur_gap,
-                "predicted_gap_mm": pred_gap,
-                "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
-                "per_view_gap_mm": pred_gaps,
-                "clearance_eval": pred_eval.to_dict(),
-            }
+            return self._collision(cur_gap, pred_eval, f"三次抬升后预测保守间隙仅 {pred_gap:.3f} mm")
 
-        self.last_target = nxt
-        self.history.append({
-            "kind": "align",
-            "align_iteration": self.align_iteration,
-            "actual_xyz": list(actual),
-            "target_xyz": list(nxt),
-            "delta_xy_mm": [dx, dy],
-            "step_xy_mm": [step_x, step_y],
-            "current_gap_mm": cur_gap,
-            "predicted_gap_mm": pred_gap,
-            "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
-        })
-        return {
-            "status": "move",
-            "phase": "aligning",
-            "align_iteration": self.align_iteration,
-            "target": nxt,
-            "delta_xy_mm": (dx, dy),
-            "current_gap_mm": cur_gap,
-            "predicted_gap_mm": pred_gap,
-            "uncertainty_margin_mm": pred_eval.uncertainty_margin_mm,
-        }
+        lift_reason = None
+        if nxt[2] > actual[2]:
+            if before_lift.conservative_gap_mm < self.cfg.align_clearance_mm:
+                lift_reason = "对准移动预测间隙不足，已抬 Z 再识别"
+            else:
+                lift_reason = "已抬 Z 回到 P0 高度再识别"
+        return self._record_move(
+            actual, nxt, "aligning", cur_gap, pred_eval,
+            kind="lift" if lift_reason else "align", lift_reason=lift_reason, before_lift=before_lift,
+            align_iteration=self.align_iteration, delta_xy_mm=(dx, dy), step_xy_mm=(step_x, step_y),
+        )

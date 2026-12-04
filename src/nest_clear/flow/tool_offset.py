@@ -1554,7 +1554,13 @@ class ToolOffset(DeviceSampling):
                         code='CONEDEPTH-Z-LIMIT',
                         where=f'工具 {tool} 对准 Z 范围检查',
                     )
-            if decision['phase'] == 'probing':
+            if decision.get('kind') == 'lift':
+                s['phase'] = decision['phase']
+                msg = (
+                    f"工具 {tool} {decision['reason']}（Z {self.actual[2]:.3f}→{target[2]:.3f} mm，"
+                    f"预测间隙 {decision['predicted_gap_before_lift_mm']:.3f}→{decision['predicted_gap_mm']:.3f} mm）"
+                )
+            elif decision['phase'] == 'probing':
                 s['phase'] = 'probing'
                 msg = f"工具 {tool} 姿态测量 第 {decision['probe_step']}/4 步（间隙 {decision['predicted_gap_mm']:.2f} mm）"
             else:

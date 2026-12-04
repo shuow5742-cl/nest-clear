@@ -13,6 +13,7 @@ import yaml
 from nest_clear.camcal import CalibResult, save_calibration
 from nest_clear.config import Scan, load_config
 from nest_clear.main import Application
+from nest_clear.tooloffset import alignment
 from nest_clear.tooloffset.alignment import (
     AlignConfig,
     ToolAlignmentSession,
@@ -27,6 +28,7 @@ from nest_clear.tooloffset.ref_tip_side import (
 )
 from nest_clear.tooloffset.store import load_offset
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
+from nest_clear.tooltip.ref_cone_gap import ClearanceEvaluation
 from nest_clear.tooltip.store import initialize_tools, load_baseline, load_tools, save_baseline, save_tools
 from nest_clear.tooltip.trident import TridentTipDetector
 from nest_clear.vision.geometry import Calibration
@@ -220,7 +222,7 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
     r_f = np.array([320.0, 395.0])
     r_s = np.array([320.0, 395.0])
     # 第一次限幅移动后特意留下大于 0.01 mm 的残差。
-    p0 = (true_aligned_xyz[0] - 0.535, true_aligned_xyz[1] + 0.532, -2.5)
+    p0 = (true_aligned_xyz[0] - 0.535, true_aligned_xyz[1] + 0.532, -2.2)
     rng = np.random.default_rng(8)
 
     def obs(pose):
@@ -251,7 +253,7 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
             align_iters += 1
             assert abs(nxt[0] - pose[0]) <= 0.5 + 1e-9
             assert abs(nxt[1] - pose[1]) <= 0.5 + 1e-9
-            assert abs(nxt[2] - pose[2]) < 1e-9  # 对准步保持 Z 不变
+            assert nxt[2] == pytest.approx(max(pose[2], p0[2]))
             assert max(abs(nxt[i] - p0[i]) for i in range(3)) <= 3.0 + 1e-9
         pose = nxt
 
@@ -270,21 +272,110 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
     assert abs(dx) <= 0.05 and abs(dy) <= 0.05
     assert dec["offset_xy"] == pytest.approx(np.array(dec["offset_xy_uncorrected"]) + [dx, dy], abs=1e-12)
 
-    # 验证防撞：P0 距离标定尖仅 2.2mm，做 Z+2 安全（4.2mm），但下一轮 Z-2（相对 P0 将变成 0.2mm < 1mm）必须被拦截！
+    # 预计向下仅剩 0.2 mm，改为 P0+4 mm 后仍能拟合并收敛。
     p0_close = (true_aligned_xyz[0] - 0.3, true_aligned_xyz[1] + 0.2, -4.3)
     sess_col = ToolAlignmentSession(1, target_xy, travel, cfg)
     pose = p0_close
-    for expected_step in range(3):
+    for _ in range(3):
         tp, rp = obs(pose)
         d = sess_col.step(pose, tp, rp)
         assert d["status"] == "move"
         pose = d["target"]
-    # 此时刚测完 X+0.2, Y+0.2, Z+2，准备下发 Z-2（预计间隙 0.2mm < 1.0mm）-> 必须防撞拦下！
     tp, rp = obs(pose)
-    d_col = sess_col.step(pose, tp, rp)
-    assert d_col["status"] == "collision"
-    assert "间隙不足" in d_col["reason"]
-    assert d_col["predicted_gap_mm"] < 1.0
+    lift = sess_col.step(pose, tp, rp)
+    assert (lift["status"], lift["kind"], lift["probe_step"]) == ("move", "lift", 4)
+    assert lift["target"] == pytest.approx((*p0_close[:2], p0_close[2] + 4))
+    assert lift["predicted_gap_before_lift_mm"] < 1.0
+    assert lift["predicted_gap_mm"] > 2.0
+    pose = lift["target"]
+    move = sess_col.step(pose, *obs(pose))
+    assert move["status"] == "move"
+    assert move["target"][2] == pose[2]
+    assert sess_col.step(move["target"], *obs(move["target"]))["status"] == "converged"
+
+
+@pytest.mark.parametrize("lift_gain,max_total,expected_z_above_p0,blocked_by", [
+    (1.0, 3.0, 0.0, None),
+    (0.5, 3.0, 0.244, None),
+    (0.0, 1.0, None, "累计位移"),
+    (0.0, 5.0, None, "三次抬升"),
+])
+def test_field_replay_alignment_returns_to_p0_from_low_probe(
+    monkeypatch, lift_gain, max_total, expected_z_above_p0, blocked_by,
+):
+    p0 = (100.0, 50.0, -33.891)
+    aligned = np.array((100.5, 50.0, -37.0))
+    jacobians = {
+        "front": np.array([[65.0, 0.0, 0.0], [0.0, 0.0, -65.0]]),
+        "side": np.array([[0.0, 65.0, 0.0], [0.0, 0.0, -65.0]]),
+    }
+    ref = {"front": (320.0, 395.0), "side": (320.0, 395.0)}
+    actual_gaps = {0.0: 2.883, 2.0: 4.9, -2.0: 1.008}
+    actual = p0
+
+    def replay_gap(_tool, _ref, _jacobians, move_xyz, **_kwargs):
+        dz = round(actual[2] - p0[2], 3)
+        gap = actual_gaps[dz] + move_xyz[2]
+        if dz == -2.0 and move_xyz[0] > 0:
+            gap = 0.956 + lift_gain * move_xyz[2]
+        return ClearanceEvaluation("replay", gap, gap, conservative_gap_mm=gap), {}
+
+    monkeypatch.setattr(alignment, "evaluate_collision_gap", replay_gap)
+    session = ToolAlignmentSession(1, tuple(aligned[:2]), config=AlignConfig(max_total_mm=max_total))
+    # 回放已经实际到达的低位探测点。现在的新会话在发出第四步前也会避开这个低位。
+    poses = [p0, (100.5, 50.0, p0[2]), (100.0, 50.5, p0[2]),
+             (100.0, 50.0, p0[2] + 2), (100.0, 50.0, p0[2] - 2)]
+    for actual in poses[:-1]:
+        tip = {view: tuple(ref[view] + j @ (np.asarray(actual) - aligned)) for view, j in jacobians.items()}
+        decision = session.step(actual, tip, ref)
+        assert decision["status"] == "move"
+
+    actual = poses[-1]
+    tip = {view: tuple(ref[view] + j @ (np.asarray(actual) - aligned)) for view, j in jacobians.items()}
+    decision = session.step(actual, tip, ref)
+    assert decision["current_gap_mm"] == pytest.approx(1.008)
+    if blocked_by:
+        assert decision["status"] == "collision"
+        assert "已尝试抬高 Z 仍不足" in decision["reason"]
+        assert blocked_by in decision["reason"]
+        return
+
+    assert decision["status"] == "move"
+    assert decision["predicted_gap_before_lift_mm"] == pytest.approx(0.956)
+    assert decision["predicted_gap_mm"] == pytest.approx(0.956 + lift_gain * (2 + expected_z_above_p0))
+    assert decision["target"] == pytest.approx((100.5, 50.0, p0[2] + expected_z_above_p0))
+    assert decision["kind"] == session.history[-1]["kind"] == "lift"
+
+
+@pytest.mark.parametrize("max_total,z_max,blocked_by", [
+    (3.0, 0.0, None),
+    (0.5, 0.0, "累计位移"),
+    (3.0, -5.7, "超出行程"),
+])
+def test_current_low_gap_pure_lift_and_limits(max_total, z_max, blocked_by):
+    actual = (100.0, 50.0, -6.0)
+    ref = {"front": (320.0, 395.0), "side": (320.0, 395.0)}
+    low_tip = {"front": (320.0, 355.0), "side": (320.0, 355.0)}
+    session = ToolAlignmentSession(
+        1, actual[:2], ((99.0, 101.0), (49.0, 51.0), (-10.0, z_max)),
+        AlignConfig(max_total_mm=max_total), scales_um_per_px={"front": 20.0, "side": 20.0},
+    )
+    decision = session.step(actual, low_tip, ref)
+    assert decision["current_gap_mm"] < 1.0
+    if blocked_by:
+        assert decision["status"] == "collision"
+        assert "已尝试抬高 Z 仍不足" in decision["reason"]
+        assert blocked_by in decision["reason"]
+        return
+
+    assert (decision["status"], decision["kind"]) == ("move", "lift")
+    target = decision["target"]
+    assert target[:2] == actual[:2]
+    assert target[2] > actual[2]
+    assert decision["predicted_gap_mm"] >= 2.0
+    still_low = session.step(target, low_tip, ref)
+    assert still_low["status"] == "collision"
+    assert "纯抬 Z 后重新识别" in still_low["reason"]
 
 
 def _oblique_main_cal() -> tuple[Calibration, tuple[int, int]]:
@@ -320,8 +411,9 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
     tip_true = (92.0, 30.0, 12.0)
     tool_offsets = {1: (10.5, -5.2), 2: (-8.3, 6.4)}
     ref_uv = {"front": (320.0, 415.0), "side": (320.0, 415.0)}
+    offset_ref_uv = (320.0, 555.0)
     j_front, j_side = _tilted_jacobians(tilt_deg=3.0, scale_px_per_mm=50.0)
-    # 标定尖高度对应的工具尖理论重合 Z=-10.0；工具停在 Z=-6.8 时间隙 3.2mm（Z+2 到 5.2mm 仍够针身，Z-2 到 1.2mm 安全）
+    # 标定尖高度对应的工具尖理论重合 Z=-10.0；工具停在 Z=-6.8 时间隙 3.2 mm。
     tip_z_contact = -10.0
 
     # 保存真实 config + baseline + tools + camera
@@ -411,13 +503,14 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
                     # 40905=2：相对 baseline.p0 (100, 30, -6.8) 偏移
                     base_target = np.array([320.0, 280.0], dtype=float)
                     tool_uv = base_target + J @ (pose - np.array([100.0, 30.0, -6.8]) + np.asarray(state["tooltip_tip_offset"]))
+                    cone = None if state["hide_cone"] else ref_uv[view]
+                    return _render_backlit_scene(tuple(tool_uv), cone, tilt_deg=2.0)
                 else:
-                    # 40905=1：工具贴合点为 tip_true[:2] + tool_offsets[tool], z=tip_z_contact
+                    # 40905=1：扩展合成画面的高度，覆盖 P0+4 mm 时的针身。
                     off = tool_offsets[state["active_tool"]]
                     aligned = np.array([tip_true[0] + off[0], tip_true[1] + off[1], tip_z_contact], dtype=float)
-                    tool_uv = np.asarray(ref_uv[view], dtype=float) + J @ (pose - aligned)
-                cone = None if state["hide_cone"] else ref_uv[view]
-                return _render_backlit_scene((float(tool_uv[0]), float(tool_uv[1])), cone, tilt_deg=2.0)
+                    tool_uv = offset_ref_uv + J @ (pose - aligned)
+                    return _render_backlit_scene(tuple(tool_uv), offset_ref_uv, size=(640, 620), tilt_deg=2.0)
 
             return cap
 
@@ -544,7 +637,7 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             rep_bad130 = plc.wait_reply(plc.request(130, tool_id=1), 8)
             assert (rep_bad130["func_code"], rep_bad130["pc_tool_id"]) == (99, 1)
 
-            # 6) 40905=1 防撞测试：工具离标定尖太近 (z=-7.8 -> 间隙 2.2mm，Z-2 后仅 0.2mm) -> 回 99
+            # 6) 40905=1 低间隙：第四步改抬 Z 至 P0+4 mm，仍能对准。
             plc.set_actual_xyz((162.0, 70.0, 122.0))
             while True:
                 rep = plc.wait_reply(plc.request(90, tool_id=1), 8)
@@ -552,16 +645,18 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
                     break
                 plc.set_actual_xyz(rep["scan_xyz"])
             plc.set_actual_xyz((p0_1[0], p0_1[1], -7.8))
-            got_99 = False
-            for _ in range(6):
+            for step in range(10):
                 rep = plc.wait_reply(plc.request(100, tool_id=1), 8)
                 assert rep["pc_tool_id"] == 1
-                if rep["func_code"] == 99:
-                    got_99 = True
+                if rep["func_code"] == 111:
                     break
+                assert rep["func_code"] == 100, app.events.status.data["tooloffset"]["message"]
+                if step == 3:
+                    assert rep["calibration1_xyz"][2] == pytest.approx(-3.8)
+                    assert "抬 Z 探测再识别" in app.events.status.data["tooloffset"]["message"]
                 plc.set_actual_xyz(rep["calibration1_xyz"])
-            assert got_99
-            assert "间隙不足" in app.events.status.data["tooloffset"]["message"]
+            assert rep["func_code"] == 111
+            assert plc.wait_reply(plc.request(130, tool_id=1), 8)["func_code"] == 130
 
             from nest_clear.calibration_chain import prepare_baseline
             baseline_file = tmp_path / 'tool1_baseline.yaml'
