@@ -146,6 +146,7 @@ calibration_chain:
   tool_change_tol_mm: 0.05
 
 tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把工具的基准
+  station_xy_half_mm: 3.5  # 12-04 用户定：对刀站允许范围为起点 X0/Y0 ±3.5mm（原默认 3.0）
   # 基准建立与换针对刀：每相机五帧 u、v 各自的总体标准差上限（px，与离心测试同口径）。
   frame_std_max_px: 0.3
   auto_baseline:
@@ -277,7 +278,7 @@ tool_offset:
     align_tol_mm: 0.05
     max_align_iterations: 10
     max_step_mm: 0.5
-    max_total_mm: 3.0
+    max_total_mm: 3.5  # 12-04 用户定：对刀相对起点累计移动 ±3.5mm（原 3.0；工具 2 重装后需 Y −3.06）
     min_gap_mm: 1.0
     align_clearance_mm: 2.0  # 12-04 用户定：对准移动间隙不足时先抬 Z
     consistency_tolerance_mm: 0.05
