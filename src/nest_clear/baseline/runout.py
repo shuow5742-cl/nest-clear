@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 from datetime import datetime
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -13,9 +14,68 @@ import numpy as np
 from nest_clear.tooltip.factory import detector_identity, make_tip_detector, tip_motion_reason
 from nest_clear.tooltip.runout import RunoutSession
 
+logger = logging.getLogger(__name__)
 
 FRAME_COUNT = 5
 FRAME_QUALITY_PASSED = '五帧质量及一致性检查通过'
+STD_EXCEED_MAX_RECAPTURES = 2
+
+
+def is_frame_std_reason(reason: str) -> bool:
+    """判断单条拒收原因是否为五帧标准差超限。"""
+    return '五帧 ' in reason and '标准差' in reason and '>' in reason
+
+
+def is_std_exceed_only(*measurements) -> bool:
+    """判断多组测量结果是否全部仅因五帧标准差超限而被拒收。"""
+    all_reasons: list[str] = []
+    for meas in measurements:
+        if not isinstance(meas, dict):
+            continue
+        views = meas.get('views')
+        if isinstance(views, dict):
+            for view in views.values():
+                if isinstance(view, dict):
+                    all_reasons.extend(r for r in (view.get('reasons') or ()) if r)
+        elif meas.get('reason'):
+            all_reasons.extend(part for part in str(meas['reason']).split('；') if part)
+    return bool(all_reasons) and all(is_frame_std_reason(r) for r in all_reasons)
+
+
+def format_std_recapture_failure(reason: str, recaptures: int) -> str:
+    """在最终失败原因中标明已原位重拍次数。"""
+    if recaptures <= 0:
+        return reason
+    suffix = f'（已原位重拍 {recaptures} 次）'
+    return reason if suffix in reason else f'{reason}{suffix}'
+
+
+def recapture_on_std_exceed(
+    capture_fn,
+    measure_fn,
+    *,
+    max_recaptures: int = STD_EXCEED_MAX_RECAPTURES,
+    on_recapture=None,
+):
+    """五帧标准差超限时原位重拍，最多再拍 max_recaptures 次；任一次合格即用该次。
+
+    measure_fn(images) 返回 (result, measurements)，measurements 可为单个报告 dict 或报告序列。
+    返回 (images, result, recaptures, std_exceeded_final)。
+    """
+    recaptures = 0
+    while True:
+        images = capture_fn(recaptures)
+        result, measurements = measure_fn(images)
+        meas_list = (measurements,) if isinstance(measurements, dict) else tuple(measurements or ())
+        if not is_std_exceed_only(*meas_list):
+            return images, result, recaptures, False
+        reasons = '；'.join(m['reason'] for m in meas_list if isinstance(m, dict) and m.get('reason'))
+        if recaptures >= max_recaptures:
+            return images, result, recaptures, True
+        recaptures += 1
+        logger.warning('五帧标准差超限，原位重拍第 %d/%d 次：%s', recaptures, max_recaptures, reasons)
+        if on_recapture is not None:
+            on_recapture(recaptures, max_recaptures, reasons, images, result)
 
 
 def measure_frames(frames, configs, std_max=0.3, *, rms_max=None, capture_times=None):

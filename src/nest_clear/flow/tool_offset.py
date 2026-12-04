@@ -858,11 +858,13 @@ class ToolOffset(DeviceSampling):
                     if any(abs(a - b) > tol for a, b in zip(actual, align_sess.last_target)):
                         return self.fail(f'工具到位超差：期望 {align_sess.last_target}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='100/110 工具到位核对', hint='检查 PLC 运动控制与到位公差。')
                 from nest_clear.baseline.runout import FRAME_COUNT
+                self.align_std_recaptures = 0
+                self.align_expected_target = expected if expected is not None else actual
                 self.start_call('calib_camera', {
                     'task_id': bb.read('task_id'),
                     'request_func': bb.read('request_func'),
                     'actual': actual,
-                    'target': expected if expected is not None else actual,
+                    'target': self.align_expected_target,
                     'iteration': s['shots'] + 1,
                     'frames_per_view': FRAME_COUNT,
                     'capture_after': time.monotonic(),
@@ -1506,8 +1508,51 @@ class ToolOffset(DeviceSampling):
                     code='CONEDEPTH-SIDE-DETECT',
                     where=f"工具 {s['tool']} 对刀识别（第 {s['shots']} 步）",
                 )
+            from nest_clear.baseline.runout import (
+                FRAME_COUNT,
+                STD_EXCEED_MAX_RECAPTURES,
+                format_std_recapture_failure,
+                is_std_exceed_only,
+            )
+            measurements = tuple(
+                m for m in (res.get('tool_measurement'), res.get('ref_measurement')) if m is not None
+            ) or ({'reason': res.get('reason')},)
+            reason = res.get('reason') or '对刀相机未能同时识别工具尖与标定尖'
+            if is_std_exceed_only(*measurements):
+                recaptures = getattr(self, 'align_std_recaptures', 0)
+                if recaptures < STD_EXCEED_MAX_RECAPTURES:
+                    self.align_std_recaptures = recaptures + 1
+                    logging.getLogger(__name__).warning(
+                        '工具 %s 对刀识别五帧标准差超限，原位重拍第 %d/%d 次：%s',
+                        s['tool'], self.align_std_recaptures, STD_EXCEED_MAX_RECAPTURES, reason,
+                    )
+                    ctx.events.emit(
+                        'tooloffset_std_recapture',
+                        task_id=bb.read('task_id'),
+                        tool=s['tool'],
+                        step=s['shots'],
+                        attempt=self.align_std_recaptures,
+                        max_recaptures=STD_EXCEED_MAX_RECAPTURES,
+                        reason=reason,
+                    )
+                    self.publish(
+                        s['phase'],
+                        f"工具 {s['tool']} 五帧标准差超限，原位重拍第 {self.align_std_recaptures}/{STD_EXCEED_MAX_RECAPTURES} 次",
+                    )
+                    self.start_call('calib_camera', {
+                        'task_id': bb.read('task_id'),
+                        'request_func': bb.read('request_func'),
+                        'actual': self.actual,
+                        'target': getattr(self, 'align_expected_target', self.actual),
+                        'iteration': s['shots'] + 1,
+                        'frames_per_view': FRAME_COUNT,
+                        'capture_after': time.monotonic(),
+                    }, 'tooloffset_calib_images')
+                    self.stage = 'capture_tool'
+                    return Status.RUNNING
+                reason = format_std_recapture_failure(reason, recaptures)
             return self.fail(
-                res.get('reason') or '对刀相机未能同时识别工具尖与标定尖',
+                reason,
                 code='TOOLOFFSET-SIDE-DETECT',
                 where=f"工具 {s['tool']} 对刀识别（第 {s['shots']} 步）",
                 hint='确认工具尖与标定尖均在对刀相机视野内且背光均匀。',

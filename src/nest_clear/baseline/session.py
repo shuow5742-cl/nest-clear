@@ -47,7 +47,14 @@ from nest_clear.baseline.focus_rules import (
     evaluate_camera_readiness,
     is_near_edge,
 )
-from nest_clear.baseline.runout import FRAME_COUNT, FRAME_QUALITY_PASSED, measure_station_tip_frames
+from nest_clear.baseline.runout import (
+    FRAME_COUNT,
+    FRAME_QUALITY_PASSED,
+    STD_EXCEED_MAX_RECAPTURES,
+    format_std_recapture_failure,
+    measure_station_tip_frames,
+    recapture_on_std_exceed,
+)
 from nest_clear.tooloffset.ref_tip_side import measure_ref_tip_frames, station_ref_config
 from nest_clear.tooltip.trident import TridentResult
 from nest_clear.tooltip.click import ClickResult, confirm_tip
@@ -1239,16 +1246,46 @@ class BaselineSession:
             self.measurement = None
             if name == "baseline_aux" and (not self.candidate or not self.candidate.get("p0")):
                 raise ValueError("请先建立基准")
-            images = self.cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT,
-                                           "capture_after": time.monotonic()})
-            self.frames = images
-            self._archive(images)
-            try:
-                ds, self.measurement = self._measure(images)
-                self.measurement["ref_cone_frames"] = measure_baseline_cone_frames(
-                    images.frames, station_ref_config(self.config), self.config.tool_calibration.frame_std_max_px)
-            finally:
-                images.frames.clear()  # Keep the selected frames for display and manual picks.
+            def _capture_measure(_attempt: int = 0):
+                return self.cameras.execute({"stage": "baseline_measure", "frames_per_view": FRAME_COUNT,
+                                             "capture_after": time.monotonic()})
+
+            recaptures = 0
+            std_exceeded_final = False
+            if name == "baseline_measure":
+                def _on_std_recapture(attempt: int, max_recaptures: int, reasons: str, old_images: Any, _res: Any) -> None:
+                    old_images.frames.clear()
+                    self.events.emit(
+                        "baseline_std_recapture",
+                        tool=self.tool,
+                        attempt=attempt,
+                        max_recaptures=max_recaptures,
+                        reason=reasons,
+                    )
+
+                images, (ds, self.measurement), recaptures, std_exceeded_final = recapture_on_std_exceed(
+                    _capture_measure,
+                    lambda img: (res := self._measure(img), (res[1],)),
+                    max_recaptures=STD_EXCEED_MAX_RECAPTURES,
+                    on_recapture=_on_std_recapture,
+                )
+                self.frames = images
+                self._archive(images)
+                try:
+                    self.measurement["ref_cone_frames"] = measure_baseline_cone_frames(
+                        images.frames, station_ref_config(self.config), self.config.tool_calibration.frame_std_max_px)
+                finally:
+                    images.frames.clear()  # Keep the selected frames for display and manual picks.
+            else:
+                images = _capture_measure()
+                self.frames = images
+                self._archive(images)
+                try:
+                    ds, self.measurement = self._measure(images)
+                    self.measurement["ref_cone_frames"] = measure_baseline_cone_frames(
+                        images.frames, station_ref_config(self.config), self.config.tool_calibration.frame_std_max_px)
+                finally:
+                    images.frames.clear()  # Keep the selected frames for display and manual picks.
             manual_pre: dict[str, ClickResult] = {}
             if self.measurement["rejected"]:
                 if name == "baseline_measure":
@@ -1272,8 +1309,11 @@ class BaselineSession:
                         )
                     if not can_use_pre_manual or not manual_pre:
                         self._push_rejected_measurement(images, ds, manual=False)
-                        raise ValueError(_format_measure_failure(
-                            self.measurement, self.config.tool_calibration.detection, self.cfg))
+                        failure_msg = _format_measure_failure(
+                            self.measurement, self.config.tool_calibration.detection, self.cfg)
+                        if std_exceeded_final:
+                            failure_msg = format_std_recapture_failure(failure_msg, recaptures)
+                        raise ValueError(failure_msg)
                 else:
                     target_views = ("side",) if name == "baseline_aux" else ("front", "side")
                     distortion = [reason for cam in target_views
