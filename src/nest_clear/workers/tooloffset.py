@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from autoweaver.worker import AsyncRequestWorker
 
-from nest_clear.tooloffset.detection import detect
+from nest_clear.tooloffset.detection import detect, refine_cross_center
 from nest_clear.baseline.tip_display import HOLD_TEXT, TipDisplay, TipDisplayConfig, display_frames
 from nest_clear.display.calibration import calibration_publisher, publish_view
 from nest_clear.record.live import write_live, write_tip_images
@@ -51,7 +51,8 @@ def _detect_rings_shm(shm_name: str, shape: tuple[int, ...], dtype_str: str, roi
         shm.close()
 
 RING_COLOR = (60, 220, 60)       # BGR: 绿色圆环中心与拟合线
-CROSS_COLOR = (220, 30, 220)     # 紫色十字中心
+CROSS_COLOR = (220, 30, 220)     # 紫色十字中心（旧）
+REFINED_CROSS_COLOR = (0, 0, 255)  # 红色精化十字中心（实际下针目标点）
 PRINCIPAL_COLOR = (255, 150, 0)  # 蓝色主点
 
 
@@ -162,7 +163,7 @@ def ellipse_points(target):
     return np.asarray(result)
 
 
-def render_annotations(image, targets, current, principal):
+def render_annotations(image, targets, current, principal, *, target_center='ring'):
     overlay = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     for target in targets:
         selected = target.index == current
@@ -170,10 +171,15 @@ def render_annotations(image, targets, current, principal):
         p = tuple(np.rint(target.ring_uv).astype(int))
         cv2.polylines(overlay, [np.rint(ellipse_points(target)).astype(np.int32)], True, color, thickness, cv2.LINE_AA)
         cv2.drawMarker(overlay, tuple(np.rint(target.cross_uv).astype(int)), color, cv2.MARKER_CROSS, 35 if selected else 15, thickness)
+        if target_center == 'cross':
+            used_uv = getattr(target, 'cross_refined_uv', None) or target.cross_uv
+            up = tuple(np.rint(used_uv).astype(int))
+            cv2.drawMarker(overlay, up, REFINED_CROSS_COLOR, cv2.MARKER_CROSS, 55 if selected else 22, 4 if selected else 2, cv2.LINE_AA)
+            cv2.circle(overlay, up, 16 if selected else 6, REFINED_CROSS_COLOR, 3 if selected else 1, cv2.LINE_AA)
         if selected:
             marker = np.asarray(target.marker, dtype=float)
             scale = (np.linalg.norm(marker[1]-marker[0]) + np.linalg.norm(marker[3]-marker[0])) / 8
-            center = np.asarray(target.ring_uv)
+            center = np.asarray(getattr(target, 'cross_refined_uv', None) or target.cross_uv if target_center == 'cross' else target.ring_uv)
             low = np.minimum(center - 5.5*scale, marker.min(axis=0)) - 8
             high = np.maximum(center + 5.5*scale, marker.max(axis=0)) + 8
             x0, y0 = np.rint(low).astype(int); x1, y1 = np.rint(high).astype(int)
@@ -185,8 +191,9 @@ def render_annotations(image, targets, current, principal):
     return overlay
 
 
-def render_crop(image, target, principal):
-    center = np.asarray(target.ring_uv)
+def render_crop(image, target, principal, *, target_center='ring'):
+    used_uv = getattr(target, 'cross_refined_uv', None) if target_center == 'cross' else None
+    center = np.asarray(used_uv if used_uv is not None else target.ring_uv)
     marker = np.asarray(target.marker)
     scale = np.mean([np.linalg.norm(marker[1]-marker[0]), np.linalg.norm(marker[3]-marker[0])]) / 4
     # 至少覆盖十字臂周围 6.5 mm，且完整包含相邻 ArUco。
@@ -206,6 +213,11 @@ def render_crop(image, target, principal):
     cv2.polylines(crop, [points], True, RING_COLOR, 1, cv2.LINE_AA)
     cv2.circle(crop, pixel(target.ring_uv), 3, RING_COLOR, -1, cv2.LINE_AA)
     cv2.drawMarker(crop, pixel(target.cross_uv), CROSS_COLOR, cv2.MARKER_CROSS, 13, 1, cv2.LINE_AA)
+    if target_center == 'cross':
+        actual_uv = used_uv if used_uv is not None else target.cross_uv
+        ap = pixel(actual_uv)
+        cv2.drawMarker(crop, ap, REFINED_CROSS_COLOR, cv2.MARKER_CROSS, 22, 2, cv2.LINE_AA)
+        cv2.circle(crop, ap, 6, REFINED_CROSS_COLOR, 2, cv2.LINE_AA)
     if x0 <= principal[0] < x1 and y0 <= principal[1] < y1:
         cv2.drawMarker(crop, pixel(principal), PRINCIPAL_COLOR, cv2.MARKER_CROSS, 20, 1, cv2.LINE_AA)
     # OpenCV 自带字体不支持中文。
@@ -216,16 +228,29 @@ def render_crop(image, target, principal):
             font = ImageFont.truetype(path, 16); break
         except OSError: continue
     else: font = ImageFont.load_default()
-    label = f'{target.label} 圆环-十字差 {target.cross_error_mm:.3f}mm'
+    q = getattr(target, 'cross_quality', None)
+    if target_center == 'cross' and q and q.get('ok'):
+        rc = q.get('ring_cross_mm')
+        rms = q.get('rms_mm')
+        gap = q.get('gap_mm')
+        rc_s = f'{rc:.3f}' if rc is not None else '-'
+        rms_s = f'{rms:.3f}' if rms is not None else '-'
+        gap_s = f'{gap:.3f}' if gap is not None else '-'
+        label = f'{target.label} 十字目标 环差{rc_s} RMS{rms_s} 错位{gap_s}mm'
+    else:
+        label = f'{target.label} 圆环-十字差 {target.cross_error_mm:.3f}mm'
     draw.rectangle((0,0,480,23), fill='white')
     draw.text((4,2), label, font=font, fill=(0,0,0))
     return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
 
 
-def _render_pickacc_fallback(annotated, raw, targets, current, principal):
+def _render_pickacc_fallback(annotated, raw, targets, current, principal, *, target_center='ring'):
     if current is None and targets:
-        nearest = min(targets, key=lambda target: math.dist(target.ring_uv, principal))
-        crop = render_crop(raw, nearest, principal)
+        nearest = min(targets, key=lambda target: math.dist(
+            (getattr(target, 'cross_refined_uv', None) or target.cross_uv) if target_center == 'cross' else target.ring_uv,
+            principal,
+        ))
+        crop = render_crop(raw, nearest, principal, target_center=target_center)
         label = f'总览 {nearest.label} 放大'
     else:
         # 当前靶未识别时放大主点附近的已标注画面，保留实际结果。
@@ -1043,37 +1068,55 @@ class ToolOffsetWorker(AsyncRequestWorker):
             targets = detect(image)
         principal = (float(ctx.calibration.K[0,2]), float(ctx.calibration.K[1,2]))
         prefix = session.get('kind', 'tooloffset')
-        annotated = render_annotations(image, targets, session['engine'].current, principal)
+        engine = session['engine']
+        target_center = getattr(engine, 'cfg', {}).get('target_center', 'ring') if prefix == 'pickacc' else 'ring'
+        if prefix == 'pickacc':
+            for t in targets:
+                refined_uv, quality = refine_cross_center(image, t)
+                t.cross_refined_uv = refined_uv
+                t.cross_quality = quality
+        annotated = render_annotations(image, targets, engine.current, principal, target_center=target_center)
         if prefix == 'pickacc' and payload.get('pose') is not None:
             from nest_clear.vision.geometry import pixel_to_module
-            cal = session['engine'].cal
+            cal = engine.cal
             pose = np.asarray(payload['pose'])
             center = np.asarray(pixel_to_module(*principal, pose, cal))
-            half = session['engine'].fine_half
+            half = engine.fine_half
             corners = np.asarray([center + [x, y, 0] for x, y in ((-half,-half),(half,-half),(half,half),(-half,half))])
             camera = (corners - (pose + cal.translation)) @ cal.rotation
             uv, _ = cv2.projectPoints(camera, np.zeros(3), np.zeros(3), cal.K, cal.distortion)
             cv2.polylines(annotated, [np.rint(uv.reshape(-1,2)).astype(np.int32)], True, (255,150,0), 4, cv2.LINE_AA)
         write_live(ctx.events.directory, prefix + '_latest', annotated)
-        current = next((t for t in targets if t.index == session['engine'].current), None)
+        current = next((t for t in targets if t.index == engine.current), None)
         crop = None
         if current is not None:
-            crop = render_crop(image, current, principal)
+            crop = render_crop(image, current, principal, target_center=target_center)
             write_live(ctx.events.directory, prefix + '_crop', crop)
         publisher = calibration_publisher(ctx) if prefix == 'pickacc' else None
         if publisher is not None:
             batch = f"pickacc-{session['directory']}-{session['shots']}"
             title = f"工具{session['tool']} 挑取精度 第{session['shots']}拍"
-            selected = session['engine'].current
+            selected = engine.current
             recognized = current is not None or (selected is None and bool(targets))
             result = '识别完成' if recognized else '识别失败'
             if crop is None:
-                crop, label = _render_pickacc_fallback(annotated, image, targets, selected, principal)
+                crop, label = _render_pickacc_fallback(annotated, image, targets, selected, principal, target_center=target_center)
             else:
                 label = f'{current.label} 放大'
             publisher.publish('cam1', annotated, title=f'{title} 全图 {result}', batch_id=batch)
             publisher.publish('cam2', crop, title=f'{title} {label}', batch_id=batch)
-        details = [{'target': t.label, 'ring_uv': t.ring_uv, 'cross_uv': t.cross_uv,
-                    'cross_error_mm': t.cross_error_mm, 'marker': t.marker} for t in targets]
+        details = []
+        for t in targets:
+            item = {
+                'target': t.label,
+                'ring_uv': t.ring_uv,
+                'cross_uv': t.cross_uv,
+                'cross_error_mm': t.cross_error_mm,
+                'marker': t.marker,
+            }
+            if hasattr(t, 'cross_refined_uv') or hasattr(t, 'cross_quality'):
+                item['cross_refined_uv'] = getattr(t, 'cross_refined_uv', None)
+                item['quality'] = getattr(t, 'cross_quality', None)
+            details.append(item)
         ctx.events.emit(prefix + '_detection', task_id=payload['task_id'], raw_path=raw, targets=details)
         return {'targets': targets, 'size': (image.shape[1], image.shape[0]), 'raw_path': raw}

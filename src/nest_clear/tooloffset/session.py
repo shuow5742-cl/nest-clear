@@ -115,6 +115,9 @@ class Session:
         w, h = self.image_size
         return .1*w <= uv[0] <= .9*w and .1*h <= uv[1] <= .9*h
 
+    def _target_uv(self, target):
+        return target.ring_uv
+
     def _move_next(self):
         mean, _, se = stats(self.samples)
         count = sum(not s['outlier'] for s in self.samples)
@@ -180,7 +183,7 @@ class Session:
         if self.phase == 'overview':
             if len(targets) < 2:
                 return self._fail('未找到标定卡：标定卡不在视野内/摆放不当/光源问题')
-            points = {i: pixel_to_module(*t.ring_uv, pose, self.cal)[:2] for i, t in targets.items() if i in self.nominal}
+            points = {i: pixel_to_module(*self._target_uv(t), pose, self.cal)[:2] for i, t in targets.items() if i in self.nominal}
             if len(points) < 2:
                 return self._fail('未找到标定卡：标定卡不在视野内/摆放不当/光源问题')
             matrix, trans, scale = fit_similarity([self.nominal[i] for i in points], list(points.values()))
@@ -193,7 +196,8 @@ class Session:
             return self._fail(f'无法识别目标 T{self.current:02d}，检查标定卡、光照和相机位置')
         if target.cross_error_mm > 2 * self.cfg['ring_cross_tol_mm']:
             return self._fail('目标识别质量差：标定卡打印/摆放/光源问题')
-        p = np.asarray(pixel_to_module(*target.ring_uv, pose, self.cal)[:2])
+        uv = self._target_uv(target)
+        p = np.asarray(pixel_to_module(*uv, pose, self.cal)[:2])
         if self.phase == 'edge':
             diff = p - self.measured[self.current]
             self.edges.append({'target': f'T{self.current:02d}', 'corner': self.corner,
@@ -208,7 +212,7 @@ class Session:
             corrected = self._clamp_pose((pose[0] + error[0], pose[1] + error[1], self.start[2]))
             if np.allclose(corrected, pose, atol=1e-9, rtol=0):
                 self.camera_clamped = True
-                if not self._in_image(target.ring_uv):
+                if not self._in_image(uv):
                     return self._fail('目标超出画面中央 80% 范围')
             elif self.retries >= 2:
                 return self._fail(f'目标 T{self.current:02d} 对中重试超限')
@@ -217,9 +221,9 @@ class Session:
                 self.target_pose = corrected
                 self.camera_clamped = self.camera_clamped or corrected != (pose[0] + error[0], pose[1] + error[1], self.start[2])
                 return 'continue'
-        if self.camera_clamped and not self._in_image(target.ring_uv):
+        if self.camera_clamped and not self._in_image(uv):
             return self._fail('目标超出画面中央 80% 范围')
-        self.target_uv = list(target.ring_uv)
+        self.target_uv = list(uv)
         self.measured[self.current] = p
         self.phase = 'tool'
         return 'tool'

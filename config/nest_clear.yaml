@@ -291,6 +291,9 @@ tool_offset:
 pick_accuracy:
   sheet: v6  # 12-02 用户定：V5 第一排不可达，改 V6；v5/v4/v3/v2 仍可选
   sheet_long_axis: y  # V3 纸面长边平行模组 Y；x 为横放
+  target_center: cross  # 12-04 用户定：下针目标点改为精化十字中心（cross）；可选 ring 保持旧圆环中心
+  cross_gross_tol_mm: 0.5  # 12-04 用户定：圆环与精化十字中心相差超过此值判“目标识别质量差”（防认错靶）
+  cross_fit_tol_mm: 0.05  # 12-04 用户定：十字臂拟合 RMS 或两段错位超过此值判“十字识别质量差”
   use_for_pick_z: true  # 12-02 用户定：挑取精度标定的下针 Z 用于主流程与测试模式
   paper_thickness_mm: 0.093  # 12-02 用户实测：10 张 0.93mm
   feeler_gauge_mm: 0.05  # 12-04 用户定：标定时用的塞尺厚度

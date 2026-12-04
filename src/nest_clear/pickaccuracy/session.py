@@ -18,6 +18,7 @@ DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
                 sheet='v6', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
+                target_center='cross', cross_gross_tol_mm=.5, cross_fit_tol_mm=.05,
                 feeler_gauge_mm=DEFAULT_FEELER_GAUGE_MM, target_clearance_mm=.10,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
@@ -62,6 +63,15 @@ class Session(OffsetSession):
         self.available = None
         self.retested = set(); self.failure = None; self.decision = {}; self.warnings = []
         self.attempt_count = 0
+        self.target_detail = None
+
+    def _target_uv(self, target):
+        if self.cfg.get('target_center') == 'cross':
+            refined = getattr(target, 'cross_refined_uv', None)
+            if refined is not None:
+                return refined
+            return getattr(target, 'cross_uv', target.ring_uv)
+        return target.ring_uv
 
     def _queue(self, indices, stage):
         self.queue += [(i, stage, None) for i in indices]
@@ -147,6 +157,7 @@ class Session(OffsetSession):
             self.current, self.plan, self.target_pose = index, (stage, corner), pose
             self.expected_uv, self.camera_clamped = uv, clamped
             self.target_uv = None
+            self.target_detail = None
             self.retries, self.phase = 0, 'center'
             return 'continue'
         return self._advance()
@@ -167,7 +178,7 @@ class Session(OffsetSession):
         self.image_size = image_size
         targets = {t.index:t for t in targets}
         if self.phase == 'overview':
-            points = {i:pixel_to_module(*t.ring_uv, pose, self.cal)[:2] for i,t in targets.items() if i in self.nominal}
+            points = {i:pixel_to_module(*self._target_uv(t), pose, self.cal)[:2] for i,t in targets.items() if i in self.nominal}
             if len(points) < 2: return self._fail('未找到标定卡')
             nominal = np.array([self.nominal[i] for i in points])
             measured = np.array(list(points.values()))
@@ -188,8 +199,30 @@ class Session(OffsetSession):
         target = targets.get(self.current)
         if target is None:
             return self._fail(f'无法识别目标 T{self.current:02d}')
-        if target.cross_error_mm > 2*self.cfg['ring_cross_tol_mm']: return self._fail('目标识别质量差')
-        point = np.asarray(pixel_to_module(*target.ring_uv, pose, self.cal)[:2])
+        if self.cfg.get('target_center') == 'cross':
+            if hasattr(target, 'cross_quality'):
+                q = target.cross_quality
+                refined = getattr(target, 'cross_refined_uv', None)
+                if refined is None or not q or not q.get('ok'):
+                    return self._fail('十字识别质量差：请清洁或更换靶纸')
+                ring_cross_mm = q.get('ring_cross_mm')
+                if ring_cross_mm is None:
+                    ring_cross_mm = target.cross_error_mm
+                if ring_cross_mm > self.cfg['cross_gross_tol_mm']:
+                    return self._fail('目标识别质量差')
+                rms_mm = q.get('rms_mm')
+                gap_h = q.get('gap_h_mm')
+                gap_v = q.get('gap_v_mm')
+                gap_mm = q.get('gap_mm')
+                fit_tol = self.cfg['cross_fit_tol_mm']
+                if rms_mm is None or rms_mm > fit_tol or (gap_mm is not None and gap_mm > fit_tol):
+                    return self._fail('十字识别质量差：请清洁或更换靶纸')
+            elif target.cross_error_mm > self.cfg['cross_gross_tol_mm']:
+                return self._fail('目标识别质量差')
+        else:
+            if target.cross_error_mm > 2*self.cfg['ring_cross_tol_mm']: return self._fail('目标识别质量差')
+        uv = self._target_uv(target)
+        point = np.asarray(pixel_to_module(*uv, pose, self.cal)[:2])
         expected = self.expected_uv if self.expected_uv is not None else (self.cal.K[0,2], self.cal.K[1,2])
         principal = np.asarray(pixel_to_module(*expected, pose, self.cal)[:2])
         error = point-principal
@@ -205,7 +238,16 @@ class Session(OffsetSession):
             self.retries += 1; self.target_pose = corrected
             self.camera_clamped = False
             return 'continue'
-        self.target_uv = list(target.ring_uv)
+        self.target_uv = list(uv)
+        detail = {'ring_uv': list(target.ring_uv)}
+        if hasattr(target, 'cross_uv') and target.cross_uv is not None:
+            detail['cross_uv'] = list(target.cross_uv)
+        if hasattr(target, 'cross_refined_uv'):
+            refined = target.cross_refined_uv
+            detail['cross_refined_uv'] = list(refined) if refined is not None else None
+        if hasattr(target, 'cross_quality'):
+            detail['quality'] = target.cross_quality
+        self.target_detail = detail
         self.measured[self.current] = point
         self.phase = 'tool'
         return 'tool'
@@ -216,7 +258,7 @@ class Session(OffsetSession):
         index, (stage, corner) = self.current, self.plan
         # 拟合点的 sent XY = 目标 + offset_ref；验证点额外包含待验证的补偿。
         residual = np.asarray(actual[:2]) - np.asarray(self.sent[:2])
-        return {
+        sample = {
             'target': f'T{index:02d}',
             'target_xy_mm': self.measured[index].tolist(),
             'camera_xyz_mm': [float(v) for v in getattr(self, 'capture_pose', self.target_pose)],
@@ -231,6 +273,9 @@ class Session(OffsetSession):
             'camera_clamped': bool(self.camera_clamped),
             'target_uv': self.target_uv,
         }
+        if self.target_detail:
+            sample.update(self.target_detail)
+        return sample
 
     def add_xy_sample(self, actual):
         """V2 第一步，记录 XY 对准样本。"""
