@@ -422,7 +422,8 @@ def _exposure_gate_config(value: Any) -> ExposureGateConfig:
     defaults = ExposureGateConfig()
     keys = [item.name for item in fields(ExposureGateConfig)]
     data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
-    for key in ("core_ratio", "min_clear_run_mm", "bg_inner_mm", "bg_outer_mm"):
+    for key in ("core_ratio", "min_clear_run_mm", "bg_inner_mm", "bg_outer_mm",
+                "easy_area_coef", "easy_fill_coef", "easy_bias"):
         data[key] = _number(data[key], f"{path}.{key}")
     if not 0 < data["core_ratio"] < 1:
         _fail(f"{path}.core_ratio", "须大于 0 且小于 1")
@@ -430,8 +431,9 @@ def _exposure_gate_config(value: Any) -> ExposureGateConfig:
         _fail(f"{path}.min_clear_run_mm", "须大于或等于 0")
     if not 0 <= data["bg_inner_mm"] < data["bg_outer_mm"]:
         _fail(f"{path}.bg_inner_mm", "须满足 0 ≤ 内半径 < 外半径")
-    if type(data["shadow_record"]) is not bool:
-        _fail(f"{path}.shadow_record", "应为布尔值")
+    for key in ("shadow_record", "skip_hard"):
+        if type(data[key]) is not bool:
+            _fail(f"{path}.{key}", "应为布尔值")
     return ExposureGateConfig(**data)
 
 

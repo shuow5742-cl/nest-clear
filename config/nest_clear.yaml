@@ -82,7 +82,11 @@ vision:
     min_clear_run_mm: 1.77  # 最长清晰段不超过此长度时判为层下
     bg_inner_mm: 0.104  # 背景环带距轮廓的内边界，mm
     bg_outer_mm: 0.278  # 背景环带距轮廓的外边界，mm
-    shadow_record: false  # 关门时只记录判别结果，不影响挑取
+    shadow_record: true  # 12-03 用户定开：关门时用低优先级子进程记录“开门会怎样”，忙则丢帧，不拖主流程
+    skip_hard: true  # 12-03 用户定：开门时不容易挑的也不挑
+    easy_area_coef: 2.556  # 易挑分 = a·ln(1+暗区mm²) + f·填充度 − b，≤0 判难挑（150 例标注拟合）
+    easy_fill_coef: 1.691
+    easy_bias: 2.211
   max_fine_targets: 10  # 每轮粗拍选出的精定位目标数
   fine_box_half_mm: 4.0  # 精定位框半宽，mm
   cap_ratio: 1.2  # 首次可去数量对应的尝试次数比例

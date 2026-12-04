@@ -13,6 +13,7 @@ from autoweaver.worker import AsyncRequestWorker
 
 from nest_clear.config import VisionConfig
 from nest_clear.vision import exposure_gate
+from nest_clear.vision.exposure_shadow import ShadowJudge
 from nest_clear.vision.detector import Detector, ModuleTarget, PixelTarget, postprocess
 from nest_clear.vision.geometry import Calibration, pixel_to_module, scale_um_per_px
 from nest_clear.guard import GuardError
@@ -95,6 +96,13 @@ class VisionWorker(AsyncRequestWorker):
         self.radius = radius
         self.maximum = maximum
         self.config = config
+        self._shadow = ShadowJudge() if config is not None and config.exposure_gate.shadow_record else None
+
+    def on_stop(self) -> None:
+        """关停影子进程池，不等待在途判别。"""
+        if self._shadow is not None:
+            with self._calibration_lock:
+                self._shadow.shutdown()
 
     def update_calibration(self, calibration: Calibration) -> None:
         with self._calibration_lock:
@@ -106,7 +114,11 @@ class VisionWorker(AsyncRequestWorker):
 
     def execute(self, payload: dict[str, Any]) -> Any:
         with self._calibration_lock:
-            return self._execute(payload)
+            result = self._execute(payload)
+            if self._shadow is not None and payload.get("work_action") in ("coarse", "fine"):
+                while (event := self._shadow.poll()) is not None:
+                    result.setdefault("exposure_gate_shadow_events", []).append(event)
+            return result
 
     def _execute(self, payload: dict[str, Any]) -> Any:
         """检测当前帧并以模组坐标复核待挑目标、过滤本盘已尝试目标。"""
@@ -151,19 +163,27 @@ class VisionWorker(AsyncRequestWorker):
                 for observation in observations:
                     if observation.status == "eligible" and not owns_target(observation.target.xyz[:2], center[:2], centers):
                         observation.status = "other_view"
-            if enabled or gate_config.shadow_record:
+            if enabled:
                 scale = self._frame_scale(pose)
                 image = payload["image"]
                 gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                result["exposure_gate_event"] = exposure_gate.apply(observations, gray, scale, gate_config, enabled=enabled)
+                result["exposure_gate_event"] = exposure_gate.apply(observations, gray, scale, gate_config, enabled=True)
+            elif self._shadow is not None:
+                scale = self._frame_scale(pose)
+                self._shadow.submit(observations, payload["image"], scale, gate_config, frame={
+                    "capture_id": payload.get("capture_id"), "task_id": payload.get("task_id"),
+                    "kind": payload["work_action"], "view": getattr(cycle, "view_index", 0) + 1,
+                })
             if payload["work_action"] == "fine":
                 by_candidate = {id(o.candidate): o for o in observations}
                 covered_in_box = False
+                hard_in_box = False
 
                 def passes_gate(candidate):
-                    nonlocal covered_in_box
+                    nonlocal covered_in_box, hard_in_box
                     reason = by_candidate[id(candidate)].reason
                     covered_in_box |= reason == "covered"
+                    hard_in_box |= reason == "hard"
                     return reason is None
 
                 fine = select_fine_target(
@@ -173,8 +193,11 @@ class VisionWorker(AsyncRequestWorker):
                     passes_gate=passes_gate if enabled else lambda c: by_candidate[id(c)].reason is None,
                     cfg=self.detector.config if isinstance(self.detector, HairDetector) else self.config.hair_detector,
                 )
-                if covered_in_box and fine.status == "fine_rejected":
-                    fine = replace(fine, status="fine_covered")
+                if fine.status == "fine_rejected":
+                    if covered_in_box:
+                        fine = replace(fine, status="fine_covered")
+                    elif hard_in_box:
+                        fine = replace(fine, status="fine_hard")
                 result["fine_result"] = fine
             result["elapsed_ms"] = (time.perf_counter() - start) * 1000
             result["um_per_px"] = self._frame_scale(pose) if scale is None else scale

@@ -794,7 +794,7 @@ class App:
         self.film_button.grid(row=0, column=1, sticky='e', padx=(0, 8))
         mode_controls = tk.Frame(pick.master, bg=WHITE)
         mode_controls.grid(row=1, column=1, sticky='ne', padx=(0, 8), pady=(2, 0))
-        self.exposure_gate_button = tk.Button(mode_controls, text='裸露筛选（层下不挑）：关',
+        self.exposure_gate_button = tk.Button(mode_controls, text='裸露筛选（层下/难挑不挑）：关',
                                          command=self.toggle_exposure_gate)
         self.exposure_gate_button.grid(row=0, column=0, sticky='e')
         self.film_reason = self.label(mode_controls, '', fg=MUTED)
@@ -3424,7 +3424,7 @@ class App:
         except (OSError, ValueError):
             exposure_enabled = False
         self.exposure_gate_button.config(
-            text='裸露筛选（层下不挑）：' + ('开' if exposure_enabled else '关'),
+            text='裸露筛选（层下/难挑不挑）：' + ('开' if exposure_enabled else '关'),
             bg='#fef0c7' if exposure_enabled else WHITE,
             fg='#b00020' if exposure_enabled else '#222222',
             disabledforeground='#b00020' if exposure_enabled else '#777777',
@@ -3502,7 +3502,8 @@ class App:
                        '不可去': self.val(picking, 'non_pickable_count'), '失败': self.val(picking, 'failed_count')}
         for name, value in pick_fields.items(): self.pick_values[name].config(text=str(value))
         if picking.get('exposure_gate'):
-            self.covered_count_label.config(text=f"层下 {self.val(picking, 'covered_count', default=0)}")
+            self.covered_count_label.config(text=f"层下 {self.val(picking, 'covered_count', default=0)}"
+                                            f" · 难挑 {self.val(picking, 'hard_count', default=0)}")
             self.covered_count_label.grid()
         else:
             self.covered_count_label.grid_remove()

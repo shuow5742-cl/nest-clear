@@ -741,7 +741,8 @@ def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=
     ]
     atomic(main_status_file(root), {'mode': '相机标定中', 'exposure_gate': active_gate, 'picking': {
         'tray':1,'view_index':10,'total_views':24,'coarse_shots':3,'removable_count':5,'red_count':1,'sent_count':7,
-        'exposure_gate': active_gate, 'covered_count': 2 if active_gate else 0},
+        'exposure_gate': active_gate, 'covered_count': 2 if active_gate else 0,
+        **({'hard_count': 1} if active_gate else {})},
         'last_reply_time':stamp,'last_reply_task_id':107,'last_reply_request_func':1,'last_reply_func':1,
         'recent_replies': [{'time': (now - timedelta(seconds=i)).isoformat(), 'task_id': task,
                             'request_func': request, 'reply_func': reply}

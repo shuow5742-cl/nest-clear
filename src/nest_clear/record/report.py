@@ -132,8 +132,9 @@ def _work_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
                          for key in (first, row.get("review_capture_id"))]
                 stats["failed_targets"].append((row.get("target_id"), names))
         elif event == "detection":
-            if "covered_count" in row:
-                stats["covered_count"] = stats.get("covered_count", 0) + row["covered_count"]
+            for key in ("covered_count", "hard_count"):
+                if key in row:
+                    stats[key] = stats.get(key, 0) + row[key]
             stats["rejections"].update(row.get("rejections", {}))
             if row.get("kind") == "coarse":
                 for candidate in row.get("candidates", []):
@@ -155,7 +156,7 @@ def _work_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
         kind = row.get("type")
         if kind == "fine":
             stats["fine"] += 1
-            if row.get("reason") not in ("ok", "fine_covered"):
+            if row.get("reason") not in ("ok", "fine_covered", "fine_hard"):
                 stats["fine_failures"][row.get("reason")] += 1
         elif kind == "coarse":
             stats["coarse"] += 1
@@ -206,10 +207,11 @@ def report(root: str | Path, day: date) -> str:
         rate = f"{stats['success'] / settled:.1%}" if settled else "无"
         status = "正常结束" if tray.get("status") == "normal" else "中断或进行中"
         covered = f"，层下 {stats['covered_count']} 次" if "covered_count" in stats else ""
+        hard = f"，难挑 {stats['hard_count']} 次" if "hard_count" in stats else ""
         lines.append(f"盘 {tray_id}：{status}，净耗时 {tray.get('net_s', 0):.1f} 秒，粗拍 {stats['coarse']} 次，精定位 {stats['fine']} 次，"
                      f"精定位失败 {dict(stats['fine_failures'])}，挑取 {stats['picks']} 次，"
                      f"成功 {stats['success']}、失败 {stats['failed']}、待判定 {stats['pending']}，"
-                     f"未下发 {stats['not_sent']}，范围外 {stats['out_of_range']} 根{covered}，成功率 {rate}，拒绝原因 {dict(stats['rejections'])}，缺图 {stats['missing']}，"
+                     f"未下发 {stats['not_sent']}，范围外 {stats['out_of_range']} 根{covered}{hard}，成功率 {rate}，拒绝原因 {dict(stats['rejections'])}，缺图 {stats['missing']}，"
                      f"上限视野 {stats['limits']}，回 10 判定 {stats['checks']}，"
                      f"回 60/9/10/999 次数 {stats['replies'].get(60, 0)}/{stats['replies'].get(9, 0)}/{stats['replies'].get(10, 0)}/{stats['replies'].get(999, 0)}")
         for target_id, names in stats["failed_targets"]:

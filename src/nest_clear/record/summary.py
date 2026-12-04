@@ -83,8 +83,9 @@ class TraySummary:
         d["last_mono"] = row["mono"]
         d["last_ts"] = row["ts"]
         if event == "detection":
-            if "covered_count" in row:
-                d["covered_count"] = d.get("covered_count", 0) + row["covered_count"]
+            for key in ("covered_count", "hard_count"):
+                if key in row:
+                    d[key] = d.get(key, 0) + row[key]
             d["out_of_range"] = d.get("out_of_range", 0) + row.get("status_counts", {}).get("out_of_range", 0)
             d["other_view"] = d.get("other_view", 0) + row.get("other_view_count", 0)
             d["scans"] += 1
@@ -115,7 +116,7 @@ class TraySummary:
             d["coarse_shots"] = d.get("coarse_shots", 0) + 1
         elif event == "work_cycle" and row.get("type") == "fine":
             d["fine_shots"] = d.get("fine_shots", 0) + 1
-            if row.get("reason") not in ("ok", "fine_covered"):
+            if row.get("reason") not in ("ok", "fine_covered", "fine_hard"):
                 reasons = d.setdefault("fine_failures", {})
                 reason = row.get("reason", "未知")
                 reasons[reason] = reasons.get(reason, 0) + 1

@@ -368,7 +368,11 @@ def picking_text(p):
     tray = val('tray_id','tray'); view = val('view_index','view'); total = val('total_views','total')
     if isinstance(view, int) and 'view_index' in p: view += 1
     text = f"第 {tray} 盘 · 视野 {view}/{total} · 粗拍 {val('coarse_shots')} 次 · 可去 {val('removable_count', 'n0')} · 红框 {val('red_count')} · 已下发 {val('sent_count', 'attempts')}"
-    return text + f" · 层下 {val('covered_count', default=0)}" if p.get('exposure_gate') else text
+    if p.get('exposure_gate'):
+        text += f" · 层下 {val('covered_count', default=0)}"
+        if 'hard_count' in p:
+            text += f" · 难挑 {val('hard_count', default=0)}"
+    return text
 
 # 父程序默认每 0.1 秒发布；30 秒容忍 300 个周期及短暂调度延迟。
 SUPERVISOR_STALE_SECONDS = 30

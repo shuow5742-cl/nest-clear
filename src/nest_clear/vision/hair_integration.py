@@ -53,8 +53,8 @@ def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Cal
 # OpenCV BGR：绿=要挑，黄=物理门拒绝，红=挑取失败；青=曾判成功但又出现（仍跳过并告警）。
 COLORS = {"eligible": (0, 255, 0), "rejected": (0, 255, 255),
           "failed": (0, 0, 255), "fine_failed": (0, 165, 255), "attempted": (255, 255, 0), "other_view": (128, 128, 128), "out_of_range": (255, 0, 0),
-          "covered": (255, 0, 255)}
-LABELS = {"eligible": "PICK", "rejected": "skip", "failed": "FAILED", "fine_failed": "FINE FAIL", "attempted": "PENDING", "other_view": "OTHER", "out_of_range": "OUT", "covered": "COVERED"}
+          "covered": (255, 0, 255), "hard": (0, 128, 255)}
+LABELS = {"eligible": "PICK", "rejected": "skip", "failed": "FAILED", "fine_failed": "FINE FAIL", "attempted": "PENDING", "other_view": "OTHER", "out_of_range": "OUT", "covered": "COVERED", "hard": "HARD"}
 
 
 def _chinese(image: np.ndarray, text: str, origin: tuple[int, int], color: tuple[int, int, int], size: int) -> None:
@@ -102,7 +102,7 @@ COARSE_LEGEND = (("PICK", COLORS["eligible"]), ("GATE", COLORS["rejected"]),
                  ("FAILED", COLORS["failed"]), ("FINE FAIL", COLORS["fine_failed"]),
                  ("PENDING", COLORS["attempted"]), ("OTHER", COLORS["other_view"]), ("OUT", COLORS["out_of_range"]),
                  (LABELS["covered"], COLORS["covered"]))
-_COARSE_LEGEND_WITHOUT_COVERED = COARSE_LEGEND[:-1]
+_COARSE_BASE_LEGEND = COARSE_LEGEND[:-1]
 
 
 def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None, ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *, info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None, pose=None, calibration=None) -> np.ndarray:
@@ -112,7 +112,8 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
     font_scale = 0.38 * factor
     thickness = max(1, round(factor))
     line_width = max(1, round(2 * factor))
-    legend_entries = _COARSE_LEGEND_WITHOUT_COVERED
+    legend_entries = _COARSE_BASE_LEGEND
+    has_hard = False
     for x1, y1, x2, y2 in ignore_regions:
         x1, y1, x2, y2 = map(round, (x1, y1, x2, y2))
         dash = max(4, round(10 * factor))
@@ -153,6 +154,8 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
         status = getattr(observation, "status", "other_view")
         if status == "covered":
             legend_entries = COARSE_LEGEND
+        elif status == "hard":
+            has_hard = True
         color = COLORS.get(status, COLORS["other_view"])
         poly = np.asarray(candidate.polygon, dtype=np.int32)
         if len(poly) >= 3 and observation.status != "other_view":
@@ -206,6 +209,8 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
         for i, text in enumerate(lines, 1):
             cv2.putText(image, text, (round(10*factor), round((22*i)*factor)), cv2.FONT_HERSHEY_SIMPLEX, font, (255,255,255), thickness, cv2.LINE_AA)
     if legend:
+        if has_hard:
+            legend_entries += ((LABELS["hard"], COLORS["hard"]),)
         _legend(image, legend_entries, factor)
     return image
 
@@ -285,7 +290,7 @@ def render_fine(image: np.ndarray, observations: list[Observation], result: obje
         if tool1 is None or tool2 is None:
             reason = info.get("not_sent_reason") or getattr(result, "status", "unknown")
             reasons = {"fine_empty": "空框", "fine_rejected": "门拒", "fine_point_outside": "点在框外", "fine_out_of_range": "超出可挑范围",
-                       "fine_covered": "层下", "ok": "等待下发", "reply_failed": "应答未提交"}
+                       "fine_covered": "层下", "fine_hard": "难挑", "ok": "等待下发", "reply_failed": "应答未提交"}
             _chinese(output, f"未下发：{reasons.get(reason, reason)}", (round(10*factor), round(80*factor)), (255,255,255), max(12,round(18*factor)))
     _legend(output, ((f"FINE VIEW {2*half_mm:g}x{2*half_mm:g}mm", FINE_VIEW_COLOR), ("PRINCIPAL", (255,255,255)),
                      ("COARSE PICK", (0,255,255)), ("SENT PICK", (255,255,0))), factor)

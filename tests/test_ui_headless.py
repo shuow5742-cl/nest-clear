@@ -561,10 +561,13 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         ui.refresh()
         assert ui.film_button.options['state'] == 'disabled'
         assert ui.exposure_gate_button.options['state'] == 'disabled'
+        assert ui.exposure_gate_button.options['text'] == '裸露筛选（层下/难挑不挑）：开'
         assert ui.film_reason.options['text'] == '挑毛进行中，本盘结束后可切换'
         end_tray(tmp_path)
         main['mode'] = '相机标定中'
+        main['picking'] = {'exposure_gate': True, 'covered_count': 2, 'hard_count': 1}
         ui.refresh()
+        assert ui.covered_count_label.options['text'] == '层下 2 · 难挑 1'
         assert ui.film_button.options['state'] == 'disabled'
         assert ui.film_reason.options['text'] == '主程序正在执行其他任务，空闲后可切换'
         ui.file_data = original_file_data

@@ -23,7 +23,7 @@ from .work_cycle import State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
 
-REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅", "covered": "层下"}
+REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅", "covered": "层下", "hard": "难挑"}
 FILM_COLOR_OVERRIDES = {"rejected": COLORS["fine_failed"]}
 
 
@@ -66,7 +66,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                 "responsibility": "OTHER" if obs.status == "other_view" else "本视野",
                 "status": obs.status, "rank": ranked.get(id(obs))})
         counts = Counter(c["status"] for c in candidates)
-        rejections = Counter(c["reject_reason"] for c in candidates if c["reject_reason"] and c["status"] != "covered")
+        rejections = Counter(c["reject_reason"] for c in candidates if c["reject_reason"] and c["status"] not in ("covered", "hard"))
         fields = {"task_id": bb.read("task_id"), "request_func": bb.read("request_func"),
                   "capture_id": bb.read("capture_id"), "kind": stage, "view": view + 1,
                   "elapsed_ms": detection.get("elapsed_ms"), "count": len(candidates),
@@ -79,8 +79,11 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
             event, decisions = gate_event
             if event == "exposure_gate_frame":
                 fields["covered_count"] = counts["covered"]
+                fields["hard_count"] = counts["hard"]
             ctx.events.emit(event, task_id=fields["task_id"], capture_id=fields["capture_id"],
                             kind=stage, view=view + 1, candidates=decisions)
+        for event, shadow_fields in detection.get("exposure_gate_shadow_events", ()):
+            ctx.events.emit(event, **shadow_fields)
         if stage == "fine" and result is not None:
             selected = next((obs for obs in observations if obs.candidate is result.candidate), None)
             if selected is not None and getattr(selected, "target_id", None) != getattr(coarse_target, "target_id", None):
@@ -95,7 +98,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                           fine_xyz=result.target_xyz,
                           coarse_fine_delta_mm=[b - a for a, b in zip(coarse_target.target.xyz, result.target_xyz)] if coarse_target and result.target_xyz is not None else None,
                           offset_mm=math.dist(coarse_target.target.xyz[:2], result.target_xyz[:2]) if coarse_target and result.target_xyz is not None else None,
-                          failure_reason=None if result.status in ("ok", "fine_covered") else result.status)
+                          failure_reason=None if result.status in ("ok", "fine_covered", "fine_hard") else result.status)
         ctx.events.emit("detection", **fields)
     except Exception:
         logger.exception("检测事件记录失败")
@@ -553,7 +556,8 @@ def work_branch(ctx: FlowContext) -> TreeNode:
         UnpackCapture(ctx),
         RecordCapture(ctx.events),
         CallWorker(ctx.board, "vision", lambda bb: {"image": bb.read("image"), "pose": bb.read("actual"),
-                   "work_action": bb.read("work_action"), "capture_id": bb.read("capture_id"), "cycle": bb.read("work_cycle"),
+                   "work_action": bb.read("work_action"), "capture_id": bb.read("capture_id"), "task_id": bb.read("task_id"),
+                   "cycle": bb.read("work_cycle"),
                    "scan": ctx.path[bb.read("work_cycle").view_index], "scan_path": ctx.path},
                    "detection", name="检测并换算目标"),
         FinishCapture(ctx),

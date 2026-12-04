@@ -84,10 +84,22 @@ def frame():
 def detection(frame, cycle, *, stage="coarse", candidates=None, shadow=False, scan_path=None):
     image, original, cal, config = frame
     detector = SimpleNamespace(detect=lambda _: original if candidates is None else candidates)
-    vision = replace(config.vision, exposure_gate=ExposureGateConfig(shadow_record=shadow))
+    # 此组沿用 T160 的层下用例，原有细线按 T165 规则属于难挑。
+    vision = replace(config.vision, exposure_gate=ExposureGateConfig(shadow_record=shadow, skip_hard=False))
     worker = VisionWorker(detector, cal, 1, 10, vision)
-    return worker.execute({"image": image, "pose": POSE, "work_action": stage, "cycle": cycle,
-                           "scan": POSE, "scan_path": scan_path})
+    payload = {"image": image, "pose": POSE, "work_action": stage, "cycle": cycle,
+               "scan": POSE, "scan_path": scan_path, "capture_id": "cap-1"}
+    try:
+        first = worker.execute(payload)
+        if shadow and not first.get("exposure_gate_shadow_events") and worker._shadow._pending is not None:
+            worker._shadow._pending[0].result(timeout=15)
+            second = worker.execute(dict(payload, capture_id="cap-2"))
+            events = [(event, fields) for event, fields in second["exposure_gate_shadow_events"]
+                      if fields["capture_id"] == payload["capture_id"]]
+            return dict(first, exposure_gate_shadow_events=events)
+        return first
+    finally:
+        worker.on_stop()
 
 
 def new_cycle(frame, enabled=False):
@@ -97,7 +109,7 @@ def new_cycle(frame, enabled=False):
     return cycle
 
 
-def finish_coarse(frame, cycle, result):
+def finish_coarse(frame, cycle, result, *, capture_id="cap-1"):
     image, _, cal, config = frame
     events = Events()
     published = []
@@ -105,7 +117,7 @@ def finish_coarse(frame, cycle, result):
     ctx = SimpleNamespace(events=events, config=config, path=[POSE], calibration=cal, publisher=publisher)
     leaf = FinishCapture(ctx)
     leaf._blackboard = Board(work_cycle=cycle, detection=result, work_action="coarse", actual=POSE, image=image,
-                             task_id=17, capture_id="cap-1", capture_shot=1, next_index=0)
+                             task_id=17, capture_id=capture_id, capture_shot=1, next_index=0)
     leaf.perform()
     assert len(published) == 1
     return events.rows, published[0]
@@ -200,16 +212,17 @@ def test_shadow_keeps_status_and_push_bytes_and_only_adds_frame_event(frame, mon
     off, shadow = new_cycle(frame), new_cycle(frame)
     before = detection(frame, off)
     after = detection(frame, shadow, shadow=True)
-    assert run.call_count == 2
+    run.assert_not_called()
     assert [o.status for o in after["observations"]] == [o.status for o in before["observations"]]
     # Elapsed time is normally variable. Fix it when comparing detection event payloads.
     before["elapsed_ms"] = after["elapsed_ms"] = 0
-    old_events, old_bytes = finish_coarse(frame, off, before)
-    new_events, new_bytes = finish_coarse(frame, shadow, after)
+    old_events, old_bytes = finish_coarse(frame, off, before, capture_id="cap-2")
+    new_events, new_bytes = finish_coarse(frame, shadow, after, capture_id="cap-2")
     assert new_bytes == old_bytes
     assert [(name, row) for name, row in new_events if name != "exposure_gate_shadow"] == old_events
     events = [row for name, row in new_events if name == "exposure_gate_shadow"]
     assert len(events) == 1
+    assert events[0]["capture_id"] == "cap-1"
     assert [item["would_cover"] for item in events[0]["candidates"]] == [False, True]
     assert all("covered" not in item for item in events[0]["candidates"])
 
@@ -232,11 +245,17 @@ def test_gate_only_judges_eligible_candidates_in_current_view(frame, monkeypatch
     result = detection(frame, new_cycle(frame, enabled), shadow=not enabled, scan_path=[POSE, neighbor])
     observations = result["observations"]
     assert [obs.status for obs in observations] == ["eligible", "other_view", "rejected"]
-    event, decisions = result["exposure_gate_event"]
-    assert event == ("exposure_gate_frame" if enabled else "exposure_gate_shadow")
+    if enabled:
+        event, decisions = result["exposure_gate_event"]
+        assert event == "exposure_gate_frame"
+        exposure_gate.judge.assert_called_once()
+        assert exposure_gate.judge.call_args.args[1] is frame[1][0]
+    else:
+        (event, fields), = result["exposure_gate_shadow_events"]
+        assert event == "exposure_gate_shadow"
+        decisions = fields["candidates"]
+        exposure_gate.judge.assert_not_called()
     assert [item["identity"] for item in decisions] == [observations[0].identity]
-    exposure_gate.judge.assert_called_once()
-    assert exposure_gate.judge.call_args.args[1] is frame[1][0]
 
 
 def test_exposure_mode_uses_its_own_state_and_only_the_shared_tray_marker(tmp_path):
