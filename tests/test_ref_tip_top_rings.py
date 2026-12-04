@@ -218,3 +218,20 @@ def test_ref_tip_top_rings_field_regression_6000us_and_views5():
         med = tuple(float(v) for v in np.median(pts, axis=0))
         ref = seg["rings"]["median_uv"]
         assert math.hypot(med[0] - ref[0], med[1] - ref[1]) <= 3.0, seg["key"]
+
+
+@pytest.mark.parametrize("clamp_px", [None, 2.0])
+def test_ref_tip_top_rings_sector_boundary_with_glare(clamp_px):
+    """同位姿橙色扇区、径向亮边及碎屑干扰下，外推应落在同一锥尖。"""
+    # 2026-12-04，005148_27592 的 s03 f1/f4，原图裁剪原点 (2290, 1874)。
+    # 两张原始裁剪在旧算法下分别锁到不同的伪圆心。
+    detector = RefTipTopRingsDetector(RefTipTopRingsConfig(min_rings=8, flat_top_clamp_px=clamp_px))
+    data = Path(__file__).parent / "data"
+    points = []
+    for name in ("reftip_sector_f1.png", "reftip_sector_f4.png"):
+        result = detector.detect(cv2.imread(str(data / name)))
+        assert result.focused, result.diagnostic
+        assert result.ring_count >= 15
+        assert math.dist(result.point_uv, (243.1, 229.0)) < 1.0
+        points.append(result.point_uv)
+    assert math.dist(*points) < 0.5
