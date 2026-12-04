@@ -297,4 +297,5 @@ def test_first_tool_v4_cycle_without_existing_compensation(rig, registers, accep
     assert result['sheet'] == 'v4'
     # PLC REAL32 坐标存在单精度舍入误差。
     assert result['constant_xy'] == pytest.approx([0.02, -0.01], abs=1e-5)
-    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.043)
+    # 12-04 起 feeler_clearance_adjust=false：下针深度 = 读数 −8.0 − 纸厚 0.093 − 塞尺间隙 0.02
+    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.113)

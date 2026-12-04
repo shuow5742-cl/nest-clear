@@ -1042,13 +1042,15 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _fail('pick_accuracy.sheet', '须为 v2、v3、v4、v5 或 v6')
     if accuracy['sheet_long_axis'] not in ('x', 'y'):
         _fail('pick_accuracy.sheet_long_axis', '须为 x 或 y')
+    if type(accuracy['feeler_clearance_adjust']) is not bool:
+        _fail('pick_accuracy.feeler_clearance_adjust', '须为布尔值')
     if type(accuracy['use_for_pick_z']) is not bool:
         _fail('pick_accuracy.use_for_pick_z', '须为布尔值')
     if accuracy['target_center'] not in ('cross', 'ring'):
         _fail('pick_accuracy.target_center', '须为 cross 或 ring')
     nonnegative_accuracy = ('z_flat_tol_mm', 'paper_thickness_mm', 'z_plane_max_resid_mm', 'z_plane_loo_mm')
     for key in accuracy_defaults:
-        if key in ('sheet', 'sheet_long_axis', 'use_for_pick_z', 'target_center'):
+        if key in ('sheet', 'sheet_long_axis', 'use_for_pick_z', 'target_center', 'feeler_clearance_adjust'):
             continue
         if key in ('max_points', 'min_points_a', 'min_points_b', 'min_infield_corners', 'z_settle_samples'):
             bounds = {'max_points': (1, 1000), 'min_points_a': (3, 9), 'min_points_b': (3, 16), 'min_infield_corners': (0, 4), 'z_settle_samples': (2, 100)}

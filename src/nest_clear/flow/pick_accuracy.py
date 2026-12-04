@@ -203,7 +203,8 @@ class PickAccuracy(ToolOffset):
                 e = s['engine']
                 message = '工具已到位，调整好后按【计算补偿】'
                 if e.is_v3:
-                    message = '点动针尖对准目标。' + feeler_instruction(e.cfg['feeler_gauge_mm'], '计算补偿')
+                    message = ('点动针尖对准目标并下降到标定位置，再按【计算补偿】（按下时的 PLC 实时 Z 原样记为标定读数，下针深度 = 读数 − 纸厚 − 塞尺间隙）'
+                               if not e.cfg.get('feeler_clearance_adjust', True) else '点动针尖对准目标。' + feeler_instruction(e.cfg['feeler_gauge_mm'], '计算补偿'))
                 self.publish('tool_in_place', message)
                 return Status.RUNNING
             return self.fail('挑取精度标定收到错序功能码',False)
