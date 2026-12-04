@@ -455,13 +455,14 @@ def _require_tooltip_reference(bb):
     return ref_points
 
 
-def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0), *, observation_xyz=None):
-    """换针对刀前复核标定尖，检查当前与移动后的保守竖直间隙并仅拦明显识别错误。"""
+def _evaluate_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0), *, observation_xyz=None):
+    """计算换针对刀当前与移动后的保守竖直间隙，并在识别异常时直接报错。"""
     ref_points = _require_tooltip_reference(bb)
     baseline = bb.read("tooltip_baseline", None)
     jacobians = {view.name: view.jacobian for view in baseline.views} if baseline is not None else {}
     align_cfg = ctx.config.tool_offset.get("align", {})
     min_gap = float(align_cfg.get("min_gap_mm", 1.0))
+    align_clearance = float(align_cfg.get("align_clearance_mm", 2.0))
     from nest_clear.baseline.session import station_scales_um_per_px
     from nest_clear.tooloffset.alignment import AlignConfig, evaluate_collision_gap
     from nest_clear.tooltip.ref_cone_gap import ClearanceRecognitionError, OnlineJacobianEstimator
@@ -510,17 +511,110 @@ def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0), *, obser
     except (ValueError, np.linalg.LinAlgError) as exc:
         fail(str(exc), "检查两路标定尖视野及识别状态。")
 
-    # PLC 的 Z− 是下行。即使相机模型的 Z 符号相反，仍按至少相同的间隙缩减量约束下行。
-    down_gap = cur_eval.conservative_gap_mm + min(0.0, float(move_xyz[2]))
-    gap = min(down_gap, pred_eval.conservative_gap_mm)
-    worst_eval = cur_eval if down_gap <= pred_eval.conservative_gap_mm else pred_eval
+    pure_up = abs(float(move_xyz[0])) <= 1e-9 and abs(float(move_xyz[1])) <= 1e-9 and float(move_xyz[2]) > 0.0
+    if pure_up:
+        gap = pred_eval.conservative_gap_mm
+        worst_eval = pred_eval
+    else:
+        # PLC 的 Z− 是下行。即使相机模型的 Z 符号相反，仍按至少相同的间隙缩减量约束下行。
+        down_gap = cur_eval.conservative_gap_mm + min(0.0, float(move_xyz[2]))
+        gap = min(down_gap, pred_eval.conservative_gap_mm)
+        worst_eval = cur_eval if down_gap <= pred_eval.conservative_gap_mm else pred_eval
     if isinstance(live_session, dict):
         live_session["last_clearance"] = {**worst_eval.to_dict(), "conservative_gap_mm": gap}
+    return gap, min_gap, align_clearance, worst_eval, cur_eval, jacobians, params
+
+
+def _check_tooltip_collision(ctx, bb, points, move_xyz=(0.0, 0.0, 0.0), *, observation_xyz=None):
+    """换针对刀前复核标定尖，检查当前与移动后的保守竖直间隙并仅拦明显识别错误。"""
+    gap, min_gap, _, worst_eval, _, _, _ = _evaluate_tooltip_collision(
+        ctx, bb, points, move_xyz, observation_xyz=observation_xyz,
+    )
     if gap < min_gap:
         fail(
             f"标准尖间隙不足（保守竖直间隙 {gap:.3f} mm < {min_gap:g} mm，余量 {worst_eval.uncertainty_margin_mm:.3f} mm）",
             "请抬高工具 Z 坐标或调整工具高度后重试。",
         )
+
+
+def _plan_tooltip_clearance_lift(ctx, bb, session, actual, points, delta, cfg, where):
+    """当保守间隙低于安全下限时，按 T170 原则先保持 XY 只抬 Z 至 align_clearance_mm；抬不上去或连抬 2 次仍不足才失败。"""
+    gap, min_gap, align_clearance, worst_eval, cur_eval, jacobians, params = _evaluate_tooltip_collision(
+        ctx, bb, points, delta,
+    )
+    current_gap = cur_eval.conservative_gap_mm
+    current_safe = current_gap >= min_gap
+    if current_safe and gap >= min_gap:
+        return None
+    lifts = int(session.get("clearance_lifts", 0))
+    hint = "请抬高工具 Z 坐标或调整工具高度后重试。"
+    has_xy = bool(np.any(np.abs(delta[:2]) > 1e-9))
+    if current_safe and not has_xy:
+        suffix = f"（已抬升 Z {lifts} 次）" if lifts else ""
+        fail(
+            f"标准尖间隙不足（保守竖直间隙 {gap:.3f} mm < {min_gap:g} mm，余量 {worst_eval.uncertainty_margin_mm:.3f} mm）{suffix}",
+            hint,
+        )
+    failure = f"标准尖间隙不足：已尝试抬高 Z 仍不足（已抬升 Z {lifts} 次"
+    if lifts >= 2:
+        fail(
+            f"{failure}，最新保守竖直间隙 {min(current_gap, gap):.3f} mm < {min_gap:g} mm）",
+            hint,
+        )
+    try:
+        _check_move_budget(session, cfg)
+    except GuardError as exc:
+        fail(f"{failure}，{exc.what}）", hint)
+
+    from nest_clear.baseline.focus_rules import FOCUS_DEFAULTS
+    from nest_clear.tooloffset.alignment import evaluate_collision_gap
+
+    visual = view_settings()
+    edge_margin_px = float(visual.get("edge_margin_px", FOCUS_DEFAULTS["edge_margin_px"]))
+    mm_per_px = _view_scales_mm_per_px(visual)
+    ceilings = []
+    for view in ("front", "side"):
+        uv = points.get(view)
+        if uv is None:
+            continue
+        jac = jacobians.get(view)
+        slope = float(jac[1][2]) if jac is not None and jac[1][2] else (-1.0 / mm_per_px[view])
+        margin = float(uv[1]) - edge_margin_px
+        ceilings.append(float(actual[2]) + max(0.0, margin) / -slope if slope < 0 else (float(actual[2]) if margin < 0 else math.inf))
+    z_ceiling = min(ceilings) if ceilings else math.inf
+
+    ref_points = _require_tooltip_reference(bb)
+    lift_target = np.array([float(actual[0]), float(actual[1]), float(actual[2])], dtype=float)
+    pred_gap = current_gap
+    lift_gap = max(align_clearance, min_gap)
+    if current_safe and current_gap >= lift_gap:
+        lift_gap = current_gap + (min_gap - gap)
+    for _ in range(3):
+        if pred_gap >= lift_gap:
+            break
+        lift_mm = (lift_gap - pred_gap) + 0.2
+        lift_target[2] += lift_mm
+        try:
+            _guard_tooltip_position(lift_target, cfg, f"{where}（间隙不足抬升 Z）")
+        except GuardError as exc:
+            fail(f"{failure}，{exc.what}）", hint)
+        if lift_target[2] > z_ceiling:
+            fail(
+                f"{failure}，抬升目标 Z={lift_target[2]:.3f} mm 超出两路相机上边缘允许范围 {z_ceiling:.3f} mm）",
+                hint,
+            )
+        lift_delta = tuple(float(t - a) for t, a in zip(lift_target, actual))
+        try:
+            pred_eval, _ = evaluate_collision_gap(points, ref_points, jacobians, lift_delta, **params)
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            fail(f"{failure}，{exc}）", hint)
+        pred_gap = pred_eval.conservative_gap_mm
+    if pred_gap < lift_gap:
+        fail(
+            f"{failure}，纯抬 Z 后预测保守间隙仅 {pred_gap:.3f} mm < {lift_gap:g} mm）",
+            hint,
+        )
+    return lift_target, pred_gap, gap
 
 
 def publish_tip_display(ctx, points, focus, measurement=None):
@@ -996,7 +1090,28 @@ class ConfirmCalibration(TreeNode):
         if not aligned:
             _check_move_budget(session, cfg)
         _guard_tooltip_position(target, cfg, where)
-        _check_tooltip_collision(self.ctx, bb, points, delta)
+        lift = _plan_tooltip_clearance_lift(self.ctx, bb, session, actual, points, delta, cfg, where)
+        self.clearance_lift = lift is not None
+        if lift is not None:
+            lift_target, pred_gap, before_gap = lift
+            self.take_probe_sample = False
+            self.fine_alignment = False
+            aligned = False
+            target = lift_target
+            delta = target - actual
+            stage = '防撞抬升'
+            message = f'标准尖间隙不足，先抬高 Z 再识别（Z {actual[2]:.3f}→{target[2]:.3f} mm，预测间隙 {before_gap:.3f}→{pred_gap:.3f} mm）'
+            logger.warning('工具 %s 换针对刀%s', session['tool'], message)
+            self.ctx.events.emit(
+                'tooltip_clearance_lift',
+                task_id=bb.read('task_id'),
+                tool=session['tool'],
+                actual=actual.tolist(),
+                target=target.tolist(),
+                gap_before_mm=before_gap,
+                gap_after_mm=pred_gap,
+                lift_count=int(session.get('clearance_lifts', 0)) + 1,
+            )
         self.aligned, self.target, self.delta, self.stage = aligned, target, delta, stage
         self.sample = {'actual': actual.tolist(), 'points': {k: list(v) for k, v in points.items()}}
         visual = view_settings()
@@ -1049,9 +1164,13 @@ class ConfirmCalibration(TreeNode):
         coords = {}
         if self.aligned:
             row.update(target=None, auto_confirmed=auto_confirmed)
-            session.update(ended=True, aligned_position=tuple(bb.read('actual')), auto_confirmed=auto_confirmed)
+            session.update(ended=True, aligned_position=tuple(bb.read('actual')), auto_confirmed=auto_confirmed, clearance_lifts=0)
             func = 111 if session['tool'] == 1 else 121
         else:
+            if getattr(self, 'clearance_lift', False):
+                session['clearance_lifts'] = int(session.get('clearance_lifts', 0)) + 1
+            else:
+                session['clearance_lifts'] = 0
             if self.take_probe_sample:
                 session['probe_samples'].append(self.sample)
             if self.fine_alignment:

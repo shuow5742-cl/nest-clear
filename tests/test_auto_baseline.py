@@ -693,11 +693,13 @@ def test_scale_mode_extra_margin_blocks_lateral_probe(plc_loop):
     camera.model = GuardFocusPlanes(15)
     camera.cone_rows = physical_cone_rows(497)
     start = (*START[:2], 1.)
-    assert request(100, start) == 131  # predicted ~0.62 mm clears 0.50, but not 0.65
-    assert registers.writes == [40935, 40934, 40933]
+    # T171: 比例尺模式保守间隙不足安全下限时，先保持 XY 只抬 Z 至 align_clearance_mm 再识别，而非直接报 131
+    assert request(100, start) == 100
+    lifted = registers.read_real32_block(40948, 3)
+    assert lifted[:2] == pytest.approx(start[:2], abs=1e-4)
+    assert lifted[2] > start[2] + 0.5
     state = events.status.data['auto_baseline']
-    assert '间隙不足' in state['message']
-    assert '0.5mm（比例尺模式）' in state['message']
+    assert '抬升 Z' in state['message']
     assert .5 < state['cone_clearance']['front']['mm'] + .2 < .65
 
 

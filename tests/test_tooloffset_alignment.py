@@ -695,14 +695,21 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             xyz, lineage, chain = prepare_baseline(app.config, tmp_path / 'camera.yaml', 1, old_baseline.p0)
             baseline = replace(old_baseline, offset_xyz=xyz, tool_offset_lineage_id=lineage, baseline_chain_id=chain)
             save_baseline(baseline, baseline_file, tool=1, source='test')
-            # 7) 40905=2（换针对刀）防撞与缺标定尖均回 131
+            # 7) 40905=2（换针对刀）防撞：T171 间隙不足先纯抬 Z，无法继续抬升或连抬 2 次仍不足才回 131；缺标定尖回 131
             plc.set_actual_xyz((100.0, 30.0, -6.8))
             # baseline target_uv=(320, 280), ref_uv=(320, 430), 间隙 = (430-280)/50 = 3.0mm;
-            # 让针尖向下错位 tip_offset_z = -2.5mm，实测间隙 0.5mm 小于 1mm。
+            # 让针尖向下错位 tip_offset_z = -2.5mm，实测间隙 0.5mm 小于 1mm -> 先保持 XY 纯抬 Z。
             state["tooltip_tip_offset"] = [0.0, 0.0, -2.5]
+            rep_lift1 = plc.wait_reply(plc.request(100, tool_id=2), 8)
+            assert (rep_lift1["func_code"], rep_lift1["pc_tool_id"]) == (100, 2)
+            assert rep_lift1["calibration1_xyz"][:2] == pytest.approx((100.0, 30.0), abs=1e-4)
+            assert rep_lift1["calibration1_xyz"][2] > -6.8
+            # 模拟抬升后仍被卡住（仍维持低位间隙不足），再抬 1 次后第 3 次报 131 且含“已尝试抬高 Z 仍不足”
+            rep_lift2 = plc.wait_reply(plc.request(100, tool_id=2), 8)
+            assert (rep_lift2["func_code"], rep_lift2["pc_tool_id"]) == (100, 2)
             rep_col2 = plc.wait_reply(plc.request(100, tool_id=2), 8)
             assert (rep_col2["func_code"], rep_col2["pc_tool_id"]) == (131, 2)
-            assert "间隙不足" in app.events.status.data["tooltip"]["message"]
+            assert "已尝试抬高 Z 仍不足" in app.events.status.data["tooltip"]["message"]
 
             state["tooltip_tip_offset"] = [0.0, 0.0, 0.0]
             state["hide_cone"] = True

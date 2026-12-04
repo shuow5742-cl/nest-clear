@@ -113,11 +113,21 @@ def _missing_tip_details(sample, names=VIEWS):
 
 
 class AutoSearch:
-    def __init__(self, config, travel=None, mm_per_px=None, *, station_xy_half_mm=None, station_z_max_mm=0.0):
+    def __init__(
+        self,
+        config,
+        travel=None,
+        mm_per_px=None,
+        *,
+        station_xy_half_mm=None,
+        station_z_max_mm=0.0,
+        align_clearance_mm=2.0,
+    ):
         self.cfg = config
         self.travel = travel
         self.station_xy_half_mm = float(config.xy_hard_limit_mm if station_xy_half_mm is None else station_xy_half_mm)
         self.station_z_max_mm = float(station_z_max_mm)
+        self.align_clearance_mm = float(align_clearance_mm)
         self.stage = 'prepare'
         self.round = 0
         self.moves = 0
@@ -266,6 +276,78 @@ class AutoSearch:
                 clearance=self.current.clearance.reproject(self.mm_per_px, self.guard_jacobians),
             )
 
+    def _z_upper_ceiling(self, current):
+        z = current.xyz[2]
+        ceilings = []
+        for name in VIEWS:
+            uv = current.views[name]['uv']
+            if uv is None:
+                detail = _missing_tip_details(current, (name,))
+                raise AutoBaselineFailed(f'{detail}未识别到针尖，无法预测 Z 上限，请调整视野')
+            # Before the first Z probe, assume motion toward the top edge in
+            # both views at their calibrated pixel/mm scale.
+            slope = self.vertical_slopes.get(name, -1 / self.mm_per_px[name])
+            margin = uv[1] - self.cfg.edge_margin_px
+            ceiling = z + max(0., margin) / -slope if slope < 0 else z if margin < 0 else math.inf
+            ceilings.append(ceiling)
+        return min(ceilings)
+
+    def _lift_z_for_clearance(self, target, *, center=False):
+        """保守间隙低于安全下限时，先保持 XY 只抬 Z 至 align_clearance_mm 并重新识别；最多连续抬 2 次。"""
+        lifts = 0
+        lifted_z_travel = 0.0
+        while True:
+            current = self.current
+            z = current.xyz[2]
+            want = float(target[2])
+            self.guard_target_z = want
+            clearance = self.cone_gap()
+            if clearance is None:
+                return target
+            current = self.current
+            threshold = self.cfg.min_clearance_mm
+            floor = z + threshold - clearance
+            wire_want = min(want, float(np.float32(want)))
+            self.guard_predicted_mm = clearance + wire_want - z
+            # 当前安全时，纯 Z 行程仍由 constrain_z 限制。
+            if floor <= z and (tuple(target[:2]) == current.xyz[:2] or wire_want >= floor - 1e-9):
+                return target
+            if lifts >= 2:
+                self.guard_error_kind = '间隙不足'
+                margin = self.guard_evaluation.uncertainty_margin_mm if self.guard_evaluation else 0.0
+                raise AutoBaselineFailed(
+                    f'标准尖间隙不足：已尝试抬高 Z 仍不足（连续抬升 Z {lifts} 次后预测保守间隙 '
+                    f'{min(clearance, self.guard_predicted_mm):.3f}mm，余量 {margin:.3f}mm，低于下限 {threshold:g}mm，'
+                    f'{current.clearance.mode}）'
+                )
+            lift_target_z = self.wire_inside(z + max(0.0, self.align_clearance_mm - clearance), lower=True)
+            if lift_target_z <= z + 1e-9:
+                shortfall = threshold - min(clearance, self.guard_predicted_mm)
+                lift_target_z = self.wire_inside(z + shortfall, lower=True)
+            lift_target = (current.xyz[0], current.xyz[1], lift_target_z)
+            try:
+                self.check_hard_xy(lift_target)
+                self.check_position(lift_target)
+                if center:
+                    self.check_z_distance(self.z_travel_mm + lifted_z_travel + abs(lift_target[2] - z))
+                ceiling = self._z_upper_ceiling(current)
+                if max(lift_target[2], float(np.float32(lift_target[2]))) > ceiling:
+                    raise AutoBaselineFailed('抬升目标 Z 超出两路相机上边缘允许范围')
+                if self.moves >= self.cfg.max_moves:
+                    raise AutoBaselineFailed(f'超过 {self.cfg.max_moves} 步')
+            except AutoBaselineFailed as exc:
+                self.guard_error_kind = '间隙不足'
+                raise AutoBaselineFailed(f'标准尖间隙不足：已尝试抬高 Z 仍不足（已抬升 Z {lifts} 次，{exc}）') from exc
+            self.record_z_limit(want, lift_target[2], '标准尖间隙不足抬升 Z')
+            self.moves += 1
+            lifts += 1
+            sample = yield lift_target
+            self.check_position(sample.xyz)
+            self.samples.append(sample)
+            lifted_z_travel += abs(sample.xyz[2] - z)
+            if target[2] < sample.xyz[2]:
+                target = axis_point(target, 2, sample.xyz[2])
+
     def constrain_z(self, target, *, center=False, clip_upper=False):
         current = self.current
         z = current.xyz[2]
@@ -291,19 +373,7 @@ class AutoSearch:
                         f'（{current.clearance.mode}），请抬高工具或检查标准尖'
                     )
         if want > z:
-            ceilings = []
-            for name in VIEWS:
-                uv = current.views[name]['uv']
-                if uv is None:
-                    detail = _missing_tip_details(current, (name,))
-                    raise AutoBaselineFailed(f'{detail}未识别到针尖，无法预测 Z 上限，请调整视野')
-                # Before the first Z probe, assume motion toward the top edge in
-                # both views at their calibrated pixel/mm scale.
-                slope = self.vertical_slopes.get(name, -1 / self.mm_per_px[name])
-                margin = uv[1] - self.cfg.edge_margin_px
-                ceiling = z + max(0., margin) / -slope if slope < 0 else z if margin < 0 else math.inf
-                ceilings.append(ceiling)
-            ceiling = min(ceilings)
+            ceiling = self._z_upper_ceiling(current)
             if max(want, float(np.float32(want))) > ceiling:
                 allowed = max(z, self.wire_inside(ceiling, lower=False))
                 self.record_z_limit(want, allowed, '两路相机图像上边缘')
@@ -334,6 +404,7 @@ class AutoSearch:
     def move(self, target, *, center=False):
         self.check_hard_xy(target)
         requested = target
+        target = yield from self._lift_z_for_clearance(target, center=center)
         target = self.constrain_z(target, center=center, clip_upper=True)
         if target == self.current.xyz and (center or target != requested):
             return self.current
