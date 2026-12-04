@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import yaml
 
-from calibration_fixtures import seed_offset, with_chain, write_camera
+from calibration_fixtures import LEGACY_STATION_MM_PER_PX, seed_offset, with_chain, write_camera
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import VIEWS
 from nest_clear.camcal import CalibResult, save_calibration
@@ -90,7 +90,7 @@ class StationFocusPlanes(FocusPlanes):
 class StationGuardPlanes(StationFocusPlanes):
     def point(self, name, xyz, center):
         u, _ = super().point(name, xyz, center)
-        scale = .0127 if name == 'front' else .0135
+        scale = LEGACY_STATION_MM_PER_PX[name]
         return np.array((u, center[1] - (xyz[2] - self.origin[2]) / scale))
 
 
@@ -166,6 +166,7 @@ def Handshake_from_registers(registers, events):
     return Handshake(registers, load_contract(ROOT / "config/plc_contract.yaml"), events=events)
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_path: Path, monkeypatch) -> None:
     """40905=3 在 (-27, 200, -41) 正常完成，超 X0±3 / Z>0 被拦截且不写寄存器，Z 向下仍受标定尖守卫拦截。"""
     request, registers, camera, batch, events, config, clock = _make_auto_loop(tmp_path, monkeypatch, guard_mode="required")
@@ -211,6 +212,7 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         clock.shutdown()
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_path: Path) -> None:
     """40905=1：90 仍走全局 travel；100/110 在 (-27, 200, -41) 正常完成，越 X0±3 / Z>0 / 防撞均回 99 且不写寄存器。"""
     main_cal, main_size = _oblique_main_cal()
@@ -385,6 +387,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
     assert out_z["status"] == "failed" and "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in out_z["reason"] and "Z=" in out_z["reason"]
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Path) -> None:
     """40905=2 换针对刀在 (-27, 200, -41) 正常完成，靠近 Z 上限时向下探测，撞标定尖回 131。"""
     from nest_clear.devices.calib_cameras import CalibCamera

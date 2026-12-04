@@ -12,6 +12,11 @@ from nest_clear.tooltip.core import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.store import initialize_tools, save_baseline, save_tools
 
 
+# Station camera calibration for the 11-29/11-30 field recordings.
+LEGACY_STATION_UM_PER_PX = {'front': 12.7, 'side': 13.5}
+LEGACY_STATION_MM_PER_PX = {name: scale / 1000.0 for name, scale in LEGACY_STATION_UM_PER_PX.items()}
+
+
 def write_camera(path, calibration=None):
     if calibration is None:
         example = Path(__file__).resolve().parents[1] / 'config/calibration/examples/camera.yaml'

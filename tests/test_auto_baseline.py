@@ -14,6 +14,7 @@ from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker import AsyncRequestWorker
 from autoweaver.worker.clock import BTClock
 
+from calibration_fixtures import LEGACY_STATION_MM_PER_PX
 from nest_clear.baseline.auto_capture import FocusCapture
 from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
 from nest_clear.baseline.auto_config import AutoBaselineConfig
@@ -23,7 +24,7 @@ from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.handshake import Handshake
 from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
-from nest_clear.flow.calibration import StartCalibration, view_settings
+from nest_clear.flow.calibration import StartCalibration
 from nest_clear.flow.context import FlowContext, RequestTracker
 from nest_clear.flow.modes import Mode
 from nest_clear.record.events import EventRecorder
@@ -322,7 +323,7 @@ class MemoryCamera(AsyncRequestWorker):
 
 
 @pytest.fixture
-def plc_loop(tmp_path, monkeypatch, request):
+def plc_loop(tmp_path, monkeypatch, request, legacy_station_scales):
     from calibration_fixtures import seed_offset, write_camera
     options = getattr(request, 'param', 'off')
     guard_mode, minimum = options if isinstance(options, tuple) else (options, .2)
@@ -490,12 +491,12 @@ def test_manual_session_conflict(plc_loop):
 class GuardFocusPlanes(FocusPlanes):
     def point(self, name, xyz, center):
         u, _ = super().point(name, xyz, center)
-        scale = .0127 if name == 'front' else .0135
-        return np.array((u, center[1] - xyz[2] / scale))
+        return np.array((u, center[1] - xyz[2] / LEGACY_STATION_MM_PER_PX[name]))
 
 
 def physical_cone_rows(side_row, center=540):
-    return {'front': round(center + (side_row - center) * .0135 / .0127), 'side': side_row}
+    gap_mm = (side_row - center) * LEGACY_STATION_MM_PER_PX['side']
+    return {'front': round(center + gap_mm / LEGACY_STATION_MM_PER_PX['front']), 'side': side_row}
 
 
 @pytest.mark.parametrize('plc_loop', ['required'], indirect=True)
@@ -580,10 +581,9 @@ def test_dual_gap_tolerance_at_next_wire_target(plc_loop, shift, expected):
 
 
 def test_field_scale_clearance_tolerance():
-    visual = view_settings()
     front_px, side_px = 3.888 / .0135, 3.570 / .0135
-    front = front_px * visual['main_um_per_px'] / 1000
-    side = side_px * visual['aux_um_per_px'] / 1000
+    front = front_px * LEGACY_STATION_MM_PER_PX['front']
+    side = side_px * LEGACY_STATION_MM_PER_PX['side']
     assert (front, side) == pytest.approx((3.6576, 3.570))
     search = AutoSearch(AutoBaselineConfig(), TRAVEL)
     point = (0., 0., 0.)
@@ -626,7 +626,7 @@ def test_joint_gap_at_field_y_scan_landing():
         clearance = ConeClearance(**gaps).reproject(search.mm_per_px, search.guard_jacobians)
         return Sample(positions[step], views, clearance)
 
-    search = AutoSearch(AutoBaselineConfig(), TRAVEL)
+    search = AutoSearch(AutoBaselineConfig(), TRAVEL, LEGACY_STATION_MM_PER_PX)
     search.set_guard_jacobians(matrices)
     s0 = search.update_guard_jacobians(sample(0))
     search.current = s0
@@ -744,6 +744,7 @@ def _render_trident_with_cone(model, name, xyz, *, size=(720, 960), missing_tip=
     return frame
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 @pytest.mark.parametrize('failed_indices,expected_reply', [((4,), 100), ((2,), 100), ((2, 3, 4), 131)])
 def test_real_capture_last_or_middle_dropout_continues_while_2_of_5_fails_with_count(
         tmp_path, failed_indices, expected_reply):
@@ -967,7 +968,7 @@ def test_replay_autobase5_trace_picks_focus_axis_and_passes_round3_verify():
 
     # Replay round 1 & round 2 peaks (each camera strictly from its focus_axis scan) + round 3 verify row (step 122).
     cfg = AutoBaselineConfig(ref_cone_guard='off')
-    search = AutoSearch(cfg, ((-30, 30), (200, 250), (-50, 0)))
+    search = AutoSearch(cfg, ((-30, 30), (200, 250), (-50, 0)), LEGACY_STATION_MM_PER_PX)
     search.round = 1
     search.peaks['front'] = fit_stage('scan_y', 1, 'front', 'actual_y', lambda r: float(r['front_focus']))
     search.peaks['side'] = fit_stage('scan_x', 1, 'side', 'actual_x', lambda r: float(r['side_focus']))
@@ -1031,7 +1032,7 @@ def test_replay_autobase8_passes_at_round1_verify():
     # 跳过仅在 ref_cone_guard='required' 模式下执行的标准尖雅可比横向探测（step 3/4/5）。
     replay_rows = [r for r in rows if int(r['step']) in (1, 2) or 6 <= int(r['step']) <= 40]
     cfg = AutoBaselineConfig(ref_cone_guard='off')
-    search = AutoSearch(cfg, ((-30, 30), (200, 250), (-50, 0)))
+    search = AutoSearch(cfg, ((-30, 30), (200, 250), (-50, 0)), LEGACY_STATION_MM_PER_PX)
     target = None
     for row in replay_rows:
         target = search.step(to_sample(row))

@@ -10,6 +10,25 @@ EXAMPLES = ROOT / 'config/calibration/examples'
 
 
 @pytest.fixture
+def legacy_station_scales(monkeypatch):
+    """Use the old station camera scales for replays and fixed-scale simulations."""
+    from calibration_fixtures import LEGACY_STATION_UM_PER_PX
+    from nest_clear.flow import auto_baseline, calibration, tool_offset
+
+    view_settings = calibration.view_settings
+
+    def legacy_view_settings():
+        return {
+            **view_settings(),
+            'main_um_per_px': LEGACY_STATION_UM_PER_PX['front'],
+            'aux_um_per_px': LEGACY_STATION_UM_PER_PX['side'],
+        }
+
+    for module in (auto_baseline, calibration, tool_offset):
+        monkeypatch.setattr(module, 'view_settings', legacy_view_settings)
+
+
+@pytest.fixture
 def calibration_dir(tmp_path_factory):
     """A writable copy of the repository's placeholder calibration templates."""
     directory = tmp_path_factory.mktemp('test_calibration')

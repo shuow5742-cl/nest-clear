@@ -7,11 +7,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from calibration_fixtures import LEGACY_STATION_MM_PER_PX
 from nest_clear.baseline.auto_config import AutoBaselineConfig
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS
 from nest_clear.baseline.ref_cone_guard import ConeClearance, ConeGap
-from nest_clear.baseline.session import station_scales_um_per_px
-from nest_clear.flow.calibration import _check_tooltip_collision, view_settings
+from nest_clear.flow.calibration import _check_tooltip_collision
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.alignment import AlignConfig, ToolAlignmentSession, evaluate_collision_gap
 from nest_clear.tooltip import fit_view_jacobian
@@ -61,13 +61,12 @@ def _sample_from_event(event: dict, mm_per_px: dict[str, float], jacobians: dict
 def _replay_field_session(session_dir: Path) -> list[dict]:
     events = _load_clearance_events(session_dir)
     assert len(events) >= 7
-    mm_per_px = {name: scale / 1000.0 for name, scale in station_scales_um_per_px(view_settings()).items()}
-    search = AutoSearch(AutoBaselineConfig(), TRAVEL, mm_per_px)
+    search = AutoSearch(AutoBaselineConfig(), TRAVEL, LEGACY_STATION_MM_PER_PX)
     probe_samples: list[Sample] = []
     history = []
 
     for idx, ev in enumerate(events):
-        sample = _sample_from_event(ev, mm_per_px, search.guard_jacobians)
+        sample = _sample_from_event(ev, LEGACY_STATION_MM_PER_PX, search.guard_jacobians)
         # 在做间隙计算之前先执行在线雅可比更新
         sample = search.update_guard_jacobians(sample)
         search.current = sample
@@ -257,6 +256,7 @@ def test_tool_offset_alignment_conservative_clearance_and_rls():
     assert '标准尖间隙不足' in dec_low['reason']
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 def test_tool_change_collision_guard_conservative_and_gross_error():
     """换针对刀防撞：模型残差 ~4px 放行、40px 跳变疑似识别错误、低间隙不足、在线 RLS 且会话可 JSON 序列化。"""
     j_f = np.array([[75.0, -2.0, 1.0], [2.0, 6.0, -75.0]])

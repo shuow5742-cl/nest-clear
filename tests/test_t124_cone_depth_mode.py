@@ -609,6 +609,7 @@ def test_cone_focus_tracks_each_frame_and_reuses_last_center_on_miss(tmp_path, m
     assert [roi[0] for roi in rois] == [30, 40, 60, 60]
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 @pytest.mark.parametrize('unstable_final', [False, True])
 def test_e2e_cone_depth_full_protocol_90_100_130(tmp_path, monkeypatch, unstable_final):
     from nest_clear.flow import tool_offset
@@ -753,6 +754,7 @@ def test_e2e_cone_depth_90_peak_at_boundary_fails_99(tmp_path):
         rig.clock.shutdown()
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 @pytest.mark.parametrize("failure", ["detect", "z_limit", "unstable"])
 def test_e2e_cone_depth_100_errors_reply_131(tmp_path, failure):
     from itertools import cycle
