@@ -107,7 +107,7 @@ def test_measured_xyz_layers_with_replacement_in_production_and_film(rig):
     comp = evaluate(result, TARGET[:2])
     calibrated_z = evaluate_z(result, TARGET[:2])
     assert comp == pytest.approx(COMP, abs=1e-12)
-    assert calibrated_z == pytest.approx(PAPER_Z - rig.cfg.pick_accuracy['paper_thickness_mm'])
+    assert calibrated_z == pytest.approx(PAPER_Z - 0.093 + 0.05)
     seed_pick(tools_path.parent, tools_path.with_name('camera.yaml'), 2, rig.cfg.tools[1])
     cycles = [work_cycle(rig, film_mode) for film_mode in (False, True)]
 

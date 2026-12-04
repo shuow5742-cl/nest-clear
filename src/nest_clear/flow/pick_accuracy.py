@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.guard import GuardError, diagnostic
+from nest_clear.pickaccuracy import feeler_instruction
 from nest_clear.pickaccuracy.session import Session
 from nest_clear.pickaccuracy.store import has_calibrated_z, pick_z_entry, save
 from nest_clear.tooltip.store import load_tools
@@ -98,7 +99,7 @@ class PickAccuracy(ToolOffset):
         if e:
             z_points=[{'target':item['target'],'stage':item['stage'],'pick_z_mm':item['pick_z_mm']}
                       for item in e.samples if not item.get('discarded') and item.get('pick_z_mm') is not None]
-            fields.update(sheet=e.cfg['sheet'], **e.progress(),
+            fields.update(sheet=e.cfg['sheet'], **e.progress(), **e.z_measurement_settings,
                           target=f'T{e.current:02d}' if e.current is not None else None,
                           samples=e.samples, skipped=e.skipped, infield=e.edges, warnings=e.warnings,
                           decision=e.decision, candidate=e.candidate, plan=e.plans, predicted={f'T{k:02d}':v.tolist() for k,v in e.predicted.items()},
@@ -199,8 +200,10 @@ class PickAccuracy(ToolOffset):
                 self.stage='settle_arrival'; self._settler=None; self.samples=[]; self.round=0; self.next_read=0.; self.publish('arrival','检查相机到位'); return Status.RUNNING
             if func==156 and s['phase']=='wait156':
                 self.stage='tool'; self.z_jitter_mm=None
-                message = ('点动针尖对准目标，用 0.1 mm 塞尺定位后按【计算补偿】'
-                           if s['engine'].is_v3 else '工具已到位，调整好后按【计算补偿】')
+                e = s['engine']
+                message = '工具已到位，调整好后按【计算补偿】'
+                if e.is_v3:
+                    message = '点动针尖对准目标。' + feeler_instruction(e.cfg['feeler_gauge_mm'], '计算补偿')
                 self.publish('tool_in_place', message)
                 return Status.RUNNING
             return self.fail('挑取精度标定收到错序功能码',False)
@@ -260,7 +263,7 @@ class PickAccuracy(ToolOffset):
                             return Status.RUNNING
                         self.stage='z_step'; self.samples=[]
                         ctx.events.emit('warning',reason=str(exc),target=f'T{e.current:02d}')
-                        self.publish('z_step',f'下针 Z {actual[2]:.3f} mm 超出 Z 行程 {s["travel"][2]}，请调整后重新按【记录下针 Z】')
+                        self.publish('z_step', f'{exc.what}，请调整后重新按【记录下针 Z】')
                         return Status.RUNNING
                     raise
                 if result=='continue':
@@ -290,7 +293,7 @@ class PickAccuracy(ToolOffset):
                 if self.stage=='settle_tool':
                     s['engine'].add_xy_sample(actual)
                     self.stage='z_step'; self.z_jitter_mm=None
-                    self.publish('z_step','XY 已记录；请放 0.05mm 塞尺并点动工具尖刚好压住塞尺，按【记录下针 Z】')
+                    self.publish('z_step', 'XY 已记录。' + feeler_instruction(s['engine'].cfg['feeler_gauge_mm'], '记录下针 Z'))
                     return Status.RUNNING
                 if any(abs(a-b)>tolerance for a,b in zip(actual,expected)): return self.fail(f'相机到位超差：期望 {expected}，实际 {actual}',False)
                 self.actual=actual; s['engine'].capture_pose=actual

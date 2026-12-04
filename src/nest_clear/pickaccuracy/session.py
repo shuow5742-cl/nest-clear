@@ -7,6 +7,7 @@ from nest_clear.guard import GuardError
 from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.geometry import pixel_to_module
+from . import DEFAULT_FEELER_GAUGE_MM
 from .layout import (
     V3_ROUNDS, V4_ROUNDS, V5_ROUNDS, V6_ROUNDS,
     v3_nominal_targets, v4_nominal_targets, v5_nominal_targets, v6_nominal_targets,
@@ -17,6 +18,7 @@ DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
                 sheet='v6', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
+                feeler_gauge_mm=DEFAULT_FEELER_GAUGE_MM, target_clearance_mm=.10,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
                 z_flat_tol_mm=.1, z_settle_samples=6, z_settle_window_s=.5,
@@ -237,23 +239,40 @@ class Session(OffsetSession):
         self.phase = 'z_step'
         return 'z_step'
 
-    def record_z(self, z, z_jitter_mm=None):
-        """记录本测点下针 Z（不加减任何量）并校验 Z 行程后推进流程。"""
-        if self.phase != 'z_step' or self.pending_sample is None:
-            raise ValueError('当前不等待记录下针 Z')
-        z_val = float(z)
+    @property
+    def z_measurement_settings(self):
+        return {key: self.cfg[key] for key in ('feeler_gauge_mm', 'target_clearance_mm', 'paper_thickness_mm')}
+
+    def _record_sample_z(self, sample, z_live, z_jitter_mm, *, subtract_paper_thickness):
+        settings = self.z_measurement_settings
+        z_live = float(z_live)
+        # 模组 +Z 向上。V3–V6 先扣纸厚，V2 以实时 Z 为基准。
+        z_val = z_live - settings['paper_thickness_mm'] if subtract_paper_thickness else z_live
+        clearance_delta = settings['target_clearance_mm'] - settings['feeler_gauge_mm']
+        if clearance_delta:
+            z_val += clearance_delta
         lo, hi = self.travel[2]
-        if not math.isfinite(z_val) or not lo <= z_val <= hi:
+        positions = (z_live, z_val) if self.is_v3 else (z_val,)
+        if not all(math.isfinite(z) and lo <= z <= hi for z in positions):
+            button = '计算补偿' if self.is_v3 else '记录下针 Z'
+            checked = f'实测 Z {z_live:.3f} 或换算 Z {z_val:.3f}' if self.is_v3 else f'换算 Z {z_val:.3f}'
+            paper_hint = '纸厚、' if subtract_paper_thickness else ''
             raise GuardError(
                 'POSITION-TRAVEL',
-                f'下针 Z {z_val} 超出 Z 行程范围 ({lo}, {hi})',
+                f'{checked} mm 超出 Z 行程范围 ({lo}, {hi})',
                 f'挑取精度标定 T{self.current:02d}',
-                '请将 Z 轴点动回行程范围内后重新按【记录下针 Z】。',
+                f'请检查{paper_hint}塞尺厚度、目标间隙与点动位置后重新按【{button}】。',
             )
-        sample = dict(self.pending_sample)
-        sample['pick_z_mm'] = z_val
+        sample.update(settings, pick_z_mm=z_val)
         if z_jitter_mm is not None:
             sample['z_jitter_mm'] = float(z_jitter_mm)
+
+    def record_z(self, z, z_jitter_mm=None):
+        """换算并记录本测点下针 Z，校验行程后推进流程。"""
+        if self.phase != 'z_step' or self.pending_sample is None:
+            raise ValueError('当前不等待记录下针 Z')
+        sample = dict(self.pending_sample)
+        self._record_sample_z(sample, z, z_jitter_mm, subtract_paper_thickness=False)
         self.pending_sample = None
         return self._commit_sample(sample)
 
@@ -290,19 +309,8 @@ class Session(OffsetSession):
     def add_sample(self, actual, z_jitter_mm=None):
         if self.is_v3:
             sample = self._sample(actual)
-            # 模组 +Z 向上。针尖距纸面 0.1 mm 时，距玻璃为 0.1 mm + 纸厚；
-            # 要在同一 XY 处把间隙降到 0.1 mm，模组向下移动一个纸厚，即 Z_live - 纸厚。
-            z_glass = float(actual[2]) - self.cfg['paper_thickness_mm']
-            lo, hi = self.travel[2]
-            if not all(math.isfinite(z) and lo <= z <= hi for z in (actual[2], z_glass)):
-                raise GuardError(
-                    'POSITION-TRAVEL', f'实测 Z {actual[2]:.3f} 或换算 Z {z_glass:.3f} 超出行程 ({lo}, {hi})',
-                    f'挑取精度标定 T{self.current:02d}', '请检查纸厚与点动位置后重新按【计算补偿】。',
-                )
+            self._record_sample_z(sample, actual[2], z_jitter_mm, subtract_paper_thickness=True)
             self.attempt_count += 1
-            sample['pick_z_mm'] = z_glass
-            if z_jitter_mm is not None:
-                sample['z_jitter_mm'] = float(z_jitter_mm)
             return self._commit_sample(sample)
         self.add_xy_sample(actual)
         return self.record_z(actual[2])
@@ -563,7 +571,8 @@ class Session(OffsetSession):
 
     def result(self):
         offset_ref = list(self.offsets[self.tool - 1])
-        return dict(self.candidate, **self.z_summary(), sheet=self.cfg['sheet'], samples=self.samples, infield=self.edges, warnings=self.warnings,
+        return dict(self.candidate, **self.z_summary(), **self.z_measurement_settings,
+                    sheet=self.cfg['sheet'], samples=self.samples, infield=self.edges, warnings=self.warnings,
                     offset_ref_xyz=offset_ref, z_ref=offset_ref[2],
                     skipped=self.skipped, decision=self.decision, plan=self.plans,
                     verification=[s for s in self.samples if s['stage']=='verify' and not s.get('superseded')])

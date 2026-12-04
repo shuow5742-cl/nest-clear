@@ -9,6 +9,7 @@ from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.display import format_number
 from nest_clear.flow.modes import Mode
 from nest_clear.paths import tooltip_preview_file
+from nest_clear.pickaccuracy import DEFAULT_FEELER_GAUGE_MM, feeler_instruction
 from nest_clear.baseline.focus_rules import (
     BASELINE_RULE,
     CAMERA_AXES,
@@ -243,7 +244,9 @@ def pickacc_z_summary_text(data):
     pending = data.get('pending_sample') or {}
     phase = data.get('phase')
     if phase == 'z_step':
-        current_z = f"待测（{pending.get('target') or data.get('target') or '当前点'} 压住 0.05mm 塞尺后按【记录下针 Z】）"
+        target = pending.get('target') or data.get('target') or '当前点'
+        feeler = data.get('feeler_gauge_mm', DEFAULT_FEELER_GAUGE_MM)
+        current_z = f"待测（{target} {feeler_instruction(feeler, '记录下针 Z')}）"
     elif z_rows:
         current_z = f'{z_rows[-1][0]} {z_rows[-1][1]:.3f} mm'
     else:

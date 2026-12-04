@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from nest_clear.paths import supervisor_state_file, main_status_file, live_image_file, tooltip_preview_file
+from nest_clear.pickaccuracy import DEFAULT_FEELER_GAUGE_MM, feeler_instruction
 
 
 def atomic(path, value):
@@ -19,10 +20,16 @@ def atomic(path, value):
     os.replace(tmp, path)
 
 
-def pickacc_demo(state, stamp):
+def pickacc_demo(state, stamp, *, pick_accuracy=None):
     """演示数据按菲林目标、实际点序和各测量阶段生成。"""
     import csv
-    path = Path(__file__).resolve().parents[3] / 'docs/pick_test_film/targets.csv'
+    project = Path(__file__).resolve().parents[3]
+    if pick_accuracy is None:
+        import yaml
+        with (project / 'config/nest_clear.yaml').open(encoding='utf-8') as stream:
+            pick_accuracy = yaml.safe_load(stream).get('pick_accuracy', {})
+    feeler = pick_accuracy.get('feeler_gauge_mm', DEFAULT_FEELER_GAUGE_MM)
+    path = project / 'docs/pick_test_film/targets.csv'
     with path.open(encoding='utf-8', newline='') as stream:
         nominal = {int(row['index']): (float(row['x_mm']), float(row['y_mm'])) for row in csv.DictReader(stream)}
     angle = .02
@@ -75,7 +82,7 @@ def pickacc_demo(state, stamp):
         pending=first; current=None
     phases={'moving':('moving','相机移动至起始位置'), 'wait_tool':('wait_tool','请等待工具前往'),
             'tool_in_place':('tool_in_place','工具已到位，调整好后按【计算补偿】'),
-            'z_step':('z_step','XY 已记录；请放 0.05mm 塞尺并点动工具尖刚好压住塞尺，按【记录下针 Z】'),
+            'z_step':('z_step','XY 已记录。' + feeler_instruction(feeler, '记录下针 Z')),
             'constant':('done','保存成功（全盘下针 Z 最大值）'),
             'table':('done','保存成功（挑取 Z 表）'), 'confirm':('confirm','等待确认覆盖')}
     phase,message=phases[state]
@@ -109,6 +116,7 @@ def pickacc_demo(state, stamp):
         existing_tool2.update(z_type='constant', z_mm=-10.050, z_calibrated=True, z_ref=0.0,
                               chain_reason='挑取精度标定已失效，需重做挑取精度标定')
     return {'phase':phase, 'tool':tool, 'pickacc_tool_id':tool, 'message':message,
+            'feeler_gauge_mm':feeler,
             'target':f'T{current:02d}' if current is not None else None,
             'predicted':{f'T{i:02d}':position(i) for i in set(table) | set(simple)},
             'queue':[{'target':f'T{i:02d}','stage':'simple' if tool==2 else 'A'} for i in pending],

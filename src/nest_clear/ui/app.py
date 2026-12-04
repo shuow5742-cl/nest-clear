@@ -1995,7 +1995,7 @@ class App:
             r=s.get('residual_xy_mm'); sent=s.get('sent_xyz_mm'); actual=s.get('actual_xyz_mm')
             xy=lambda v: f'{v[0]:.3f}, {v[1]:.3f}' if v and len(v)>=2 else '—'
             pz=s.get('pick_z_mm')
-            z_text=f'{pz:.3f}' if isinstance(pz,(int,float)) else ('待测(压塞尺)' if s is data.get('pending_sample') else '—')
+            z_text=f'{pz:.3f}' if isinstance(pz,(int,float)) else ('待测' if s is data.get('pending_sample') else '—')
             self.pickacc_table.insert('','end',values=(i,s.get('target'),pickacc_stage(s.get('stage')),xy(sent),xy(actual),f'{r[0]:.3f}' if r else '—',f'{r[1]:.3f}' if r else '—',f'{math.hypot(*r):.3f}' if r else '—',z_text,pickacc_note(s)))
         decision=data.get('decision') or {}; candidate=data.get('candidate') or {}; z_src=candidate if candidate.get('z_type') else (data.get('z_summary') or {})
         mode=pickacc_type(candidate['type']) if candidate.get('type') else '待判定'

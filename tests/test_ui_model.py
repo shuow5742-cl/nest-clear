@@ -132,6 +132,17 @@ def test_pickacc_demo_uses_real_plans_and_geometry():
     assert abs(math.dist(p['T02'],p['T10'])-30.15)<1e-6
 
 
+@pytest.mark.parametrize('settings, thickness', [(None, '0.05'), ({}, '0.1'), ({'feeler_gauge_mm': .08}, '0.08')])
+def test_pickacc_feeler_prompt_uses_config(settings, thickness):
+    from nest_clear.ui.demo import pickacc_demo
+    from nest_clear.ui.model import pickacc_z_summary_text
+
+    state = pickacc_demo('z_step', '2026-01-01', pick_accuracy=settings)
+    prompt = f'{thickness} mm 塞尺刚好塞不进去，再按【记录下针 Z】'
+    assert prompt in state['message']
+    assert prompt in pickacc_z_summary_text(state)
+
+
 def test_tooltip_display_formatting():
     from nest_clear.ui.model import tooltip_vector, tooltip_deviation, tooltip_pixels, tooltip_quality, tooltip_time
     assert tooltip_vector([.12,-.08,.04], signed=True, labels='XYZ') == 'X +0.120 Y -0.080 Z +0.040'

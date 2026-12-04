@@ -1051,6 +1051,9 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             accuracy[key] = _number(accuracy[key], 'pick_accuracy.' + key, key != 'calib_tool_z_mm' and key not in nonnegative_accuracy)
             if key in nonnegative_accuracy and accuracy[key] < 0:
                 _fail('pick_accuracy.' + key, '不能为负数')
+    for key in ('feeler_gauge_mm', 'target_clearance_mm'):
+        if accuracy[key] > 1.0:
+            _fail('pick_accuracy.' + key, '不能超过 1.0 mm')
     if accuracy['center_tol_mm'] > fine_half / 2:
         _fail('pick_accuracy.center_tol_mm', '不能超过精定位框半宽的一半')
     cap_ratio = _number(v["cap_ratio"], "vision.cap_ratio", True)

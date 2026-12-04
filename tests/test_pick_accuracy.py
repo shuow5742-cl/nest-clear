@@ -1,6 +1,10 @@
 from dataclasses import replace
+from pathlib import Path
 import numpy as np
 import pytest
+import yaml
+from nest_clear.config import load_config
+from nest_clear.guard import GuardError
 from nest_clear.pickaccuracy.session import Session
 from nest_clear.pickaccuracy.store import evaluate, save, read
 from nest_clear.vision.geometry import Calibration
@@ -32,6 +36,76 @@ def run(e, model, noise=None):
         result=e.add_sample((*tuple(np.asarray(e.sent[:2])+error-np.asarray(comp)),-10.))
         assert n<50
     return result
+
+
+def test_pick_accuracy_feeler_config_defaults(tmp_path):
+    config = yaml.safe_load(Path('config/nest_clear.yaml').read_text(encoding='utf-8'))
+    path = tmp_path / 'nest_clear.yaml'
+    for key in ('feeler_gauge_mm', 'target_clearance_mm'):
+        del config['pick_accuracy'][key]
+    path.write_text(yaml.safe_dump(config), encoding='utf-8')
+    settings = load_config(path).pick_accuracy
+    assert settings['feeler_gauge_mm'] == settings['target_clearance_mm'] == 0.10
+
+
+@pytest.mark.parametrize('key', ['feeler_gauge_mm', 'target_clearance_mm'])
+@pytest.mark.parametrize('value', [0, -0.05, 1.01, 1.0])
+def test_pick_accuracy_feeler_config_bounds(tmp_path, key, value):
+    config = yaml.safe_load(Path('config/nest_clear.yaml').read_text(encoding='utf-8'))
+    path = tmp_path / 'nest_clear.yaml'
+    config['pick_accuracy'][key] = value
+    path.write_text(yaml.safe_dump(config), encoding='utf-8')
+    if value == 1.0:
+        assert load_config(path).pick_accuracy[key] == 1.0
+    else:
+        with pytest.raises(GuardError, match=rf'pick_accuracy\.{key}'):
+            load_config(path)
+
+
+@pytest.mark.parametrize(('sheet', 'paper', 'target', 'lift'), [
+    ('v2', 0.0, 0.10, 0.05), ('v2', 0.093, 0.10, 0.05),
+    ('v3', 0.093, 0.10, 0.05), ('v3', 0.093, 0.15, 0.10),
+])
+def test_pick_accuracy_feeler_converts_every_recording_path(tmp_path, sheet, paper, target, lift):
+    default = engine(tmp_path, sheet=sheet, paper_thickness_mm=paper)
+    adjusted = engine(tmp_path, sheet=sheet, paper_thickness_mm=paper,
+                      feeler_gauge_mm=0.05, target_clearance_mm=target)
+    for live_z in (-8.0, -8.731, -14.6):
+        for session in (default, adjusted):
+            session.current = min(session.predicted)
+            point = session.predicted[session.current]
+            session.measured[session.current] = point
+            session.phase = 'tool'
+            session.plan = ('A', None)
+            session.target_pose = session.sent = (*point, -5.)
+            session.camera_clamped = False
+            session._move_next = lambda: 'continue'
+            if sheet == 'v3':
+                session.add_sample((*point, live_z))
+            else:
+                session.add_xy_sample((*point, -5.))
+                session.record_z(live_z)
+        expected = live_z - paper if sheet == 'v3' else live_z
+        assert default.samples[-1]['pick_z_mm'].hex() == expected.hex()
+        assert adjusted.samples[-1]['pick_z_mm'] - default.samples[-1]['pick_z_mm'] == pytest.approx(lift)
+        assert {key: adjusted.samples[-1][key] for key in adjusted.z_measurement_settings} == {
+            'feeler_gauge_mm': 0.05, 'target_clearance_mm': target, 'paper_thickness_mm': paper,
+        }
+
+
+def test_pick_accuracy_v2_default_records_live_z_bit_for_bit(tmp_path):
+    session = engine(tmp_path, paper_thickness_mm=0.093)
+    live_zs = (-15.0, -9.731, -8.125, -0.0)
+    status = session._move_next()
+    for live_z in live_zs:
+        assert status == 'continue'
+        point = session.predicted[session.current]
+        session.measured[session.current] = point
+        session.sent = (*point, -5.0)
+        session.phase = 'tool'
+        assert session.add_xy_sample(session.sent) == 'z_step'
+        status = session.record_z(live_z)
+    assert [sample['pick_z_mm'].hex() for sample in session.samples] == [z.hex() for z in live_zs]
 
 
 def test_constant_and_table(tmp_path):
@@ -77,6 +151,8 @@ def test_wrong_order(rig):
 def test_plc_normal_cycle(rig, accept):
     from nest_clear.tooloffset.commands import send
     rig.cfg.pick_accuracy['z_settle_window_s'] = .001
+    events = []
+    rig.events.listener = events.append
     rig.plc.request=(1,150,1); rig.until(lambda:1 in rig.plc.replies)
     task=1; assert rig.plc.replies[task][0]==150
     assert 'scan_xyz' in rig.plc.replies[task][1] and rig.plc.replies[task][1]['pc_tool_id'] == 1
@@ -114,7 +190,11 @@ def test_plc_normal_cycle(rig, accept):
     if accept:
         saved = read(rig.root/'calibration'/'pick_compensation.yaml')['tool1']
         assert saved['type']=='constant'
-        assert saved['z_type']=='constant' and saved['z_mm']==pytest.approx(-10.25) and saved['z_ref']==0.0
+        assert saved['z_type']=='constant' and saved['z_mm']==pytest.approx(-10.20) and saved['z_ref']==0.0
+        settings = {'feeler_gauge_mm': 0.05, 'target_clearance_mm': 0.10, 'paper_thickness_mm': 0.093}
+        done = next(event for event in events if event['event'] == 'pickacc_done')
+        for record in (saved, *saved['samples'], done['result'], *done['samples']):
+            assert {key: record[key] for key in settings} == settings
     else: assert not (rig.root/'calibration'/'pick_compensation.yaml').exists()
 
 
@@ -554,7 +634,8 @@ def test_uncalibrated_z_startup_publishes_chain_status(tmp_path, monkeypatch):
 def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     from nest_clear.tooloffset.commands import send
     from nest_clear.comm import Handshake, load_contract
-    rig.cfg.pick_accuracy.update(z_settle_window_s=.001, z_settle_samples=6, z_jitter_tol_mm=.02)
+    rig.cfg.pick_accuracy.update(z_settle_window_s=.001, z_settle_samples=6, z_jitter_tol_mm=.02,
+                                 feeler_gauge_mm=.08)
     rig.plc.request = (1, 150, 2)
     rig.until(lambda: 1 in rig.plc.replies)
     assert rig.plc.replies[1] == (150, {'scan_xyz': (130., 70., -5.), 'pc_tool_id': 2, 'pc_pickacc_tool_id': 2})
@@ -574,6 +655,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     send(rig.root, 'pickacc_calculate')
     rig.until(lambda: rig.events.status.data['pickacc'].get('phase') == 'z_step')
     assert 4 not in rig.plc.replies
+    assert '0.08 mm 塞尺刚好塞不进去，再按【记录下针 Z】' in rig.events.status.data['pickacc']['message']
 
     # Z 抖动 > 0.02 mm -> 提示再按且不回复 156
     rig.plc.jitter = 0.025  # ptp = 0.05 > 0.02
@@ -582,11 +664,12 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     assert rig.events.status.data['pickacc']['z_jitter_mm'] > 0.02
     assert 4 not in rig.plc.replies
 
-    # Z 超出行程（-16.0 不在 [-15, 0] 内）-> 拒绝记录并保留在 z_step
+    # 实测 Z 在行程内，换算后下针 Z 超出行程 -> 拒绝记录并保留在 z_step
     rig.plc.jitter = 0.0
-    rig.plc.actual = (xyz[0] + .05, xyz[1] - .03, -16.0)
+    rig.plc.actual = (xyz[0] + .05, xyz[1] - .03, -0.01)
     send(rig.root, 'pickacc_record_z')
     rig.until(lambda: '超出 Z 行程' in rig.events.status.data['pickacc'].get('message', ''))
+    assert '换算 Z 0.010 mm' in rig.events.status.data['pickacc']['message']
     assert 4 not in rig.plc.replies
 
     # 在 z_step 阶段作废重测
@@ -596,7 +679,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     e = rig.batch.blackboard.read('pickaccuracy_session')['engine']
     assert e.samples[-1]['discarded'] and e.pending_sample is None
 
-    # 下一轮正常记录 6 次均值 Z（不加减任何量）
+    # 下一轮正常记录 6 次均值换算出的下针 Z
     code, coords = rig.request(5, 150, 2); assert code == 150; rig.plc.actual = coords['scan_xyz']
     code, coords = rig.request(6, 155, 2); assert code == 155
     xyz = coords['pick2_xyz']
@@ -610,7 +693,7 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
     send(rig.root, 'pickacc_record_z')
     rig.until(lambda: 7 in rig.plc.replies)
     assert rig.plc.replies[7] == (156, {'pc_tool_id': 2, 'pc_pickacc_tool_id': 2})
-    assert e.samples[-1]['pick_z_mm'] == pytest.approx(-11.35)
+    assert e.samples[-1]['pick_z_mm'] == pytest.approx(-11.33)
     send(rig.root, 'abort')
     rig.until(lambda: rig.batch.blackboard.read('pickaccuracy_session') is None)
 

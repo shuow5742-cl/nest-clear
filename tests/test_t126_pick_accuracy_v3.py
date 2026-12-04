@@ -197,6 +197,7 @@ def test_plc_v3_one_click_reads_stable_xyz_and_saves(rig):
         rig.plc.request = (task, 156, 1)
         rig.until(lambda: state.get('phase') == 'tool_in_place')
         if i == 0:
+            assert '0.05 mm 塞尺刚好塞不进去，再按【计算补偿】' in state['message']
             rig.plc.jitter_axes = (0, 1)
             rig.plc.jitter = .1
             send(rig.root, 'pickacc_calculate')
@@ -218,7 +219,7 @@ def test_plc_v3_one_click_reads_stable_xyz_and_saves(rig):
     assert rig.plc.replies[task][0] == 151
     result = read(rig.root / 'calibration' / 'pick_compensation.yaml')['tool1']
     assert result['constant_xy'] == pytest.approx([.02, -.01])
-    assert evaluate_z(result, (130, 70)) == pytest.approx(-8.0 - load_config("config/nest_clear.yaml").pick_accuracy["paper_thickness_mm"])
+    assert evaluate_z(result, (130, 70)) == pytest.approx(-8.043)
     assert all(s['actual_xyz_mm'][2] == -8 for s in result['samples'])
 
 

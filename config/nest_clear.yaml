@@ -291,6 +291,8 @@ pick_accuracy:
   sheet_long_axis: y  # V3 纸面长边平行模组 Y；x 为横放
   use_for_pick_z: true  # 12-02 用户定：挑取精度标定的下针 Z 用于主流程与测试模式
   paper_thickness_mm: 0.093  # 12-02 用户实测：10 张 0.93mm
+  feeler_gauge_mm: 0.05  # 12-04 用户定：标定时用的塞尺厚度
+  target_clearance_mm: 0.10  # 12-04 用户定：生产下针时针尖距料盘底的目标间隙
   z_plane_max_resid_mm: 0.02
   z_plane_loo_mm: 0.04
   min_points_a: 5  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 9

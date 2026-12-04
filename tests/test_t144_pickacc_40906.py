@@ -6,7 +6,6 @@ import pytest
 
 from nest_clear.comm import Handshake, load_contract
 from nest_clear.comm.codec import decode_real32, encode_real32
-from nest_clear.config import load_config
 from nest_clear.pickaccuracy.layout import V4_CENTER_XY_MM
 from nest_clear.pickaccuracy.store import evaluate_z, read
 from nest_clear.tooloffset.commands import send
@@ -298,4 +297,4 @@ def test_first_tool_v4_cycle_without_existing_compensation(rig, registers, accep
     assert result['sheet'] == 'v4'
     # PLC REAL32 坐标存在单精度舍入误差。
     assert result['constant_xy'] == pytest.approx([0.02, -0.01], abs=1e-5)
-    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.0 - load_config("config/nest_clear.yaml").pick_accuracy["paper_thickness_mm"])
+    assert evaluate_z(result, V4_CENTER_XY_MM) == pytest.approx(-8.043)
