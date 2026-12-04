@@ -12,6 +12,7 @@ import numpy as np
 from autoweaver.worker import AsyncRequestWorker
 
 from nest_clear.config import VisionConfig
+from nest_clear.vision import exposure_gate
 from nest_clear.vision.detector import Detector, ModuleTarget, PixelTarget, postprocess
 from nest_clear.vision.geometry import Calibration, pixel_to_module, scale_um_per_px
 from nest_clear.guard import GuardError
@@ -138,6 +139,10 @@ class VisionWorker(AsyncRequestWorker):
         ]
         if payload.get("work_action") in ("coarse", "fine"):
             cycle = payload["cycle"]
+            enabled = getattr(cycle, "exposure_gate", False)
+            gate_config = self.config.exposure_gate
+            result = {"observations": observations}
+            scale = None
             path = payload.get("scan_path")
             scan = payload.get("scan")
             if payload["work_action"] == "coarse" and self.config.responsibility_zone and path and scan is not None:
@@ -146,19 +151,33 @@ class VisionWorker(AsyncRequestWorker):
                 for observation in observations:
                     if observation.status == "eligible" and not owns_target(observation.target.xyz[:2], center[:2], centers):
                         observation.status = "other_view"
-            result = {"observations": observations}
+            if enabled or gate_config.shadow_record:
+                scale = self._frame_scale(pose)
+                image = payload["image"]
+                gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                result["exposure_gate_event"] = exposure_gate.apply(observations, gray, scale, gate_config, enabled=enabled)
             if payload["work_action"] == "fine":
                 by_candidate = {id(o.candidate): o for o in observations}
-                result["fine_result"] = select_fine_target(
+                covered_in_box = False
+
+                def passes_gate(candidate):
+                    nonlocal covered_in_box
+                    reason = by_candidate[id(candidate)].reason
+                    covered_in_box |= reason == "covered"
+                    return reason is None
+
+                fine = select_fine_target(
                     payload["image"], [o.candidate for o in observations], pose, self.calibration,
                     box_half_mm=self.config.fine_box_half_mm,
                     is_attempted=lambda c: cycle.is_attempted(by_candidate[id(c)].identity),
-                    passes_gate=lambda c: by_candidate[id(c)].reason is None,
+                    passes_gate=passes_gate if enabled else lambda c: by_candidate[id(c)].reason is None,
                     cfg=self.detector.config if isinstance(self.detector, HairDetector) else self.config.hair_detector,
                 )
+                if covered_in_box and fine.status == "fine_rejected":
+                    fine = replace(fine, status="fine_covered")
+                result["fine_result"] = fine
             result["elapsed_ms"] = (time.perf_counter() - start) * 1000
-            result["um_per_px"] = (self.detector.config.um_per_px if isinstance(self.detector, HairDetector)
-                                  else scale_um_per_px(self.calibration, self.calibration.plane_z, pose[2]))
+            result["um_per_px"] = self._frame_scale(pose) if scale is None else scale
             return result
         result = None
         warnings = []
@@ -179,6 +198,11 @@ class VisionWorker(AsyncRequestWorker):
             "failed_count": sum(o.status == "failed" for o in observations),
             "elapsed_ms": (time.perf_counter() - start) * 1000,
         }
+
+    def _frame_scale(self, pose):
+        if isinstance(self.detector, HairDetector):
+            return self.detector.config.um_per_px
+        return scale_um_per_px(self.calibration, self.calibration.plane_z, pose[2])
 
     def _film_detect(self, payload, start):
         from nest_clear.tooloffset.detection import detect

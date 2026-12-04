@@ -49,7 +49,7 @@ class Attempt:
 class WorkCycle:
     """保存一盘的状态；视野序号从零开始，未启动时为 -1。
 
-    observations 使用 Observation：status 为 eligible/rejected/other_view，
+    observations 使用 Observation：status 为 eligible/rejected/covered/other_view 等，
     target.xyz 为挑取点，area 为物理面积。调用方负责事先计算负责区。
     params 使用 VisionConfig 或具有同名属性的对象，匹配半径为 skip_radius_mm。
     """
@@ -57,7 +57,7 @@ class WorkCycle:
     def __init__(self, views: list[XYZ], fine_coord: Callable[[XYZ, XYZ], XYZ],
                  pick_coords: Callable[[XYZ], tuple[XYZ, XYZ]], params: Any,
                  record: Callable[..., None] | None = None, tray: str = "0000", film_mode: bool = False,
-                 reachable: Callable[[XYZ], bool] | None = None) -> None:
+                 reachable: Callable[[XYZ], bool] | None = None, exposure_gate: bool = False) -> None:
         if not views:
             raise ValueError("视野列表不能为空")
         self._views = tuple(tuple(v) for v in views)
@@ -69,6 +69,7 @@ class WorkCycle:
         self.record = record or (lambda *args, **kwargs: None)
         self.tray = tray
         self.film_mode = film_mode
+        self.exposure_gate: bool = exposure_gate
         self.identities: dict[int, dict[str, XYZ]] = {}
         self.attempts_ledger: list[dict[str, Any]] = []
         self.active_attempt: dict[str, Any] | None = None
@@ -261,13 +262,15 @@ class WorkCycle:
         self._coarse_shots += 1
         self._coarse_pose = pose
         for obs in observations:
-            if obs.status != "other_view" and (not self.in_pick_region(getattr(obs, "identity", obs.target.xyz)) or not self.can_reach(obs.target.xyz)):
+            if obs.status not in ("other_view", "covered") and (not self.in_pick_region(getattr(obs, "identity", obs.target.xyz)) or not self.can_reach(obs.target.xyz)):
                 obs.status = "out_of_range"
         self.match_observations(observations, capture_id)
         matched = {getattr(o, "target_id", None): o for o in observations if o.status != "other_view"}
         for attempt in self.attempts_ledger:
             if attempt["view_index"] == self._view_index and attempt["done"] and attempt["outcome"] is None:
                 found = matched.get(attempt["target_id"])
+                if found is not None and found.status == "covered":
+                    continue
                 distance = getattr(found, "match_distance_mm", None) if found else None
                 self._result(attempt, "failed" if found else "success", review_capture_id=capture_id,
                              match_distance_mm=distance)
@@ -323,7 +326,7 @@ class WorkCycle:
 
     def on_fine(self, pose: XYZ, result: Any) -> Reply:
         self._require(State.WAIT_FINE, 20)
-        if result.status not in ("ok", "fine_empty", "fine_point_outside", "fine_rejected", "fine_out_of_range"):
+        if result.status not in ("ok", "fine_empty", "fine_point_outside", "fine_rejected", "fine_out_of_range", "fine_covered"):
             raise ValueError(f"未知精定位结果：{result.status}")
         coarse = tuple(self.current_target().target.xyz)
         fine = tuple(result.target_xyz) if result.status == "ok" and result.target_xyz is not None else None
@@ -346,8 +349,9 @@ class WorkCycle:
             self._result(attempt, "not_sent", reason=result.status)
         identity = tuple(getattr(self.current_target(), "identity", coarse))
         fine_identity = tuple(result.identity) if result.identity is not None else None
-        self._attempted.append(Attempt(identity, fine_identity, result.status, attempt["target_id"]))
-        self._attempts += 1
+        if result.status != "fine_covered":
+            self._attempted.append(Attempt(identity, fine_identity, result.status, attempt["target_id"]))
+            self._attempts += 1
         event = {"type": "fine", "view_index": self._view_index, "reason": result.status,
                  "coarse_xyz": coarse, "fine_xyz": fine, "pose": pose,
                  "offset_mm": math.dist(coarse[:2], fine[:2]) if fine is not None else None, "attempts": self._attempts}

@@ -715,10 +715,13 @@ def depthcal_demo(state: str, step: int = 0) -> tuple[dict, float, str]:
     }, z_cur, 'T05')
 
 
-def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=None, pickacc_state=None, baseline_state=None, tooltip_state=None, focus_state=None, camcal_state=None, depthcal_state=None, wb_state=None, temporary_exposure=False, film_mode=False):
+def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=None, pickacc_state=None, baseline_state=None, tooltip_state=None, focus_state=None, camcal_state=None, depthcal_state=None, wb_state=None, temporary_exposure=False, film_mode=False, exposure_gate=False):
     root = Path(root)
+    from nest_clear import exposure_gate_mode
     from nest_clear.film_mode import write_mode
     write_mode(root, film_mode)
+    exposure_gate_mode.write_mode(root, exposure_gate)
+    active_gate = exposure_gate and not film_mode
     now = datetime.now().astimezone(); stamp = now.isoformat()
     start = (now - timedelta(hours=2, minutes=18)).isoformat()
     points = [[x, y, z] for z in (-5, -2.5, 0, 2.5, 5) for x in (-20, -10, 0, 10, 20) for y in (-20, -10, 0, 10, 20)]
@@ -736,8 +739,9 @@ def write_demo(root, step=0, *, initial=False, preview_state="on", offset_state=
             'front':{'edge_width_px':2.2,'focused':True},'side':{'edge_width_px':2.5,'focused':True}}},
         {'event':'tooltip_reliability','reliable':True,'reasons':[]},
     ]
-    atomic(main_status_file(root), {'mode': '相机标定中', 'picking': {
-        'tray':1,'view_index':10,'total_views':24,'coarse_shots':3,'removable_count':5,'red_count':1,'sent_count':7},
+    atomic(main_status_file(root), {'mode': '相机标定中', 'exposure_gate': active_gate, 'picking': {
+        'tray':1,'view_index':10,'total_views':24,'coarse_shots':3,'removable_count':5,'red_count':1,'sent_count':7,
+        'exposure_gate': active_gate, 'covered_count': 2 if active_gate else 0},
         'last_reply_time':stamp,'last_reply_task_id':107,'last_reply_request_func':1,'last_reply_func':1,
         'recent_replies': [{'time': (now - timedelta(seconds=i)).isoformat(), 'task_id': task,
                             'request_func': request, 'reply_func': reply}
@@ -1009,6 +1013,7 @@ def main():
     from .__main__ import add_view_arguments, validate_view_arguments
     parser = argparse.ArgumentParser(); parser.add_argument('--root', required=True); parser.add_argument('--preview-state', choices=('on', 'off', 'blocked'), default='on'); parser.add_argument('--offset-state', choices=('triangulate','align','done','failed')); parser.add_argument('--pickacc-state', choices=('moving','wait_tool','tool_in_place','z_step','constant','table','confirm')); parser.add_argument('--baseline-state', choices=('select','live','success','fail','confirm','prepare','prepare_error','prepare_unassigned')); parser.add_argument('--tooltip-state', choices=('idle','probe','confirm_move','in_range','done','fail')); add_view_arguments(parser)
     parser.add_argument('--film-mode', action='store_true')
+    parser.add_argument('--exposure-gate', action='store_true')
     parser.add_argument('--temporary-exposure', action='store_true')
     parser.add_argument('--wb-state', choices=('running','success','fail'), default=None)
     parser.add_argument('--focus-state', choices=('off','live','exposure'), default=None)
@@ -1027,11 +1032,11 @@ def main():
     elif args.focus_state in ('live', 'exposure'):
         args.preview_state = 'on'
     # 先同步生成第一帧，让短延迟截图也有完整内容。
-    write_demo(args.root, initial=True, preview_state=args.preview_state, offset_state=args.offset_state, pickacc_state=args.pickacc_state, baseline_state=args.baseline_state, tooltip_state=args.tooltip_state, focus_state=args.focus_state, camcal_state=args.camcal_state, depthcal_state=args.depthcal_state, wb_state=args.wb_state, temporary_exposure=args.temporary_exposure, film_mode=args.film_mode)
+    write_demo(args.root, initial=True, preview_state=args.preview_state, offset_state=args.offset_state, pickacc_state=args.pickacc_state, baseline_state=args.baseline_state, tooltip_state=args.tooltip_state, focus_state=args.focus_state, camcal_state=args.camcal_state, depthcal_state=args.depthcal_state, wb_state=args.wb_state, temporary_exposure=args.temporary_exposure, film_mode=args.film_mode, exposure_gate=args.exposure_gate)
     def update():
         step = 1
         while True:
-            time.sleep(1); write_demo(args.root, step, preview_state=args.preview_state, offset_state=args.offset_state, pickacc_state=args.pickacc_state, baseline_state=args.baseline_state, tooltip_state=args.tooltip_state, focus_state=args.focus_state, camcal_state=args.camcal_state, depthcal_state=args.depthcal_state, wb_state=args.wb_state, temporary_exposure=args.temporary_exposure, film_mode=args.film_mode); step += 1
+            time.sleep(1); write_demo(args.root, step, preview_state=args.preview_state, offset_state=args.offset_state, pickacc_state=args.pickacc_state, baseline_state=args.baseline_state, tooltip_state=args.tooltip_state, focus_state=args.focus_state, camcal_state=args.camcal_state, depthcal_state=args.depthcal_state, wb_state=args.wb_state, temporary_exposure=args.temporary_exposure, film_mode=args.film_mode, exposure_gate=args.exposure_gate); step += 1
     threading.Thread(target=update, daemon=True).start()
     from .app import App
     app = App(args.root, page=args.page or '主页', screenshot=args.screenshot, screenshot_after_ms=args.screenshot_after_ms, ignore_before_ns=0)

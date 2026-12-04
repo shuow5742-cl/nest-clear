@@ -792,8 +792,15 @@ class App:
         pick.grid_configure(columnspan=2)
         self.film_button = tk.Button(pick.master, text='主流程测试模式（菲林片）', command=self.toggle_film_mode)
         self.film_button.grid(row=0, column=1, sticky='e', padx=(0, 8))
-        self.film_reason = self.label(pick.master, '', fg=MUTED)
-        self.film_reason.grid(row=1, column=1, sticky='e', padx=(0, 8))
+        mode_controls = tk.Frame(pick.master, bg=WHITE)
+        mode_controls.grid(row=1, column=1, sticky='ne', padx=(0, 8), pady=(2, 0))
+        self.exposure_gate_button = tk.Button(mode_controls, text='裸露筛选（层下不挑）：关',
+                                         command=self.toggle_exposure_gate)
+        self.exposure_gate_button.grid(row=0, column=0, sticky='e')
+        self.film_reason = self.label(mode_controls, '', fg=MUTED)
+        self.film_reason.grid(row=1, column=0, sticky='e')
+        self.covered_count_label = self.label(mode_controls, '', fg=MUTED)
+        self.covered_count_label.grid(row=2, column=0, sticky='e')
         reply = self.card(left, '最近应答', 2, 0, columnspan=2)
         self.reply_table = self.table_widget(reply, ('时间', 'Task_ID', '功能码', '原因'),
                                              (150, 65, 85, 120), stretch=('原因',), height=5)
@@ -3318,21 +3325,28 @@ class App:
         return next((data[key] for key in keys if data.get(key) is not None), default)
 
     def toggle_film_mode(self):
-        from nest_clear.film_mode import may_change_mode, read_mode, write_mode, mode_lock, tray_active
+        from nest_clear import film_mode
+        self._toggle_tray_mode(film_mode, 'film_mode_change')
+
+    def toggle_exposure_gate(self):
+        from nest_clear import exposure_gate_mode
+        self._toggle_tray_mode(exposure_gate_mode, 'exposure_gate_change')
+
+    def _toggle_tray_mode(self, mode, event):
         from nest_clear.record.events import EventRecorder
-        supervisor = read_json(supervisor_state_file(self.directory))
-        main = read_json(main_status_file(self.directory))
         try:
-            with mode_lock(self.directory):
+            with mode.mode_lock(self.directory):
                 supervisor = read_json(supervisor_state_file(self.directory))
                 main = read_json(main_status_file(self.directory))
-                busy = tray_active(self.directory, supervisor.get('child_pid'))
-                if not may_change_mode(supervisor, main, busy):
-                    messagebox.showwarning('无法切换', '请等待本盘或当前任务结束后再切换。', parent=self.root)
-                    return
-                previous = read_mode(self.directory)
-                write_mode(self.directory, not previous)
-            EventRecorder(self.directory, process='ui').emit('film_mode_change', previous_enabled=previous, enabled=not previous)
+                busy = mode.tray_active(self.directory, supervisor.get('child_pid'))
+                allowed = not busy and mode.may_change_mode(supervisor, main, busy)
+                if allowed:
+                    previous = mode.read_mode(self.directory)
+                    mode.write_mode(self.directory, not previous)
+            if not allowed:
+                messagebox.showwarning('无法切换', '请等待本盘或当前任务结束后再切换。', parent=self.root)
+                return
+            EventRecorder(self.directory, process='ui').emit(event, previous_enabled=previous, enabled=not previous)
         except (OSError, ValueError) as exc:
             messagebox.showerror('切换失败', str(exc), parent=self.root)
         self.refresh()
@@ -3384,6 +3398,7 @@ class App:
             label.config(text=summary,
                          fg=COLORS['green'] if item.get('ok') else COLORS['red'] if item else MUTED)
         from nest_clear.film_mode import may_change_mode, read_mode, tray_active
+        from nest_clear.exposure_gate_mode import read_mode as read_exposure_gate
         try:
             enabled = read_mode(self.directory)
         except (OSError, ValueError):
@@ -3404,6 +3419,17 @@ class App:
                                 fg='#b00020' if enabled else '#222222',
                                 disabledforeground='#b00020' if enabled else '#777777',
                                 state='normal' if allowed else 'disabled')
+        try:
+            exposure_enabled = read_exposure_gate(self.directory)
+        except (OSError, ValueError):
+            exposure_enabled = False
+        self.exposure_gate_button.config(
+            text='裸露筛选（层下不挑）：' + ('开' if exposure_enabled else '关'),
+            bg='#fef0c7' if exposure_enabled else WHITE,
+            fg='#b00020' if exposure_enabled else '#222222',
+            disabledforeground='#b00020' if exposure_enabled else '#777777',
+            state='normal' if allowed else 'disabled',
+        )
         if allowed:
             reason = ''
         elif busy:
@@ -3475,6 +3501,11 @@ class App:
                        '红框数量': self.val(picking, 'red_count'), '已下发': self.val(picking, 'sent_count', 'attempts'),
                        '不可去': self.val(picking, 'non_pickable_count'), '失败': self.val(picking, 'failed_count')}
         for name, value in pick_fields.items(): self.pick_values[name].config(text=str(value))
+        if picking.get('exposure_gate'):
+            self.covered_count_label.config(text=f"层下 {self.val(picking, 'covered_count', default=0)}")
+            self.covered_count_label.grid()
+        else:
+            self.covered_count_label.grid_remove()
         rows = self.tail.poll()
         self.update_reply(main, rows)
         self.update_cam(camcal_progress(main))

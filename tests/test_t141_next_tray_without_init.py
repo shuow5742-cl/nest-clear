@@ -398,7 +398,10 @@ def test_tool_change_rejects_func_1_and_done_rejects_non_1(tmp_path):
 
 def test_film_mode_next_tray_and_rereads_switch(tmp_path):
     """菲林模式下回 9 后发 1 照常开新盘，中途修改 film_mode.json 在下一盘立即生效。"""
+    from nest_clear import exposure_gate_mode
+
     write_mode(tmp_path, True)
+    exposure_gate_mode.write_mode(tmp_path, True)
 
     def vision(payload: dict[str, Any]) -> dict[str, Any]:
         if payload["work_action"] == "coarse":
@@ -412,6 +415,7 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
         assert r1[-1]["func"] == 9
         cycle1 = h.bb.read("work_cycle")
         assert cycle1.film_mode is True
+        assert cycle1.exposure_gate is False
         assert getattr(cycle1, "film_calibration", None) is not None
         assert not tray_active(tmp_path, os.getpid())
 
@@ -423,6 +427,7 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
         cycle2 = h.bb.read("work_cycle")
         assert cycle2 is not cycle1
         assert cycle2.film_mode is True
+        assert cycle2.exposure_gate is False
         assert _tray_seq(cycle2.tray) == _tray_seq(cycle1.tray) + 1
 
         # 两盘间隙修改菲林开关为关闭，第三盘直接发 1 时应重新读取并关闭菲林模式
@@ -434,6 +439,7 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
         cycle3 = h.bb.read("work_cycle")
         assert cycle3 is not cycle2
         assert cycle3.film_mode is False
+        assert cycle3.exposure_gate is True
         assert getattr(cycle3, "film_calibration", None) is None
         assert _tray_seq(cycle3.tray) == _tray_seq(cycle2.tray) + 1
 
@@ -446,6 +452,11 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
             (cycle2.tray, True),
             (cycle3.tray, False),
         ]
+        gate_events = [e for e in events if e["event"] == "exposure_gate_tray"]
+        assert [(e["tray"], e["enabled"]) for e in gate_events] == [
+            (cycle1.tray, False), (cycle2.tray, False), (cycle3.tray, True),
+        ]
+        assert [e["exposure_gate"] for e in events if e["event"] == "tray_start"] == [False, False, True]
     finally:
         h.close()
 

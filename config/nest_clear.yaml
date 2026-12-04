@@ -77,6 +77,12 @@ supervisor:  # 父程序轮询和主程序活性监控
   startup_grace_s: 60.0  # 启动后等待首个活性点的最长时间，秒，留出设备预检时间
   child_command: [.venv/bin/python, -m, nest_clear.main, --config, config/nest_clear.yaml]  # 主程序命令及参数
 vision:
+  exposure_gate:  # 裸露筛选参数，主页开关默认关，按盘生效
+    core_ratio: 0.55  # 暗芯灰度 / 环带背景灰度的清晰阈值
+    min_clear_run_mm: 1.77  # 最长清晰段不超过此长度时判为层下
+    bg_inner_mm: 0.104  # 背景环带距轮廓的内边界，mm
+    bg_outer_mm: 0.278  # 背景环带距轮廓的外边界，mm
+    shadow_record: false  # 关门时只记录判别结果，不影响挑取
   max_fine_targets: 10  # 每轮粗拍选出的精定位目标数
   fine_box_half_mm: 4.0  # 精定位框半宽，mm
   cap_ratio: 1.2  # 首次可去数量对应的尝试次数比例

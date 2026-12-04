@@ -92,6 +92,41 @@ finally:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(not os.environ.get('DISPLAY'), reason='无 DISPLAY')
+@pytest.mark.parametrize('enabled', [False, True], ids=['off', 'on'])
+def test_home_exposure_button_fits_below_film_button(tmp_path, enabled):
+    import tkinter
+    from nest_clear.ui.app import App
+    from nest_clear.ui.demo import write_demo
+
+    try:
+        probe = tkinter.Tk()
+    except tkinter.TclError:
+        pytest.skip('DISPLAY 不可连接')
+    probe.destroy()
+    write_demo(tmp_path, initial=True, exposure_gate=enabled)
+    app = App(tmp_path, 50, page='main', ignore_before_ns=0)
+    try:
+        app.root.state('normal')
+        app.root.attributes('-zoomed', False)
+        app.root.geometry('1366x768')
+        app.refresh()
+        app.root.update()
+        film, exposure = app.film_button, app.exposure_gate_button
+        assert film.winfo_viewable() and exposure.winfo_viewable()
+        assert exposure.winfo_rooty() >= film.winfo_rooty() + film.winfo_height()
+        assert exposure.winfo_rootx() + exposure.winfo_width() == film.winfo_rootx() + film.winfo_width()
+        assert exposure.winfo_width() >= exposure.winfo_reqwidth()
+        assert exposure.winfo_rootx() + exposure.winfo_width() <= app.home.winfo_rootx() + app.home.winfo_width()
+        assert exposure.cget('text') == '裸露筛选（层下不挑）：' + ('开' if enabled else '关')
+        assert app.exposure_button.cget('text') == '曝光自测'
+        assert bool(app.covered_count_label.winfo_viewable()) is enabled
+        if enabled:
+            assert app.covered_count_label.cget('text') == '层下 2'
+    finally:
+        app.root.destroy()
+
+
 @pytest.mark.skipif(not os.environ.get('DISPLAY'),reason='无 DISPLAY')
 @pytest.mark.parametrize('geometry', ['1366x768', '1680x1050', '1920x1080'])
 def test_home_tables_fit_window(tmp_path, geometry):

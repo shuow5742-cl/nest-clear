@@ -540,16 +540,27 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
         ui.refresh()
         assert ui.film_button.options['state'] == 'normal'
         with patch.object(app, 'read_json', side_effect=lambda path: main if path.name == 'main_status.json' else supervisor):
+            from nest_clear import exposure_gate_mode
             previous = read_mode(tmp_path)
             ui.toggle_film_mode()
             assert read_mode(tmp_path) is not previous
+            exposure_gate_mode.write_mode(tmp_path, False)
+            with patch('nest_clear.record.events.EventRecorder.emit') as emit:
+                ui.toggle_exposure_gate()
+                emit.assert_called_once_with('exposure_gate_change', previous_enabled=False, enabled=True)
+            assert exposure_gate_mode.read_mode(tmp_path) is True
             start_tray(tmp_path)
             with patch.object(app.messagebox, 'showwarning') as warning:
                 ui.toggle_film_mode()
                 warning.assert_called_once()
+                warning.reset_mock()
+                ui.toggle_exposure_gate()
+                warning.assert_called_once_with('无法切换', '请等待本盘或当前任务结束后再切换。', parent=ui.root)
+            assert exposure_gate_mode.read_mode(tmp_path) is True
             assert read_mode(tmp_path) is not previous
         ui.refresh()
         assert ui.film_button.options['state'] == 'disabled'
+        assert ui.exposure_gate_button.options['state'] == 'disabled'
         assert ui.film_reason.options['text'] == '挑毛进行中，本盘结束后可切换'
         end_tray(tmp_path)
         main['mode'] = '相机标定中'

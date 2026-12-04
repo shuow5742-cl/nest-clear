@@ -14,6 +14,7 @@ from .baseline.auto_config import AutoBaselineConfig
 from .baseline.tip_display import TipDisplayConfig
 from .depth_config import DEFAULTS as DEPTH_DEFAULTS, METRICS
 from .guard import GuardError
+from .vision.exposure_gate import ExposureGateConfig
 from .vision.hair.config import HairDetectConfig
 from .tooltip.store import load_tools
 
@@ -92,6 +93,7 @@ class VisionConfig:
     max_coarse_shots_per_view: int = 30
     scale_z_bin_mm: float = 0.1
     pick_region_mm: tuple[tuple[float, float], tuple[float, float]] | None = None
+    exposure_gate: ExposureGateConfig = field(default_factory=ExposureGateConfig)
 
 
 @dataclass(frozen=True)
@@ -411,6 +413,26 @@ def _ip(value: Any, path: str) -> str:
     except ValueError:
         _fail(path, f"不是有效 IP 地址：{text}")
     return text
+
+
+def _exposure_gate_config(value: Any) -> ExposureGateConfig:
+    path = "vision.exposure_gate"
+    if not isinstance(value, dict):
+        _fail(path, "应为映射")
+    defaults = ExposureGateConfig()
+    keys = [item.name for item in fields(ExposureGateConfig)]
+    data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
+    for key in ("core_ratio", "min_clear_run_mm", "bg_inner_mm", "bg_outer_mm"):
+        data[key] = _number(data[key], f"{path}.{key}")
+    if not 0 < data["core_ratio"] < 1:
+        _fail(f"{path}.core_ratio", "须大于 0 且小于 1")
+    if data["min_clear_run_mm"] < 0:
+        _fail(f"{path}.min_clear_run_mm", "须大于或等于 0")
+    if not 0 <= data["bg_inner_mm"] < data["bg_outer_mm"]:
+        _fail(f"{path}.bg_inner_mm", "须满足 0 ≤ 内半径 < 外半径")
+    if type(data["shadow_record"]) is not bool:
+        _fail(f"{path}.shadow_record", "应为布尔值")
+    return ExposureGateConfig(**data)
 
 
 def _hair_config(value: Any) -> HairDetectConfig:
@@ -942,10 +964,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     vision_data = root["vision"]
     if isinstance(vision_data, dict):
         vision_data = {"pick_region_mm": None, "scale_z_bin_mm": 0.1, "responsibility_zone": True, "ignore_regions_px": [], "hair_detector": {}, "detector": "hair", "allow_placeholder_calibration": False, "review_radius_mm": 0.3, "skip_radius_mm": 0.6, "max_picks_per_view": 30, "preview": {"window": False}, **vision_data}
+        vision_data.setdefault("exposure_gate", {})
     v = _mapping(
         vision_data,
         "vision",
-        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm"],
+        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate"],
     )
     if v["camera_backend"] not in ("mock", "daheng"):
         _fail("vision.camera_backend", "应为 mock 或 daheng")
@@ -1043,7 +1066,8 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _hair_config(v["hair_detector"]), v["detector"], v["allow_placeholder_calibration"],
         review, skip, v["max_picks_per_view"], preview["window"], v["responsibility_zone"], regions,
         v["max_fine_targets"], fine_half, cap_ratio, v["tool_check_min_attempts"], tool_ratio,
-        v["max_coarse_shots_per_view"], _number(v["scale_z_bin_mm"], "vision.scale_z_bin_mm", True), region
+        v["max_coarse_shots_per_view"], _number(v["scale_z_bin_mm"], "vision.scale_z_bin_mm", True), region,
+        exposure_gate=_exposure_gate_config(v["exposure_gate"]),
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))

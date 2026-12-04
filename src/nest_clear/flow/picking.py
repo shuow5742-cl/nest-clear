@@ -13,9 +13,9 @@ from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.images import record_image_error
 from nest_clear.tooltip.store import current_tools_offsets
-from nest_clear import calibration_chain
+from nest_clear import calibration_chain, exposure_gate_mode
 from nest_clear.vision.fine import fine_camera_xy
-from nest_clear.vision.hair_integration import draw_fine_view, render, render_fine
+from nest_clear.vision.hair_integration import COLORS, draw_fine_view, render, render_fine
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
 from .modes import Mode
@@ -23,7 +23,8 @@ from .work_cycle import State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
 
-REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅"}
+REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅", "covered": "层下"}
+FILM_COLOR_OVERRIDES = {"rejected": COLORS["fine_failed"]}
 
 
 def calculate_pick_coords(target, offsets, pick_depth_z, travel, *, task_id=None, tool=None, compensation=None):
@@ -65,7 +66,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                 "responsibility": "OTHER" if obs.status == "other_view" else "本视野",
                 "status": obs.status, "rank": ranked.get(id(obs))})
         counts = Counter(c["status"] for c in candidates)
-        rejections = Counter(c["reject_reason"] for c in candidates if c["reject_reason"])
+        rejections = Counter(c["reject_reason"] for c in candidates if c["reject_reason"] and c["status"] != "covered")
         fields = {"task_id": bb.read("task_id"), "request_func": bb.read("request_func"),
                   "capture_id": bb.read("capture_id"), "kind": stage, "view": view + 1,
                   "elapsed_ms": detection.get("elapsed_ms"), "count": len(candidates),
@@ -73,6 +74,13 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                   "other_view_count": counts["other_view"], "rejections": dict(rejections),
                   "um_per_px": detection.get("um_per_px"), "z_mm": bb.read("actual")[2],
                   "candidates": candidates}
+        gate_event = detection.get("exposure_gate_event")
+        if gate_event is not None:
+            event, decisions = gate_event
+            if event == "exposure_gate_frame":
+                fields["covered_count"] = counts["covered"]
+            ctx.events.emit(event, task_id=fields["task_id"], capture_id=fields["capture_id"],
+                            kind=stage, view=view + 1, candidates=decisions)
         if stage == "fine" and result is not None:
             selected = next((obs for obs in observations if obs.candidate is result.candidate), None)
             if selected is not None and getattr(selected, "target_id", None) != getattr(coarse_target, "target_id", None):
@@ -87,7 +95,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                           fine_xyz=result.target_xyz,
                           coarse_fine_delta_mm=[b - a for a, b in zip(coarse_target.target.xyz, result.target_xyz)] if coarse_target and result.target_xyz is not None else None,
                           offset_mm=math.dist(coarse_target.target.xyz[:2], result.target_xyz[:2]) if coarse_target and result.target_xyz is not None else None,
-                          failure_reason=None if result.status == "ok" else result.status)
+                          failure_reason=None if result.status in ("ok", "fine_covered") else result.status)
         ctx.events.emit("detection", **fields)
     except Exception:
         logger.exception("检测事件记录失败")
@@ -150,7 +158,7 @@ class WorkRequest(Instant):
     ) -> WorkCycle:
         """按新盘规则完整初始化 WorkCycle、菲林模式、补偿与下针 Z 检查。"""
         from pathlib import Path
-        from nest_clear.film_mode import start_tray
+        from nest_clear.film_mode import end_tray, start_tray
         from nest_clear.pickaccuracy.store import evaluate, read, resolve_pick_z
 
         states = calibration_chain.require_tray(
@@ -158,6 +166,15 @@ class WorkRequest(Instant):
         )
         # 先获取新盘菲林模式，失败时不破坏原有状态。
         film_mode = start_tray(self.ctx.config.record_directory)
+        try:
+            exposure_gate = exposure_gate_mode.start_tray(self.ctx.config.record_directory) and not film_mode
+        except (OSError, ValueError):
+            # 裸露筛选状态读取失败时，本盘还未启动。
+            try:
+                end_tray(self.ctx.config.record_directory)
+            except OSError:
+                logger.exception("清理未启动的活动盘状态失败")
+            raise
         if restarted:
             _reset_tray_blackboard(bb, self.name)
         tray_start_at = time.time()
@@ -165,6 +182,7 @@ class WorkRequest(Instant):
             "task_id": bb.read("task_id"),
             "tray_start_at": tray_start_at,
             "film_mode": film_mode,
+            "exposure_gate": exposure_gate,
             "reason": "restart_without_init" if restarted else "start",
         }
         if restarted:
@@ -182,6 +200,7 @@ class WorkRequest(Instant):
                 reason="回 9 后直接开新盘",
             )
         self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=film_mode, tray=tray_id)
+        self.ctx.events.emit("exposure_gate_tray", enabled=exposure_gate, tray=tray_id)
 
         calibration = self.ctx.calibration
         comp_path = Path(self.ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
@@ -287,6 +306,7 @@ class WorkRequest(Instant):
             tray=tray_id or "0000",
             film_mode=film_mode,
             reachable=reachable,
+            exposure_gate=exposure_gate,
         )
         if film_mode:
             from nest_clear.tooloffset.session import film_calibration
@@ -465,11 +485,7 @@ class FinishCapture(Instant):
                                        self.ctx.config.vision.fine_box_half_mm)
                     selected = detection.get("fine_result")
                     for obs in detection.get("observations", []):
-                        color = ((0, 0, 255) if obs.status == "failed" else
-                                 (255, 0, 0) if obs.status == "out_of_range" else
-                                 (128, 128, 128) if obs.status == "other_view" else
-                                 (255, 255, 0) if obs.status == "attempted" else
-                                 (0, 165, 255) if obs.status in ("rejected", "fine_failed") else (0, 255, 0))
+                        color = FILM_COLOR_OVERRIDES.get(obs.status, COLORS.get(obs.status, COLORS["eligible"]))
                         x1, y1, x2, y2 = map(round, obs.candidate.bbox)
                         highlight = stage == "fine" and selected is not None and selected.candidate is obs.candidate and reply.func_code == 3
                         cv2.rectangle(overlay, (x1, y1), (x2, y2), (255, 255, 255) if highlight else color, 4 if highlight else 2)
