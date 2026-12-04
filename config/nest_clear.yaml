@@ -296,8 +296,6 @@ pick_accuracy:
   cross_fit_tol_mm: 0.05  # 12-04 用户定：十字臂拟合 RMS 或两段错位超过此值判“十字识别质量差”
   use_for_pick_z: true  # 12-02 用户定：挑取精度标定的下针 Z 用于主流程与测试模式
   paper_thickness_mm: 0.093  # 12-02 用户实测：10 张 0.93mm
-  feeler_clearance_adjust: false  # 12-04 用户定：按【计算补偿】时 PLC 实时 Z 原样作标定读数，下针深度 = 读数 − 纸厚 − feeler_gap_mm；不再用塞尺厚度/目标间隙差（feeler_gauge_mm、target_clearance_mm 此时不参与 Z 计算）
-  feeler_gap_mm: 0.02  # 12-04 用户定：0.05 塞尺塞不进时的塞尺间隙统一按 0.02mm 计
   feeler_gauge_mm: 0.05  # 12-04 用户定：标定时用的塞尺厚度
   target_clearance_mm: 0.10  # 12-04 用户定：生产下针时针尖距料盘底的目标间隙
   z_plane_max_resid_mm: 0.02

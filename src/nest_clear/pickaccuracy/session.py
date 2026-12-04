@@ -18,7 +18,7 @@ DEFAULTS = dict(center_tol_mm=.5, infield_warn_mm=.05, const_max_dev_mm=.05,
                 const_std_mm=.025, repeat_tol_mm=.03, verify_tol_mm=.05,
                 outlier_mm=.1, max_points=40, calib_tool_z_mm=-5.,
                 sheet='v6', sheet_long_axis='y', paper_thickness_mm=.10, use_for_pick_z=False,
-                target_center='cross', feeler_clearance_adjust=True, feeler_gap_mm=.02, cross_gross_tol_mm=.5, cross_fit_tol_mm=.05,
+                target_center='cross', cross_gross_tol_mm=.5, cross_fit_tol_mm=.05,
                 feeler_gauge_mm=DEFAULT_FEELER_GAUGE_MM, target_clearance_mm=.10,
                 z_plane_max_resid_mm=.02, z_plane_loo_mm=.04,
                 min_points_a=9, min_points_b=16, min_infield_corners=4,
@@ -286,21 +286,16 @@ class Session(OffsetSession):
 
     @property
     def z_measurement_settings(self):
-        return {key: self.cfg[key] for key in ('feeler_gauge_mm', 'target_clearance_mm', 'paper_thickness_mm', 'feeler_gap_mm')}
+        return {key: self.cfg[key] for key in ('feeler_gauge_mm', 'target_clearance_mm', 'paper_thickness_mm')}
 
     def _record_sample_z(self, sample, z_live, z_jitter_mm, *, subtract_paper_thickness):
         settings = self.z_measurement_settings
         z_live = float(z_live)
         # 模组 +Z 向上。V3–V6 先扣纸厚，V2 以实时 Z 为基准。
         z_val = z_live - settings['paper_thickness_mm'] if subtract_paper_thickness else z_live
-        if self.cfg.get('feeler_clearance_adjust', True):
-            clearance_delta = settings['target_clearance_mm'] - settings['feeler_gauge_mm']
-            if clearance_delta:
-                z_val += clearance_delta
-        else:
-            # 12-04 用户定 feeler_clearance_adjust=false：按【计算补偿】时的 PLC 实时 Z 原样作标定读数（z_live_mm），
-            # 下针深度 = 读数 − 纸厚 − 塞尺间隙 feeler_gap_mm（塞不进 0.05 塞尺时统一按 0.02mm 计）
-            z_val -= settings['feeler_gap_mm']
+        clearance_delta = settings['target_clearance_mm'] - settings['feeler_gauge_mm']
+        if clearance_delta:
+            z_val += clearance_delta
         lo, hi = self.travel[2]
         positions = (z_live, z_val) if self.is_v3 else (z_val,)
         if not all(math.isfinite(z) and lo <= z <= hi for z in positions):
@@ -313,7 +308,7 @@ class Session(OffsetSession):
                 f'挑取精度标定 T{self.current:02d}',
                 f'请检查{paper_hint}塞尺厚度、目标间隙与点动位置后重新按【{button}】。',
             )
-        sample.update(settings, pick_z_mm=z_val, z_live_mm=z_live, feeler_clearance_adjust=bool(self.cfg.get('feeler_clearance_adjust', True)))
+        sample.update(settings, pick_z_mm=z_val)
         if z_jitter_mm is not None:
             sample['z_jitter_mm'] = float(z_jitter_mm)
 

@@ -13,7 +13,7 @@ from test_tooloffset_flow import pick_accuracy_rig as base_rig
 
 @pytest.fixture
 def rig(base_rig):
-    base_rig.cfg.pick_accuracy.update(sheet='v2', calib_tool_z_mm=-10., feeler_clearance_adjust=True)  # 旧口径用例
+    base_rig.cfg.pick_accuracy.update(sheet='v2', calib_tool_z_mm=-10.)
     return base_rig
 
 
@@ -89,7 +89,7 @@ def test_pick_accuracy_feeler_converts_every_recording_path(tmp_path, sheet, pap
         assert default.samples[-1]['pick_z_mm'].hex() == expected.hex()
         assert adjusted.samples[-1]['pick_z_mm'] - default.samples[-1]['pick_z_mm'] == pytest.approx(lift)
         assert {key: adjusted.samples[-1][key] for key in adjusted.z_measurement_settings} == {
-            'feeler_gauge_mm': 0.05, 'target_clearance_mm': target, 'paper_thickness_mm': paper, 'feeler_gap_mm': 0.02,
+            'feeler_gauge_mm': 0.05, 'target_clearance_mm': target, 'paper_thickness_mm': paper,
         }
 
 
@@ -716,27 +716,3 @@ def test_z_step_jitter_retry_travel_guard_discard_and_registers(rig):
         assert io.writes == expected_addrs
         assert io.words[40935] == payload['pc_tool_id']
         assert io.words[40934] == func and io.words[40933] == task_id
-
-
-@pytest.mark.parametrize('sheet', ['v2', 'v3'])
-def test_pick_accuracy_no_feeler_adjust_reading_minus_paper(tmp_path, sheet):
-    """12-04 用户定：读数=按下按钮时 PLC 实时 Z；下针深度=读数−纸厚（V2 不扣纸厚）−塞尺间隙 0.02。"""
-    session = engine(tmp_path, sheet=sheet, paper_thickness_mm=0.093,
-                     feeler_gauge_mm=0.05, target_clearance_mm=0.10, feeler_clearance_adjust=False)
-    for live_z in (-6.403, -7.303):
-        session.current = min(session.predicted)
-        point = session.predicted[session.current]
-        session.measured[session.current] = point
-        session.phase = 'tool'
-        session.plan = ('A', None)
-        session.target_pose = session.sent = (*point, -5.)
-        session.camera_clamped = False
-        session._move_next = lambda: 'continue'
-        if sheet == 'v3':
-            session.add_sample((*point, live_z))
-        else:
-            session.add_xy_sample((*point, -5.))
-            session.record_z(live_z)
-        expected = (live_z - 0.093 if sheet == 'v3' else live_z) - 0.02
-        assert session.samples[-1]['pick_z_mm'] == pytest.approx(expected, abs=1e-12)
-        assert session.samples[-1]['z_live_mm'] == live_z
