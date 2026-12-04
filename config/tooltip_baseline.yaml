@@ -10,8 +10,8 @@ center_warning_px: 100 # 正面针尖偏离图像中心的警告阈值
 baseline_ui:
   main_target_uv: null # null 使用图像中心，亦可设置 [u, v]
   main_tol_mm: 0.15  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
-  main_um_per_px: 12.7 # 11-29 正面竖直实测 12.695 µm/px
-  aux_um_per_px: 13.5 # 11-29 侧面竖直实测 13.523 µm/px
+  main_um_per_px: 13.63 # 12-04 机械重装+对刀相机重调焦后，由 90 竖直探测（Z +2.000mm，工具尖 v 移 146.75px）实测 13.628 µm/px；原 11-29 值 12.7
+  aux_um_per_px: 11.72 # 12-04 同上，侧面 v 移 170.67px 实测 11.718 µm/px；原 11-29 值 13.5
   min_focus_contrast: 40 # 针尖 ROI 暗亮中位数差最低灰度级，低于此值不计清晰度
   focus_good_px: 2.0 # 边缘宽度 <= 此值显示“✔ 已对焦”（绿）
   focus_warn_px: 3.0 # 边缘宽度 <= 此值显示“⚠ 稍虚”（黄），否则“✖ 未对焦”（红）
