@@ -33,6 +33,17 @@ def detect(image, *, sheet="v2"):
     }.get(sheet, range(32))
     dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
     corners, ids, _ = cv2.aruco.ArucoDetector(dictionary).detectMarkers(gray)
+    # 12-04：图像偏暗时默认自适应阈值窗口（≤23px）偶尔漏检约 150px 的大码（现场 T16 居中却未识别）；
+    # 用大窗口再检一遍，只补第一遍没检到的 id，第一遍结果不变。
+    params = cv2.aruco.DetectorParameters()
+    params.adaptiveThreshWinSizeMin, params.adaptiveThreshWinSizeMax, params.adaptiveThreshWinSizeStep = 23, 83, 10
+    corners2, ids2, _ = cv2.aruco.ArucoDetector(dictionary, params).detectMarkers(gray)
+    if ids2 is not None:
+        have = set() if ids is None else set(int(i) for i in ids.ravel())
+        extra = [(c, int(i)) for c, i in zip(corners2, ids2.ravel()) if int(i) not in have]
+        if extra:
+            corners = list(corners if ids is not None else []) + [c for c, _ in extra]
+            ids = np.array(([] if ids is None else [int(i) for i in ids.ravel()]) + [i for _, i in extra]).reshape(-1, 1)
     if ids is None:
         return []
     result = []
