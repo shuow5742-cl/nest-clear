@@ -253,7 +253,7 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
             align_iters += 1
             assert abs(nxt[0] - pose[0]) <= 0.5 + 1e-9
             assert abs(nxt[1] - pose[1]) <= 0.5 + 1e-9
-            assert nxt[2] == pytest.approx(max(pose[2], p0[2]))
+            assert nxt[2] == pytest.approx(p0[2])
             assert max(abs(nxt[i] - p0[i]) for i in range(3)) <= 3.0 + 1e-9
         pose = nxt
 
@@ -290,8 +290,39 @@ def test_alignment_converges_and_corrects_residual(tilt_deg, noise_px):
     pose = lift["target"]
     move = sess_col.step(pose, *obs(pose))
     assert move["status"] == "move"
-    assert move["target"][2] == pose[2]
+    # 12-04：探测抬到 P0+4 后，对准回到 P0 高度附近做（间隙不足时只抬到够用为止）。
+    assert p0_close[2] - 1e-9 <= move["target"][2] < pose[2]
+    assert move["predicted_gap_mm"] >= 2.0 - 1e-9
     assert sess_col.step(move["target"], *obs(move["target"]))["status"] == "converged"
+
+
+def test_alignment_detects_swapped_front_side_cameras(monkeypatch):
+    """12-04 现场：两台对刀相机 USB 插口对调后，正面像素随 Y 动、侧面随 X 动，应直接报“对调”。"""
+    # 现场 12-04 实测量级：正面 u 随 X 8.5、随 Y −70 px/mm；侧面 u 随 X −85、随 Y 7.5 px/mm。
+    j_f = np.array([[8.5, -70.0, 1.0], [0.5, 1.0, -74.0]])
+    j_s = np.array([[-85.0, 7.5, 0.5], [1.0, 0.5, -86.0]])
+    aligned = np.array((100.0, 50.0, -8.0))
+    ref = np.array([320.0, 395.0])
+
+    def obs(pose):
+        d = np.asarray(pose, dtype=float) - aligned
+        return ({"front": tuple(ref + j_f @ d), "side": tuple(ref + j_s @ d)},
+                {"front": tuple(ref), "side": tuple(ref)})
+
+    def fixed_gap(*_args, **_kwargs):  # 只验相机角色判定，间隙给足
+        return ClearanceEvaluation("replay", 5.0, 5.0, conservative_gap_mm=5.0), {}
+
+    monkeypatch.setattr(alignment, "evaluate_collision_gap", fixed_gap)
+    sess = ToolAlignmentSession(1, (100.0, 50.0), ((80.0, 200.0), (-10.0, 150.0), (-15.0, 5.0)),
+                                AlignConfig(max_total_mm=3.0, min_gap_mm=1.0))
+    pose = (100.3, 50.2, -2.0)
+    for _ in range(4):
+        d = sess.step(pose, *obs(pose))
+        assert d["status"] == "move", d
+        pose = d["target"]
+    d = sess.step(pose, *obs(pose))
+    assert d["status"] == "failed"
+    assert "对调" in d["reason"] and "USB" in d["reason"]
 
 
 @pytest.mark.parametrize("lift_gain,max_total,expected_z_above_p0,blocked_by", [

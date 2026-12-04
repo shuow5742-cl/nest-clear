@@ -39,6 +39,7 @@ class AlignConfig:
     max_total_mm: float = 3.0
     min_gap_mm: float = 1.0
     align_clearance_mm: float = 2.0
+    camera_role_ratio: float = 2.0  # 正面 |du/dX| 须 ≥ 此倍数×|du/dY|，侧面反之，否则判相机对调
     consistency_tolerance_mm: float = 0.05
     position_tolerance_mm: float = 0.1
     max_jacobian_rms_px: float = 2.0
@@ -297,6 +298,18 @@ class ToolAlignmentSession:
             out[view] = fit_view_jacobian(samples).jacobian
         return out
 
+    def _check_camera_roles(self) -> None:
+        """正面相机水平像素应主要随 X 变化、侧面随 Y 变化；反了说明两台对刀相机插口角色对调。"""
+        front_x, front_y = (abs(float(v)) for v in self.jacobians["front"][0, :2])
+        side_x, side_y = (abs(float(v)) for v in self.jacobians["side"][0, :2])
+        ratio = float(self.cfg.camera_role_ratio)
+        if front_x < ratio * front_y or side_y < ratio * side_x:
+            raise ValueError(
+                "正面/侧面对刀相机疑似对调：正面相机水平像素随 X、Y 的变化为 "
+                f"{front_x:.1f}/{front_y:.1f} px/mm，侧面为 {side_x:.1f}/{side_y:.1f} px/mm"
+                "（正面应主要随 X、侧面应主要随 Y）。请检查两台对刀相机的 USB 插口是否插反"
+            )
+
     def _fit_all_jacobians(self) -> None:
         p0 = np.asarray(self.probe_poses[0], dtype=float)
         uv0 = self.probe_tool_uv[0]
@@ -319,6 +332,7 @@ class ToolAlignmentSession:
                 "rms_px": float(fit.rms_px),
                 "condition_number": float(fit.condition_number),
             }
+        self._check_camera_roles()
         self.jacobians = self.jacobian_estimator.set_prior(
             self.jacobians,
             list(zip(self.probe_poses, self.probe_tool_uv)),
@@ -547,13 +561,13 @@ class ToolAlignmentSession:
 
         step_x = float(np.clip(dx, -self.cfg.max_step_mm, self.cfg.max_step_mm))
         step_y = float(np.clip(dy, -self.cfg.max_step_mm, self.cfg.max_step_mm))
-        nxt = (actual[0] + step_x, actual[1] + step_y, max(actual[2], self.p0[2]))
+        # 12-04 用户定：XY 对准在起始高度 P0 附近做（离标定尖近，雅可比 Z 列误差影响小），
+        # 探测结束后无论停在高位还是低位都回到 P0 高度；间隙不足时由 _raise_for_clearance 再抬。
+        nxt = (actual[0] + step_x, actual[1] + step_y, self.p0[2])
 
         try:
             guard_position(nxt, self.travel, f"对准第 {self.align_iteration} 轮")
-            # 第四步向上探测可能已超过对准累计上限。保持该高度时只检查 XY，
-            # 任何继续抬升仍由 _raise_for_clearance 检查三轴累计上限。
-            _clamp_relative_to_p0((*nxt[:2], self.p0[2]), self.p0, self.cfg.max_total_mm)
+            _clamp_relative_to_p0(nxt, self.p0, self.cfg.max_total_mm)
         except (GuardError, ValueError) as exc:
             return {
                 "status": "failed",
