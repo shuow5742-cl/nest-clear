@@ -286,10 +286,10 @@ def report(root: str | Path, day: date) -> str:
             labels = {"heartbeat_failed": "心跳中断", "heartbeat_restored": "心跳恢复", "placeholder_calibration": "占位标定放行中", "tooltip_quality_warning": "对刀质量超限", "error": "设备或记录错误"}
             reason = str(row.get("reason") or row).replace("\n", "；")
             attention.append(f"{clock} Task_ID={row.get('task_id')} {labels[event]}：{reason}；建议：检查相关设备、配置与日志。")
-        if event == "error":
+        if event in ("error", "fault_latch_rejected"):
             reasons[key] = row.get("reason", "未知")
         if (event == "reply" and row.get("func") == 999) or event == "supervisor_reply_999":
-            reason = row.get("reason") or reasons.get(key, "未知")
+            reason = row.get("reason") or reasons.get(key) or row.get("what") or "未知"
             label = "代答 999" if event == "supervisor_reply_999" else "999"
             text = f"{clock} {label} 盘 {row.get('tray_id')} Task_ID={row.get('task_id')} 原因：{reason}"
             replies.append(text)

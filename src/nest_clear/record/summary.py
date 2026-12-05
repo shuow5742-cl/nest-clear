@@ -110,7 +110,7 @@ class TraySummary:
             d["images_dropped"] = d.get("images_dropped", 0) + 1
         elif event == "reply_sent":
             d["picks"] = (d.get("picks") if isinstance(d.get("picks"), int) else 0) + 1
-        elif event == "error":
+        elif event in ("error", "fault_latch_rejected"):
             d["last_error"] = row.get("reason", "未知")
         elif event == "work_cycle" and row.get("type") == "coarse":
             d["coarse_shots"] = d.get("coarse_shots", 0) + 1
@@ -122,7 +122,7 @@ class TraySummary:
                 reasons[reason] = reasons.get(reason, 0) + 1
         elif event == "reply" and row.get("func") == 999:
             d["errors_999"] += 1
-            reason = d["last_error"] or "未知"
+            reason = row.get("reason") or d["last_error"] or row.get("what") or "未知"
             d["reasons_999"][reason] = d["reasons_999"].get(reason, 0) + 1
         elif event == "device_pause_begin":
             d["pause_count"] += 1
