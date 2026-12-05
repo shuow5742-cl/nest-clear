@@ -210,9 +210,12 @@ def test_large_glare_and_restart(running):
     detail = failed['detail']
     assert detail['image_index'] == 7
     assert detail['usable_corners'] < .6 * detail['predicted_corners']
-    # 回到起始位再重新启动，否则会触发板面偏心检查。
+    # T179b：82 失败触发故障锁存，后续请求回 999，须 PLC 重新初始化后才能重新启动。
+    from fault_latch_helpers import assert_latched_and_clear_app
     plc.set_actual_xyz((0, 0, 110))
     plc.physical_xyz = [0, 0, 110]
+    assert_latched_and_clear_app(app, 82, plc=plc, probe_func=80, timeout_s=30)
+    # 回到起始位再重新启动，否则会触发板面偏心检查。
     assert plc.wait_reply(plc.request(80), 120)['func_code'] == 80
 
 
