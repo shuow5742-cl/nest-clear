@@ -82,6 +82,30 @@ def offset(app, xyz):
         camera.config["tip_offset"] = [-x for x in xyz]
 
 
+def assert_latched_and_clear(plc, app, expected_code: int, *, verify_func: int | None = None, verify_tool_id: int | None = None) -> int | None:
+    """断言故障已锁存，可选验证下一请求回 999，然后模拟 PLC 初始化清除锁存。"""
+    bb = app.handle.batch.blackboard
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and (not bb.read("fault_latched") or app.events.request_pending):
+        time.sleep(0.002)
+    assert bb.read("fault_latched") is True
+    assert bb.read("fault_code") == expected_code
+    latched_task = None
+    if verify_func is not None:
+        kwargs = {} if verify_tool_id is None else {"tool_id": verify_tool_id}
+        latched_task = plc.request(verify_func, **kwargs)
+        assert plc.wait_reply(latched_task, 5)["func_code"] == 999
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and app.events.request_pending:
+            time.sleep(0.002)
+        time.sleep(0.01)
+    # 模拟 PLC 初始化清除故障锁存（同 test_tooloffset_alignment.py T179c 写法）
+    bb.write("fault_latched", False, "test")
+    bb.write("fault_code", None, "test")
+    bb.write("fault_reason", None, "test")
+    return latched_task
+
+
 def test_direct_and_one_offset(rig):
     """零偏差直接完成；新会话偏移坐标等于 P0 加真实偏差。"""
     plc, app, _ = rig
@@ -190,8 +214,10 @@ def test_failures_recover_to_idle(rig, case):
     elif case == "disabled":
         object.__setattr__(app.config.tool_calibration, "enabled", False)
     records = plc.start_tool_calibration(1, P0, timeout_s=5)
-    assert records[-1]["func_code"] == (999 if case == "placeholder" else 131)
+    expected_fail = 999 if case == "placeholder" else 131
+    assert records[-1]["func_code"] == expected_fail
     assert records[-1]["pc_tool_id"] == 2
+    assert_latched_and_clear(plc, app, expected_fail, verify_func=1)
     task = plc.request(1)
     assert plc.wait_reply(task, 5)["func_code"] == (999 if case == "placeholder" else 1)
     events = [json.loads(line) for line in next((path / "runs").glob("*/*/events.jsonl")).read_text().splitlines()]
@@ -328,7 +354,9 @@ def test_calibration_record_and_report(rig):
     app.calib_camera.cameras["front"].config["undetectable"] = True
     failure = plc.start_tool_calibration(1, P0, timeout_s=5)
     assert failure[-1]["func_code"] == 131
-    assert plc.wait_reply(plc.request(130, tool_id=2), 5)["func_code"] == 999
+    latched_task = assert_latched_and_clear(plc, app, 131, verify_func=130, verify_tool_id=2)
+    mode_task = plc.request(130, tool_id=2)
+    assert plc.wait_reply(mode_task, 5)["func_code"] == 999
     app.archive.close()
     directory = app.events.run_directory
     rows = [json.loads(line) for line in (directory / "tooltip_summary.jsonl").read_text().splitlines()]
@@ -365,7 +393,10 @@ def test_calibration_record_and_report(rig):
     assert "需要人看的：" in text and "对刀 131" in text and "无法识别针尖" in text
     assert "模式 空闲 → 对刀中(工具1)" in text
     attention = text.split("需要人看的：", 1)[1]
-    assert attention.count("Task_ID=5") == 1
+    assert "原因：未知" not in text
+    assert f"Task_ID={latched_task}" in attention
+    assert "上次流程出错（应答 131，正面相机无法识别针尖）" in attention
+    assert attention.count(f"Task_ID={mode_task}") == 1
     assert "模式不允许：空闲 时收到 130（对刀完成），须先开始对应工具的对刀会话" in attention
     assert "no dark component" not in text
     assert "front" not in text

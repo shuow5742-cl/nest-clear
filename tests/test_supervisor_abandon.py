@@ -1,5 +1,6 @@
 """PLC 主动放弃与父程序代答之间的边界，无需 TCP。"""
 from dataclasses import replace
+import signal
 
 import pytest
 
@@ -40,8 +41,12 @@ class MemoryPLC:
 
 class Child:
     pid = 123
+    def __init__(self):
+        self.signals = []
+        self.terminated = False
     def poll(self): return None
-    def terminate(self): pass
+    def send_signal(self, sig): self.signals.append(sig)
+    def terminate(self): self.terminated = True
     def wait(self, timeout=None): return 0
 
 
@@ -57,19 +62,24 @@ def setup(tmp_path):
 @pytest.mark.parametrize('status', [1 << 7, 1 << 6])
 def test_plc_stop_abandons_without_reply(setup, monkeypatch, status):
     plc, sup, rows = setup
-    sup.child = Child()
+    child = Child()
+    sup.child = child
     monkeypatch.setattr(sup, '_start', lambda: None)
     plc.values['status'] = status
     sup.tick()
+    assert child.signals == [signal.SIGUSR1]
+    assert not child.terminated
     assert not any(k in ('result_id', 'reply_func') for k, _ in plc.writes)
     assert any(r['event'] == 'request_abandoned' and r['task_id'] == 11 and r['request_func'] == 20 for r in rows)
 
 
 def test_parent_exit_replies(setup, monkeypatch):
     plc, sup, rows = setup
-    sup.child = Child()
+    child = Child()
+    sup.child = child
     monkeypatch.setattr(sup, 'tick', lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
     sup.run()
+    assert child.terminated and child.signals == []
     assert plc.values['reply_func'] == 999
     assert plc.values['result_id'] == 11
     assert any(r['event'] == 'supervisor_reply_999' for r in rows)
