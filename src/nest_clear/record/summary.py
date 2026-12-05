@@ -171,7 +171,9 @@ def write_tooltip_summary(events: EventRecorder, session: dict[str, Any], result
                           reason: str | None = None) -> None:
     """按会话结束日期追加对刀摘要，与日报的日期保持一致。"""
     now = events.clock()
-    row = {**session, "end_time": now.isoformat(), "result": result, "reason": reason}
+    # push_result_views 是待推上位机的结果图（ndarray），不进摘要（T181 缓存，12-05 现场摘要写入失败）。
+    record = {key: value for key, value in session.items() if key != "push_result_views"}
+    row = {**record, "end_time": now.isoformat(), "result": result, "reason": reason}
     path = (events.run_directory / "tooltip_summary.jsonl" if events.run_directory else
             daily_file(events.directory, "tooltip_summary.jsonl", now.date()))
     try:

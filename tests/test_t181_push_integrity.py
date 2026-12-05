@@ -305,3 +305,19 @@ def test_pick_accuracy_point_and_failure_enqueue_before_reply(tmp_path, monkeypa
         ("cam2", "工具1 挑取精度 T03 记录成功 Z=1.250 mm", (Mode.PICK_ACCURACY, None)),
         ("cam2", "工具1 挑取精度 失败：取消保存", (Mode.PICK_ACCURACY, 156)),
     ]
+
+
+def test_tooltip_summary_skips_cached_push_images(tmp_path):
+    """换针对刀会话缓存的上位机结果图不得进对刀摘要（12-05 现场 ndarray 导致摘要写入失败）。"""
+    import json
+    from datetime import datetime
+    from types import SimpleNamespace
+    import numpy as np
+    from nest_clear.record.summary import write_tooltip_summary
+
+    events = SimpleNamespace(clock=lambda: datetime(2026, 12, 5).astimezone(), run_directory=tmp_path, directory=tmp_path)
+    session = {"tool": 1, "push_result_views": {"front": np.zeros((4, 4, 3), np.uint8)}}
+    write_tooltip_summary(events, session, "成功")
+    row = json.loads((tmp_path / "tooltip_summary.jsonl").read_text(encoding="utf-8"))
+    assert row["tool"] == 1 and row["result"] == "成功" and "push_result_views" not in row
+    assert "push_result_views" in session
