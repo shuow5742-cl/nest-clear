@@ -82,6 +82,30 @@ def test_auto_search_low_clearance_lifts_z_then_continues(gap, target_z):
     assert next_target[2] == pytest.approx(lift_target[2])
 
 
+def test_auto_search_equal_clearance_threshold_and_target_recovers_after_one_lift():
+    threshold = 2.0
+    cfg = AutoBaselineConfig(ref_cone_guard='required', min_clearance_mm=threshold)
+    search = AutoSearch(cfg, align_clearance_mm=threshold)
+    start = (0.0, 0.0, -10.0)
+    search.set_initial(start)
+    raw_gap = (threshold - 1e-5 + cfg.safety_margin_fallback_mm) / (1 - cfg.scale_mode_relative_tol)
+    search.current = _make_sample(start, gap_mm=raw_gap)
+    assert search.cone_gap() == pytest.approx(threshold - 1e-5)
+
+    move = search.move(start, center=True)
+    lift_target = next(move)
+    assert lift_target[:2] == start[:2]
+    assert lift_target[2] >= start[2] + 0.2
+
+    lifted = _make_sample(lift_target, gap_mm=raw_gap + lift_target[2] - start[2])
+    search.current = lifted
+    with pytest.raises(StopIteration) as finished:
+        move.send(lifted)
+    assert finished.value.value.xyz == lift_target
+    assert search.cone_gap() >= threshold
+    assert search.moves == 1
+
+
 def test_auto_search_low_clearance_cannot_lift_fails_with_reason():
     cfg = AutoBaselineConfig(ref_cone_guard='required', min_clearance_mm=1.0, z_limit_mm=5.0)
     # Z 已经贴近上行程 0.0，无法抬到 align_clearance_mm=2.0

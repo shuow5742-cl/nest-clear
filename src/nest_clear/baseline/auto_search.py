@@ -292,7 +292,7 @@ class AutoSearch:
         return min(ceilings)
 
     def _lift_z_for_clearance(self, target, *, center=False):
-        """保守间隙低于安全下限时，先保持 XY 只抬 Z 至 align_clearance_mm 并重新识别；最多连续抬 2 次。"""
+        """间隙不足时保持 XY 抬 Z，留出 0.2 mm 余量后重新识别；最多连续抬 2 次。"""
         lifts = 0
         lifted_z_travel = 0.0
         while True:
@@ -319,10 +319,9 @@ class AutoSearch:
                     f'{min(clearance, self.guard_predicted_mm):.3f}mm，余量 {margin:.3f}mm，低于下限 {threshold:g}mm，'
                     f'{current.clearance.mode}）'
                 )
-            lift_target_z = self.wire_inside(z + max(0.0, self.align_clearance_mm - clearance), lower=True)
-            if lift_target_z <= z + 1e-9:
-                shortfall = threshold - min(clearance, self.guard_predicted_mm)
-                lift_target_z = self.wire_inside(z + shortfall, lower=True)
+            gap = min(clearance, self.guard_predicted_mm)
+            lift_mm = max(0.0, max(self.align_clearance_mm, threshold) - gap) + 0.2
+            lift_target_z = self.wire_inside(z + lift_mm, lower=True)
             lift_target = (current.xyz[0], current.xyz[1], lift_target_z)
             try:
                 self.check_hard_xy(lift_target)
