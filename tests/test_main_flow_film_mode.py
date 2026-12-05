@@ -40,7 +40,7 @@ def test_film_worker_detects_whole_image_and_matches_label(monkeypatch):
     from nest_clear.tooloffset import detection
     import numpy as np
     seen = []
-    def detect(image):
+    def detect(image, *, sheet):
         seen.append(image.shape)
         return [SimpleNamespace(ring_uv=(5., 6.), marker=[[0,0],[4,0],[4,4],[0,4]], label='T03'),
                 SimpleNamespace(ring_uv=(30., 40.), marker=[[0,0],[4,0],[4,4],[0,4]], label='T02')]
@@ -66,7 +66,7 @@ def test_film_worker_applies_production_view_and_fine_filters(monkeypatch):
 
     films = [SimpleNamespace(ring_uv=(x, 0.), marker=[[x, 0], [x+4, 0], [x+4, 4], [x, 4]], label='T02')
              for x in (2., 8., 20.)]
-    monkeypatch.setattr('nest_clear.tooloffset.detection.detect', lambda image: films)
+    monkeypatch.setattr('nest_clear.tooloffset.detection.detect', lambda image, *, sheet: films)
     monkeypatch.setattr('nest_clear.workers.vision.pixel_to_module', lambda u, v, pose, cal: (u, v, 0.))
     config = replace(load_config('config/nest_clear.yaml').vision, responsibility_zone=True,
                      ignore_regions_px=((19., -1., 21., 1.),), fine_box_half_mm=4.)

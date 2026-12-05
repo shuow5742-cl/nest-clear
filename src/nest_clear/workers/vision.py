@@ -87,7 +87,7 @@ class VisionWorker(AsyncRequestWorker):
     name = "vision"
 
     def __init__(self, detector: Detector | HairDetector, calibration: Calibration, radius: float,
-                 maximum: int, config: VisionConfig | None = None) -> None:
+                 maximum: int, config: VisionConfig | None = None, *, pick_accuracy: dict[str, Any] | None = None) -> None:
         """保存检测器及投影、筛选参数，兼容旧版目标后处理调用。"""
         super().__init__()
         self._calibration_lock = threading.RLock()
@@ -96,6 +96,7 @@ class VisionWorker(AsyncRequestWorker):
         self.radius = radius
         self.maximum = maximum
         self.config = config
+        self.pick_accuracy = pick_accuracy if pick_accuracy is not None else {}
         self._shadow = ShadowJudge() if config is not None and config.exposure_gate.shadow_record else None
 
     def on_stop(self) -> None:
@@ -228,27 +229,41 @@ class VisionWorker(AsyncRequestWorker):
         return scale_um_per_px(self.calibration, self.calibration.plane_z, pose[2])
 
     def _film_detect(self, payload, start):
-        from nest_clear.tooloffset.detection import detect
+        from nest_clear.tooloffset.detection import cross_rejection_reason, detect, refine_cross_center
         cycle, pose = payload['cycle'], payload['pose']
         calibration = getattr(cycle, 'film_calibration', None)
         non_pickable_labels = getattr(cycle, 'film_non_pickable', None)
         if calibration is None or non_pickable_labels is None:
             raise GuardError('FILM-CONFIG', '菲林模式缺少平面标定或不可去目标配置', '菲林目标识别', '检查本盘测试模式配置。')
         observations = []
-        for film in detect(payload['image']):
+        image = payload['image']
+        use_cross = self.pick_accuracy.get('target_center') == 'cross'
+        for film in detect(image, sheet=self.pick_accuracy.get('sheet', 'v2')):
             u, v = film.ring_uv
-            if self.config is not None and any(a <= u <= c and b <= v <= d
-                                               for a, b, c, d in self.config.ignore_regions_px):
+            reason = None
+            if use_cross:
+                refined_uv, quality = refine_cross_center(image, film)
+                rejection = cross_rejection_reason(
+                    film, refined_uv, quality,
+                    gross_tol_mm=self.pick_accuracy['cross_gross_tol_mm'],
+                    fit_tol_mm=self.pick_accuracy['cross_fit_tol_mm'],
+                )
+                if rejection is None:
+                    u, v = refined_uv
+                else:
+                    reason = f'十字中心精化失败：{rejection}'
+            if reason is None and self.config is not None and any(
+                    a <= u <= c and b <= v <= d for a, b, c, d in self.config.ignore_regions_px):
                 continue
             xyz = pixel_to_module(u, v, pose, calibration)
             marker = np.asarray(film.marker)
             size = max(8., float(np.linalg.norm(marker[1] - marker[0])) * 2)
             candidate = HairCandidate((u, v), None, (), (u-size, v-size, u+size, v+size),
                                       (u, v), 0, 0, None, None, 'film', 'film')
-            non_pickable = film.label in non_pickable_labels
+            if reason is None and film.label in non_pickable_labels:
+                reason = '不可去'
             obs = Observation(ModuleTarget(PixelTarget(u, v, 1., film), xyz), xyz,
-                              candidate, 0., 1., '不可去' if non_pickable else None,
-                              'rejected' if non_pickable else 'eligible')
+                              candidate, 0., 1., reason, 'rejected' if reason is not None else 'eligible')
             obs.film_label = film.label
             observations.append(obs)
         path, scan = payload.get('scan_path'), payload.get('scan')

@@ -437,7 +437,7 @@ class FinishCapture(Instant):
         coarse_target = cycle.current_target() if stage == "fine" else None
         if stage == "coarse":
             if film:
-                cycle.film_non_pickable_count = sum(o.status == "rejected" for o in detection["observations"])
+                cycle.film_non_pickable_count = sum(o.reason == "不可去" for o in detection["observations"])
             elif pushing:
                 review = any(a["view_index"] == view and a["done"] and a["outcome"] is None
                              for a in cycle.attempts_ledger)
