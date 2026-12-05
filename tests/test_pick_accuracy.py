@@ -142,8 +142,9 @@ def test_repeat_fail_and_simple(tmp_path):
 
 def test_wrong_order(rig):
     assert rig.request(1,155)[0]==999
+    assert rig.batch.blackboard.read('fault_latched') is True
     assert rig.request(2,156)[0]==999
-    assert rig.request(3,150)[0]==150
+    assert rig.request(3,150)[0]==999
     assert rig.request(4,156)[0]==999
 
 
@@ -463,8 +464,10 @@ def test_session_tool_is_locked_and_corrected_request_recovers(rig):
     state = rig.events.status.data["pickacc"]
     assert state["tool"] == 1 and state["pickacc_tool_id"] == 2
     assert "40906 从 1 变为 2" in state["message"]
+    # T179 故障锁存：999 后即使纠正 40906 也回 999，须 PLC 重新初始化
+    assert rig.batch.blackboard.read("fault_latched") is True
     code, coordinates = rig.request(3, 155, 0, pickacc_tool_id=1)
-    assert code == 150
+    assert code == 999
     assert coordinates["pc_tool_id"] == 0
 
 

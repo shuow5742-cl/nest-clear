@@ -183,9 +183,10 @@ def test_wrong_position_and_abort(rig):
     assert rig.request(1, 80)[0] == 80
     assert rig.request(2, 80)[0] == 999
     assert rig.batch.blackboard.read('mode') == Mode.IDLE
-    assert rig.request(3, 80)[0] == 80
+    assert rig.batch.blackboard.read('fault_latched') is True
+    # T179 故障锁存：回 999 后任意后续请求均回 999，须 PLC 重新初始化
+    assert rig.request(3, 80)[0] == 999
     assert rig.request(4, 1)[0] == 999
-    assert rig.batch.blackboard.read('mode') == Mode.IDLE
     assert any(r['event'] == 'camcal_aborted' for r in rows(rig))
 
 
@@ -291,17 +292,18 @@ def assert_diagnostic(row, code):
     assert all(row.get(k) for k in ('reason_code','what','where','hint'))
 
 def test_reply_diagnostics_protocol_arrival_camera_and_82(rig):
-    assert rig.request(1, 80)[0]==80
-    assert rig.request(2, 80)[0]==999
-    arrival=reply_row(rig,2); assert_diagnostic(arrival,999); assert '超差' in arrival['what']
     FakeSession.outcome='fail'
-    assert rig.request(3,80)[0]==82
-    glare=reply_row(rig,3); assert_diagnostic(glare,82); assert glare['reason_code']=='CAMCAL-GLARE' and '亮斑' in glare['what']
+    assert rig.request(1,80)[0]==82
+    glare=reply_row(rig,1); assert_diagnostic(glare,82); assert glare['reason_code']=='CAMCAL-GLARE' and '亮斑' in glare['what']
     FakeSession.outcome='done'; rig.camera.fail=True
-    assert rig.request(4,80)[0]==82
-    capture=reply_row(rig,4); assert_diagnostic(capture,82); assert '采图失败' in capture['what']
+    assert rig.request(2,80)[0]==82
+    capture=reply_row(rig,2); assert_diagnostic(capture,82); assert '采图失败' in capture['what']
+    rig.camera.fail=False
+    assert rig.request(3, 80)[0]==80
+    assert rig.request(4, 80)[0]==999
+    arrival=reply_row(rig,4); assert_diagnostic(arrival,999); assert '超差' in arrival['what']
     assert rig.request(5,655)[0]==999
-    protocol=reply_row(rig,5); assert_diagnostic(protocol,999); assert protocol['reason_code']=='WORK-PROTOCOL'
+    latched=reply_row(rig,5); assert_diagnostic(latched,999); assert latched['reason_code']=='FAULT-LATCHED'
 
 def test_reply_diagnostic_internal_and_tooltip(rig,monkeypatch):
     def broken(*args): raise RuntimeError('模拟内部异常')
@@ -459,11 +461,8 @@ def test_goto_start_outside_actual_travel(rig):
     assert rig.request(1, 80) == (80, {'scan_xyz': target})
     assert rig.request(2, 80)[0] == 999
     assert rig.batch.blackboard.read('mode') == Mode.IDLE
-    assert rig.request(3, 80) == (80, {'scan_xyz': target})
-    rig.plc.actual = target
-    FakeSession.target = target
-    assert rig.request(4, 80)[0] == 80
-    assert len([r for r in rows(rig) if r['event'] == 'capture']) == 1
+    assert rig.batch.blackboard.read('fault_latched') is True
+    assert rig.request(3, 80)[0] == 999
 
 
 @pytest.mark.parametrize('start', [[0, 0], [0, 0, float('nan')], [0, True, 0], '1,2,3'])

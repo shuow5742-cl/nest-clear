@@ -86,14 +86,22 @@ def test_depth_protocol_missing_z_min_and_reserved_codes(rig):
     rig.cfg.depth_calibration['camera_z_min_mm'] = None
     assert rig.request(1, 160, None) == (999, {})
     assert '未配置相机 Z 下限' in rig.plc.diagnostic['what']
-    for task, code in enumerate((170, 171, 180, 181, 190, 191), 2):
+    assert rig.batch.blackboard.read('fault_latched') is True
+    # 故障锁存后后续请求均回 999 并提示需 PLC 重新初始化
+    assert rig.request(2, 170, None) == (999, {})
+    assert '需 PLC 重新初始化' in rig.plc.diagnostic['what']
+    # 模拟清除锁存（等效初始化重启）后，分别验证保留码与模式拒绝
+    for task, code in enumerate((170, 171, 180, 181, 190, 191), 3):
+        rig.batch.blackboard.write('fault_latched', False, 'test')
         assert rig.request(task, code, None) == (999, {})
         assert rig.plc.diagnostic['what'] == '下针深度标定 170/180/190 尚未实现'
+    rig.batch.blackboard.write('fault_latched', False, 'test')
     rig.batch.blackboard.write('mode', Mode.PICKING, 'test')
-    assert rig.request(8, 160, None) == (999, {})
+    assert rig.request(9, 160, None) == (999, {})
     assert rig.batch.blackboard.read('mode') == Mode.PICKING
+    rig.batch.blackboard.write('fault_latched', False, 'test')
     rig.batch.blackboard.write('mode', Mode.DEPTH_CALIB, 'test')
-    assert rig.request(9, 100, 65535) == (999, {})
+    assert rig.request(10, 100, 65535) == (999, {})
     assert rig.batch.blackboard.read('mode') == Mode.IDLE
 
 

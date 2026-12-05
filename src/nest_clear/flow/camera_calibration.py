@@ -60,7 +60,10 @@ class Prepare(Instant):
         session = bb.read("camcal_session", None)
         actual = bb.read("actual")
         if not isinstance(actual, (tuple, list)) or len(actual) != 3 or not all(math.isfinite(x) for x in actual):
-            raise ValueError("相机标定实时坐标无效")
+            reason = "相机标定实时坐标无效"
+            if session is not None:
+                finish(self.ctx, bb, "aborted", reason=reason)
+            raise ValueError(reason)
         bb.write("camcal_goto_start", False, self.name)
         tolerance = self.ctx.config.camera_calibration.get("position_tolerance_mm", 0.05)
         if session is None:
@@ -243,6 +246,26 @@ def _record_camcal_arrival(ctx, bb, res):
             finish(ctx, bb, "aborted", reason="相机标定实时坐标稳定等待超时")
 
 
+class _SettleCamcalPosition(SettlePosition):
+    """读坐标失败或坐标无效时同步中止活动中的相机标定会话并回到空闲。"""
+
+    def __init__(self, ctx, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ctx = ctx
+
+    def _abort_if_failed(self, status: Status) -> Status:
+        if status == Status.FAILURE and self._blackboard.read("camcal_session", None) is not None:
+            reason = str(self._blackboard.read("error") or "相机标定实时坐标读取失败")
+            finish(self.ctx, self._blackboard, "aborted", reason=reason)
+        return status
+
+    def on_start(self) -> Status:
+        return self._abort_if_failed(super().on_start())
+
+    def on_running(self) -> Status:
+        return self._abort_if_failed(super().on_running())
+
+
 def camera_branch(ctx):
     # 位置检查失败由统一 999 出口处理；采图和业务失败返回 82。
     def probe(count):
@@ -252,7 +275,8 @@ def camera_branch(ctx):
         "context": ctx, "session": bb.read("camcal_session"), "captured": bb.read("image"),
         "actual": bb.read("actual"), "probe_before": bb.read("camcal_probe_before"), "probe_after": bb.read("camcal_probe_after"), "task_id": bb.read("task_id")}),
         Process(ctx)], name="采样及求解"), Failed(ctx)], name="相机标定或 82")
-    read_actual = SettlePosition(
+    read_actual = _SettleCamcalPosition(
+        ctx,
         ctx.board,
         ctx.config,
         ctx.events,

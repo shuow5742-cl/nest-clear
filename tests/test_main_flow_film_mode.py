@@ -236,9 +236,9 @@ def test_terminal_replies_release_switch(tmp_path):
                       started=time.monotonic(), task_id=1, request_func=20, next_index=1)
         leaf = CommitReply(events); leaf._blackboard = board; leaf.perform()
         assert not tray_active(tmp_path, os.getpid())
-        assert events.status.data['mode'] == '挑毛中'
+        assert events.status.data['mode'] == '空闲'
         assert may_change_mode(supervisor, events.status.data, tray_active(tmp_path, os.getpid()))
-        assert board.read('mode') == Mode.PICKING
+        assert board.read('mode') == Mode.IDLE
         start_tray(tmp_path)
         assert not may_change_mode(supervisor, events.status.data, tray_active(tmp_path, os.getpid()))
 

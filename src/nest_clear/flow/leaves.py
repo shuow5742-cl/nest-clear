@@ -627,6 +627,19 @@ class CommitReply(Instant):
             if bb.read("mode") == Mode.CAMERA_CALIBRATING:
                 from .camera_calibration import finish
                 finish(self.ctx, bb, "aborted", reason="标定应答未提交")
+            if bb.read("mode") in (Mode.CALIBRATING_1, Mode.CALIBRATING_2):
+                previous = bb.read("mode")
+                bb.write("mode", transition(previous, Mode.IDLE), self.name)
+                self.events.emit(
+                    "mode_change",
+                    previous_mode=previous.value,
+                    mode=Mode.IDLE.value,
+                    task_id=bb.read("task_id"),
+                    request_func=bb.read("request_func"),
+                    scan_index=bb.read("next_index"),
+                )
+                bb.write("tooltip_session", None, self.name)
+                bb.write("tooltip_baseline", None, self.name)
             bb.write("reply_coordinates", {}, self.name)
         current = bb.read("mode")
         target = None
@@ -709,13 +722,37 @@ class CommitReply(Instant):
             except Exception as exc:
                 record_image_error(self.events, "精定位已提交应答叠加图", exc, bb.read("task_id"))
             bb.write("fine_render_data", None, self.name)
-        if func in (9, 10) or (func == 999 and cycle is None and not bb.read("depth_request", False)):
+        if func == 999 and not bb.read("fault_latched", False):
+            summary = str(details.get("what") or bb.read("error") or "未知错误")
+            bb.write("fault_latched", True, self.name)
+            bb.write("fault_reason", summary, self.name)
+            mode_now = bb.read("mode")
+            self.events.emit(
+                "fault_latched",
+                task_id=bb.read("task_id"),
+                request_func=bb.read("request_func"),
+                reply_func=999,
+                reason=summary,
+                mode=mode_now.value if isinstance(mode_now, Mode) else str(mode_now),
+            )
+        if func == 999 and cycle is None and not bb.read("depth_request", False):
             from nest_clear.film_mode import end_tray
             try:
                 end_tray(self.events.directory)
             except (OSError, AttributeError):
                 logger.exception("清理菲林盘状态失败")
         if func in (9, 10):
-            self.events.emit("tray_end", task_id=bb.read("task_id"), scans=bb.read("next_index"))
-            if cycle is not None:
-                cycle.tray_ended = True
+            from .picking import _reset_tray_blackboard, finish_tray
+            record_dir = self.ctx.config.record_directory if self.ctx is not None else getattr(self.events, "directory", None)
+            finish_tray(self.events, bb, cycle, record_directory=record_dir)
+            if bb.read("mode") == Mode.PICKING:
+                bb.write("mode", transition(Mode.PICKING, Mode.IDLE), self.name)
+                self.events.emit(
+                    "mode_change",
+                    previous_mode=Mode.PICKING.value,
+                    mode=Mode.IDLE.value,
+                    task_id=bb.read("task_id"),
+                    request_func=bb.read("request_func"),
+                    scan_index=bb.read("next_index"),
+                )
+            _reset_tray_blackboard(bb, self.name)

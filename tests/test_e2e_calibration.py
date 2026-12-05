@@ -103,16 +103,17 @@ def test_offset_and_wrong_tool(rig, tool):
     xyz = first[f"calibration{tool}_xyz"]
     assert xyz == pytest.approx([10.5, 20.3, 30.2], abs=0.03)
     assert plc.contract[f"calibration{tool}_x"].address in [a for a, _ in plc.writes]
-    task = plc.request(110 if tool == 1 else 100, tool_id=2)
-    assert plc.wait_reply(task, 5)["func_code"] == 999
-    task = plc.request(1)
-    assert plc.wait_reply(task, 5)["func_code"] == 999
     plc.set_actual_xyz(xyz)
     mismatch = plc.wait_reply(plc.request(100 if tool == 1 else 110, tool_id=1), 5)
     assert (mismatch["func_code"], mismatch["pc_tool_id"]) == (999, 1)
     assert "40905 从 2 变为 1" in app.events.status.data["tooltip"]["message"]
+    # T179 故障锁存：999 后后续任意请求均回 999，须 PLC 重新初始化
+    task = plc.request(110 if tool == 1 else 100, tool_id=2)
+    assert plc.wait_reply(task, 5)["func_code"] == 999
+    task = plc.request(1)
+    assert plc.wait_reply(task, 5)["func_code"] == 999
     task = plc.request(100 if tool == 1 else 110, tool_id=2)
-    assert plc.wait_reply(task, 5)["func_code"] == (111 if tool == 1 else 121)
+    assert plc.wait_reply(task, 5)["func_code"] == 999
 
 
 def test_multiple_offsets(rig):

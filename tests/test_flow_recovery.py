@@ -173,7 +173,7 @@ def test_removed_timeout_config(tmp_path: Path, key: str) -> None:
 
 
 def test_mode_rejection_preserves_picking_state(prepared: tuple, caplog: pytest.LogCaptureFixture) -> None:
-    """挑毛期间拒绝对刀，并保持原工作状态。"""
+    """挑毛期间拒绝对刀，保持原工作状态并触发 T179 故障锁存。"""
     plc, app = prepared
     task = plc.request(1)
     drive_until(app, lambda: plc.io.read("result_id") == task)
@@ -186,15 +186,13 @@ def test_mode_rejection_preserves_picking_state(prepared: tuple, caplog: pytest.
         assert plc.io.read("reply_func") == 999
         assert plc.io.read("pc_tool_id") == 2
     assert cycle.state == before
+    assert app.handle.batch.blackboard.read("fault_latched") is True
     plc.set_actual_xyz(scan)
     task = plc.request(20)
     drive_until(app, lambda: plc.io.read("result_id") == task)
     reply = plc.wait_reply(task, 5)
-    assert reply["func_code"] == 1
-    assert cycle.view_index == 1
-    assert cycle.state == State.WAIT_COARSE
-    assert cycle.coarse_shots == 0
-    assert reply["scan_xyz"] == pytest.approx(app.path[1])
+    assert reply["func_code"] == 999
+    assert cycle.state == before
     assert app.tracker.processed == task
 
 

@@ -92,11 +92,12 @@ def test_rejected_request_then_valid_arrival(tmp_path: Any, calibrated_default_c
         assert cycle.state == State.WAIT_COARSE
         assert request(2, 100)[0] == 999
         assert cycle.state == State.WAIT_COARSE
-        func, data = request(3, 20)
-        assert func == 9
-        assert data["removable_count"] == 0
-        assert cycle.coarse_shots == 1
-        assert cycle.state == State.DONE
+        assert batch.blackboard.read("fault_latched") is True
+        # T179 故障锁存：999 后后续 20 也回 999，不再推进挑毛
+        func, _ = request(3, 20)
+        assert func == 999
+        assert cycle.coarse_shots == 0
+        assert cycle.state == State.WAIT_COARSE
         assert tracker.processed == 3
     finally:
         clock.shutdown()
