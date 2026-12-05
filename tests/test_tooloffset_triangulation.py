@@ -391,7 +391,7 @@ def run_90(tmp_path):
 
         def request(task_id: int, code: int):
             plc.request = (task_id, code, 1)
-            until(lambda: task_id in plc.replies)
+            until(lambda: task_id in plc.replies and not events.request_pending)
             return plc.replies[task_id]
 
         try:
@@ -447,6 +447,14 @@ def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path, run_90):
         task += 1
         func_abort, coords_abort = request(task, 100)
         assert (func_abort, coords_abort) == (99, {"pc_tool_id": 1})
+        # T179b/T179c：用户放弃标定回 99 触发故障锁存，后续请求回 999；模拟 PLC 初始化清锁存后再测遮挡回 99
+        assert board.read("fault_latched") is True
+        assert board.read("fault_code") == 99
+        task += 1
+        assert request(task, 90) == (999, {"pc_tool_id": 1})
+        board.write("fault_latched", False, "test")
+        board.write("fault_code", None, "test")
+        board.write("fault_reason", None, "test")
 
         cam.blank = True
         plc.actual = (162.0, 70.0, 122.0)
@@ -458,6 +466,8 @@ def test_bt_90_triangulation_loop_to_91_and_error_99(tmp_path, run_90):
             plc.actual = tuple(float(v) for v in coords_err["scan_xyz"])
         assert (func_err, coords_err) == (99, {"pc_tool_id": 1})
         assert board.read("mode") == Mode.IDLE
+        assert board.read("fault_latched") is True
+        assert board.read("fault_code") == 99
 
 
 FIELD_DATA = Path("/home/shuow/nest-clear-field/20261130_maincam_reftip")
