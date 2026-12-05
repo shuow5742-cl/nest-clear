@@ -436,6 +436,7 @@ def _render_cone_for_pose(pose, tip_xyz, cal, size=(1006, 759)):
     return cv2.GaussianBlur(cv2.resize(hi, (w, h), interpolation=cv2.INTER_AREA), (3, 3), 0.6).astype(np.uint8)
 
 
+@pytest.mark.usefixtures('legacy_station_scales')
 def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkeypatch):
     """完整真实 Modbus TCP 寄存器交互验证：90->91->100(4步+对准)->111->130，工具2，130不一致，999与40905=2防撞。"""
     main_cal, main_size = _oblique_main_cal()
