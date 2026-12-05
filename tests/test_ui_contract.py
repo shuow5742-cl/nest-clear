@@ -118,6 +118,16 @@ def test_home_exposure_button_fits_below_film_button(tmp_path, enabled):
         assert exposure.winfo_rootx() + exposure.winfo_width() == film.winfo_rootx() + film.winfo_width()
         assert exposure.winfo_width() >= exposure.winfo_reqwidth()
         assert exposure.winfo_rootx() + exposure.winfo_width() <= app.home.winfo_rootx() + app.home.winfo_width()
+        toolbar = film.master
+        buttons = sorted(toolbar.winfo_children(), key=lambda button: button.winfo_rootx())
+        assert [button.cget('text').split('：', 1)[0] for button in buttons] == [
+            '重复定位记录', '重复定位测试', '主流程测试模式（菲林片）',
+        ]
+        card = toolbar.master
+        for button in buttons:
+            assert button.winfo_width() >= button.winfo_reqwidth()
+            assert card.winfo_rootx() <= button.winfo_rootx()
+            assert button.winfo_rootx() + button.winfo_width() <= card.winfo_rootx() + card.winfo_width()
         assert exposure.cget('text') == '裸露筛选（层下/难挑不挑）：' + ('开' if enabled else '关')
         assert app.exposure_button.cget('text') == '曝光自测'
         assert bool(app.covered_count_label.winfo_viewable()) is enabled

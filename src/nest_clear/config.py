@@ -208,6 +208,36 @@ class Config:
     depth_calibration: dict[str, Any] = field(default_factory=lambda: dict(DEPTH_DEFAULTS))
     image_push: ImagePushConfig = field(default_factory=ImagePushConfig)
     calibration_chain: CalibrationChainConfig = field(default_factory=CalibrationChainConfig)
+    repeat_position: dict[str, Any] = field(default_factory=lambda: _repeat_position({}))
+
+
+def _repeat_position(value: Any) -> dict[str, Any]:
+    path = "repeat_position"
+    defaults = {
+        "targets": ["T00", "T10", "T33", "T43", "T16"],
+        "approach": "same",
+        "approach_offset_mm": 0.3,
+        "tolerance_px": 1.0,
+        "max_step_mm": 2.0,
+        "max_corrections": 8,
+    }
+    if not isinstance(value, dict):
+        _fail(path, "应为映射")
+    settings = _mapping({**defaults, **value}, path, list(defaults))
+    labels = settings["targets"]
+    valid_labels = {f"T{i:02d}" for i in range(73)}
+    if not isinstance(labels, list) or not labels or any(
+            not isinstance(label, str) or label not in valid_labels for label in labels):
+        _fail(f"{path}.targets", "须为非空的菲林标签列表，标签格式为 T00–T72")
+    if len(set(labels)) != len(labels):
+        _fail(f"{path}.targets", "菲林标签不能重复")
+    if settings["approach"] not in ("same", "four"):
+        _fail(f"{path}.approach", "须为 same（同一方向）或 four（四个方向）")
+    for key in ("approach_offset_mm", "tolerance_px", "max_step_mm"):
+        settings[key] = _number(settings[key], f"{path}.{key}", positive=True)
+    if type(settings["max_corrections"]) is not int or settings["max_corrections"] < 0:
+        _fail(f"{path}.max_corrections", "须为非负整数")
+    return settings
 
 
 def _fail(path: str, message: str) -> NoReturn:
@@ -590,12 +620,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             _fail("run_mode", "通信联调模式已删除，请改用 config/nest_clear.yaml")
         if data.get("run_mode") == "production":
             data.pop("run_mode")
-        data = {"calibration_chain": {}, "arrival_settle": {}, "depth_calibration": {}, "test_mode": {}, "pick_accuracy": {}, "tool_offset": {}, "camera_calibration": {}, "ui": {}, "ui_preview": {}, "image_push": {}, **data}
+        data = {"calibration_chain": {}, "arrival_settle": {}, "depth_calibration": {}, "test_mode": {}, "repeat_position": {}, "pick_accuracy": {}, "tool_offset": {}, "camera_calibration": {}, "ui": {}, "ui_preview": {}, "image_push": {}, **data}
     root = _mapping(
         data,
         "根",
         [
             "test_mode",
+            "repeat_position",
             "plc",
             "scan",
             "arrival_tolerance_mm",
@@ -1337,4 +1368,5 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         UIConfig(**ui_data),
         preview_data, offset, accuracy, str(exposure_path), exposure_source, str(wb_path), wb_source, settle, test_mode, depth_calibration,
         image_push=image_push, calibration_chain=CalibrationChainConfig(tool_change_tol),
+        repeat_position=_repeat_position(root["repeat_position"]),
     )

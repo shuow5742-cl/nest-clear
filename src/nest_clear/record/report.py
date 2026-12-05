@@ -11,6 +11,7 @@ from typing import Any
 
 from nest_clear.config import load_config
 from nest_clear.paths import daily_file
+from nest_clear.record.repeat_position import actual_xyz, direction, read_results, statistics, vector
 
 LOG_LINE = re.compile(r"^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)[,.]\d+ (ERROR|WARNING) (\S+) (.*)$")
 
@@ -166,6 +167,28 @@ def _work_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 stats["checks"].append({key: row.get(key) for key in ("view_index", "tool_change", "attempts", "tool_check_min_attempts", "tool_check_total", "tool_check_threshold")})
     stats["out_of_range"] = len(out_ids) + out_unidentified
     return stats
+
+
+def _repeat_position_lines(root, day):
+    data = statistics(read_results(root, day))
+    if not data.rounds:
+        return []
+    lines = ["重复定位测试（PLC 实时 X/Y/Z，单位 mm）"]
+    for label, rounds in data.by_label.items():
+        lines.append(f"  {label}")
+        for number, records in sorted(rounds.items()):
+            for row in records:
+                xyz = actual_xyz(row)
+                value = vector(xyz) if xyz is not None else row["outcome"]
+                lines.append(f"    第 {number} 轮 {direction(row)}  {value}")
+        lines.append(f"    极差 X/Y/Z  {vector(data.ranges[label])}    标准差 X/Y/Z  {vector(data.stddev[label])}")
+    lines.append("  各轮相对第一轮的整体平移（各标签同方向差值的均值）")
+    for number, (shift, count) in data.translations.items():
+        lines.append(f"    第 {number} 轮  {vector(shift)}（{count} 个匹配标签）")
+    lines.append("  扣除整体平移后的剩余极差（X/Y/Z）")
+    for label, spread in data.residual_ranges.items():
+        lines.append(f"    {label}  {vector(spread)}")
+    return lines
 
 
 def report(root: str | Path, day: date) -> str:
@@ -335,6 +358,7 @@ def report(root: str | Path, day: date) -> str:
     lines.extend(f"  {item}" for item in sorted(attention))
     if not attention:
         lines.append("  无")
+    lines.extend(_repeat_position_lines(root, day))
     return "\n".join(lines)
 
 

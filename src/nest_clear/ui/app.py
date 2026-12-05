@@ -763,8 +763,8 @@ class App:
         self.home.rowconfigure(1, weight=1)
         left = tk.Frame(self.home, bg=BG)
         left.grid(row=0, column=0, sticky='nsew')
-        left.columnconfigure(0, weight=3, uniform='homeleft')
-        left.columnconfigure(1, weight=2, uniform='homeleft')
+        left.columnconfigure(0, weight=3)
+        left.columnconfigure(1, weight=2)
         device = self.card(left, '设备状态 40901', 0, 0)
         device_content = tk.Frame(device, bg=WHITE)
         device_content.grid(row=0, column=0, sticky='new')
@@ -792,8 +792,16 @@ class App:
             value = self.label(pick_content, '—', font=self.theme.mono)
             value.grid(row=r, column=c * 2 + 1, sticky='w'); self.pick_values[title] = value
         pick.grid_configure(columnspan=2)
-        self.film_button = tk.Button(pick.master, text='主流程测试模式（菲林片）', command=self.toggle_film_mode)
-        self.film_button.grid(row=0, column=1, sticky='e', padx=(0, 8))
+        film_controls = tk.Frame(pick.master, bg=WHITE)
+        film_controls.grid(row=0, column=1, sticky='e', padx=(0, 8))
+        tk.Button(film_controls, text='重复定位记录', padx=5, command=self.show_repeat_position_records).grid(
+            row=0, column=0, padx=(0, 4))
+        self.repeat_position_button = tk.Button(film_controls, text='重复定位测试：关', padx=5,
+                                                command=self.toggle_repeat_position)
+        self.repeat_position_button.grid(row=0, column=1, padx=(0, 4))
+        self.film_button = tk.Button(film_controls, text='主流程测试模式（菲林片）', padx=5,
+                                     command=self.toggle_film_mode)
+        self.film_button.grid(row=0, column=2)
         mode_controls = tk.Frame(pick.master, bg=WHITE)
         mode_controls.grid(row=1, column=1, sticky='ne', padx=(0, 8), pady=(2, 0))
         self.exposure_gate_button = tk.Button(mode_controls, text='裸露筛选（层下/难挑不挑）：关',
@@ -3332,6 +3340,56 @@ class App:
         from nest_clear import film_mode
         self._toggle_tray_mode(film_mode, 'film_mode_change')
 
+    def toggle_repeat_position(self):
+        from nest_clear import repeat_position_mode
+        self._toggle_tray_mode(repeat_position_mode, 'repeat_position_mode_change')
+
+    def show_repeat_position_records(self):
+        from nest_clear.record.repeat_position import actual_xyz, direction, read_results, statistics, vector
+
+        window = tk.Toplevel(self.root)
+        window.title('重复定位记录')
+        window.geometry('960x420')
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(1, weight=1)
+        summary = tk.Label(window, anchor='w')
+        summary.grid(row=0, column=0, sticky='ew', padx=8, pady=6)
+        tree = ttk.Treeview(window, show='headings')
+        tree.grid(row=1, column=0, sticky='nsew')
+        vertical = ttk.Scrollbar(window, orient='vertical', command=tree.yview)
+        vertical.grid(row=1, column=1, sticky='ns')
+        horizontal = ttk.Scrollbar(window, orient='horizontal', command=tree.xview)
+        horizontal.grid(row=2, column=0, sticky='ew')
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+        def refresh_records():
+            day = date.today()
+            try:
+                data = statistics(read_results(self.directory, day))
+            except OSError as exc:
+                messagebox.showerror('读取重复定位记录失败', f'请检查记录目录。{exc}', parent=window)
+                return
+            summary.config(text=f'{day}   PLC 实时 X/Y/Z（mm）' if data.rounds else f'{day}   当天暂无重复定位记录')
+            columns = ['标签', *(f'第 {number} 轮 X/Y/Z' for number in data.rounds), '极差 X/Y/Z']
+            tree.delete(*tree.get_children())
+            tree.configure(columns=columns)
+            for column in columns:
+                tree.heading(column, text=column)
+                tree.column(column, width=180 if column != '标签' else 65, stretch=False)
+            for label, rounds in data.by_label.items():
+                values = []
+                for number, column in zip(data.rounds, columns[1:-1]):
+                    results = rounds.get(number, [])
+                    cell = '    '.join(f'{direction(row)}  {vector(xyz) if (xyz := actual_xyz(row)) is not None else row["outcome"]}'
+                                       for row in results) or '—'
+                    if len(results) > 1:
+                        tree.column(column, width=180 * len(results), stretch=False)
+                    values.append(cell)
+                tree.insert('', 'end', values=(label, *values, vector(data.ranges[label])))
+
+        tk.Button(window, text='刷新', command=refresh_records).grid(row=3, column=0, sticky='e', padx=8, pady=6)
+        refresh_records()
+
     def toggle_exposure_gate(self):
         from nest_clear import exposure_gate_mode
         self._toggle_tray_mode(exposure_gate_mode, 'exposure_gate_change')
@@ -3403,11 +3461,20 @@ class App:
                          fg=COLORS['green'] if item.get('ok') else COLORS['red'] if item else MUTED)
         from nest_clear.film_mode import may_change_mode, read_mode, tray_active
         from nest_clear.exposure_gate_mode import read_mode as read_exposure_gate
+        from nest_clear.repeat_position_mode import read_mode as read_repeat_position
         try:
             enabled = read_mode(self.directory)
         except (OSError, ValueError):
             enabled = False
+        try:
+            repeat_enabled = enabled and read_repeat_position(self.directory)
+        except (OSError, ValueError):
+            repeat_enabled = False
         if enabled:
+            banner = '主流程测试模式（菲林片）已开启：识别菲林片目标，非燕窝挑毛'
+            if repeat_enabled:
+                banner += '；重复定位测试：只对准记录，不下针'
+            self.film_banner.config(text=banner)
             self.film_banner.grid(row=0, column=0, sticky='ew', padx=6, pady=(4, 0))
         else:
             self.film_banner.grid_remove()
@@ -3423,6 +3490,8 @@ class App:
                                 fg='#b00020' if enabled else '#222222',
                                 disabledforeground='#b00020' if enabled else '#777777',
                                 state='normal' if allowed else 'disabled')
+        self.repeat_position_button.config(text='重复定位测试：' + ('开' if repeat_enabled else '关'),
+                                           state='normal' if allowed and enabled else 'disabled')
         try:
             exposure_enabled = read_exposure_gate(self.directory)
         except (OSError, ValueError):

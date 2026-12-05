@@ -20,6 +20,7 @@ from nest_clear.vision.hair_integration import COLORS, draw_fine_view, render, r
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
 from .modes import Mode
+from .repeat_position import ALIGN, PREPOSITION, PrepareRepeatCapture, RepeatArrival, RepeatPosition, show_alignment
 from .work_cycle import ProtocolViolation, State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
@@ -180,7 +181,7 @@ class WorkRequest(Instant):
             self.ctx.events, self.ctx.config, getattr(self.ctx, "calibration_path", None), bb.read("task_id"),
         )
         # 先获取新盘菲林模式，失败时不破坏原有状态。
-        film_mode = start_tray(self.ctx.config.record_directory)
+        film_mode, repeat_position = start_tray(self.ctx.config.record_directory, include_repeat=True)
         try:
             exposure_gate = exposure_gate_mode.start_tray(self.ctx.config.record_directory) and not film_mode
         except (OSError, ValueError):
@@ -227,7 +228,8 @@ class WorkRequest(Instant):
             if target_calibration is None:
                 raise GuardError("FILM-CONFIG", "菲林模式缺少平面标定", "精定位拍照坐标", "检查本盘测试模式配置。")
             xyz = fine_camera_xy(target, pose, target_calibration)
-            guard_position(xyz, self.ctx.config.travel, "精定位拍照坐标")
+            if not repeat_position:
+                guard_position(xyz, self.ctx.config.travel, "精定位拍照坐标")
             return xyz
 
         def z_entry(entry: Any, tool: int) -> Any:
@@ -331,6 +333,14 @@ class WorkRequest(Instant):
                 self.ctx.config.camera_calibration["board_thickness_mm"],
             )
             cycle.film_non_pickable = set(self.ctx.config.test_mode["non_pickable"])
+            if repeat_position:
+                try:
+                    cycle.repeat_position = RepeatPosition(self.ctx.config, self.ctx.events, cycle.film_calibration,
+                                                           cycle.tray, tray_start_at)
+                except (OSError, ValueError) as exc:
+                    end_tray(self.ctx.config.record_directory)
+                    raise GuardError("REPEAT-POSITION-ROUND", f"无法登记重复定位轮次：{exc}", "重复定位开盘",
+                                     "检查记录目录的权限和 state/repeat_position_rounds.json 后重新开盘。") from exc
         self.ctx.events.active_cycle = cycle
         bb.write("work_cycle", cycle, self.name)
         return cycle
@@ -568,25 +578,69 @@ class FinishCapture(Instant):
         apply_reply(bb, reply, self.ctx)
 
 
+class FinishRepeatCapture(Instant):
+    def __init__(self, ctx: FlowContext) -> None:
+        super().__init__(name="处理重复定位拍照")
+        self.ctx = ctx
+
+    def perform(self) -> None:
+        bb = self._blackboard
+        cycle = bb.read("work_cycle")
+        repeat = cycle.repeat_position
+        row = None
+        if bb.read("work_action") == PREPOSITION:
+            reply = repeat.after_preposition(cycle)
+        else:
+            reply, row = repeat.after_alignment(cycle, bb)
+        if row is not None:
+            show_alignment(self.ctx, bb, row, final=reply.func_code == 9)
+        elif reply.func_code == 9:
+            publish_result(self.ctx, f"盘{cycle.tray} 菲林 完成", cycle.tray, passed=True)
+        apply_reply(bb, reply, self.ctx)
+
+
 def work_branch(ctx: FlowContext) -> TreeNode:
     """状态校验后按需校验到位、拍照并处理视觉结果。"""
     from autoweaver.motion_policy.nodes.control.fallback import Fallback
+    def capture_nodes():
+        return [
+            BeginCapture(ctx),
+            CallWorker(ctx.board, "camera", lambda bb: {"stage": bb.read("work_action"), "task_id": bb.read("task_id")}, "image", name="拍照"),
+            UnpackCapture(ctx),
+            RecordCapture(ctx.events),
+        ]
+
+    def detect():
+        return CallWorker(ctx.board, "vision", lambda bb: {"image": bb.read("image"), "pose": bb.read("actual"),
+                   "work_action": bb.read("work_action"), "capture_id": bb.read("capture_id"), "task_id": bb.read("task_id"),
+                   "cycle": bb.read("work_cycle"),
+                   "scan": ctx.path[bb.read("work_cycle").view_index], "scan_path": ctx.path},
+                   "detection", name="检测并换算目标")
+
     capture = Sequence([
         Predicate("需要拍照", lambda bb: bb.read("work_action") in ("coarse", "fine")),
         CheckArrival(ctx.board, ctx.config, ctx.events),
         PlaceholderWarning(ctx),
-        BeginCapture(ctx),
-        CallWorker(ctx.board, "camera", lambda bb: {"stage": bb.read("work_action"), "task_id": bb.read("task_id")}, "image", name="拍照"),
-        UnpackCapture(ctx),
-        RecordCapture(ctx.events),
-        CallWorker(ctx.board, "vision", lambda bb: {"image": bb.read("image"), "pose": bb.read("actual"),
-                   "work_action": bb.read("work_action"), "capture_id": bb.read("capture_id"), "task_id": bb.read("task_id"),
-                   "cycle": bb.read("work_cycle"),
-                   "scan": ctx.path[bb.read("work_cycle").view_index], "scan_path": ctx.path},
-                   "detection", name="检测并换算目标"),
+        *capture_nodes(),
+        detect(),
         FinishCapture(ctx),
     ], name="到位拍照")
-    return Sequence([WorkRequest(ctx), Fallback([capture, Predicate("无需拍照", lambda bb: bb.read("work_action") in ("start", "picked", "next"))])], name="工作模式")
+    repeat_capture = Sequence([
+        Predicate("重复定位拍照", lambda bb: bb.read("work_action") in (PREPOSITION, ALIGN)),
+        PrepareRepeatCapture(),
+        Fallback([Predicate("预位拍照", lambda bb: bb.read("work_action") == PREPOSITION),
+                  RepeatArrival(ctx.board, ctx.config, ctx.events)]),
+        *capture_nodes(),
+        Fallback([Sequence([
+            Predicate("对准位已稳定", lambda bb: (bb.read("actual_settle") or {}).get("stable", False)),
+            detect(),
+        ], name="识别十字中心"), Predicate("交由本次对准处理", lambda bb: True)]),
+        FinishRepeatCapture(ctx),
+    ], name="重复定位精拍")
+    return Sequence([WorkRequest(ctx), Fallback([
+        capture, repeat_capture,
+        Predicate("无需拍照", lambda bb: bb.read("work_action") in ("start", "picked", "next")),
+    ])], name="工作模式")
 
 
 scan_branch = work_branch

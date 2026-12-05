@@ -69,6 +69,7 @@ class WorkCycle:
         self.record = record or (lambda *args, **kwargs: None)
         self.tray = tray
         self.film_mode = film_mode
+        self.repeat_position = None
         self.exposure_gate: bool = exposure_gate
         self.identities: dict[int, dict[str, XYZ]] = {}
         self.attempts_ledger: list[dict[str, Any]] = []
@@ -134,6 +135,8 @@ class WorkCycle:
         }.get(self._state, (None, ""))
         if expected is None or func_code != expected:
             raise ProtocolViolation(self._state, expected, func_code, self._view_index)
+        if action == "fine" and self.repeat_position is not None:
+            return self.repeat_position.stage
         return action
 
     def _require(self, state: State, code: int) -> None:
@@ -155,6 +158,8 @@ class WorkCycle:
     def current_target(self) -> Any:
         if self._state not in (State.WAIT_FINE, State.WAIT_PICK):
             return None
+        if self.repeat_position is not None:
+            return self.repeat_position.target
         return self._targets[self._target_index]
 
     def _fine_reply(self, event: dict) -> Reply:
@@ -255,12 +260,29 @@ class WorkCycle:
         return region is None or all(low <= value <= high for value, (low, high) in zip(xyz[:2], region))
 
     def can_reach(self, xyz: XYZ) -> bool:
+        if self.repeat_position is not None:
+            return self.in_pick_region(xyz) and self.repeat_position.can_reach(xyz)
         return self.in_pick_region(xyz) and (self._reachable is None or self._reachable(xyz))
+
+    def next_repeat_view(self, event: dict) -> Reply:
+        """重复定位扫完一个视野后，沿用粗拍移动和整盘结束应答。"""
+        if self._view_index + 1 == len(self._views):
+            self._state = State.DONE
+            return Reply(9, removable_count=0, event=event)
+        self._view_index += 1
+        self._reset_view()
+        self._state = State.WAIT_COARSE
+        return Reply(1, scan_xyz=self._views[self._view_index], removable_count=0, event=event)
 
     def on_coarse(self, pose: XYZ, observations: list[Any], capture_id: str | None = None) -> Reply:
         self._require(State.WAIT_COARSE, 20)
         self._coarse_shots += 1
         self._coarse_pose = pose
+        if self.repeat_position is not None:
+            self.match_observations(observations, capture_id)
+            self._n0 = 0
+            self._state = State.WAIT_FINE
+            return self.repeat_position.start_view(self, pose, observations, capture_id)
         for obs in observations:
             if obs.status not in ("other_view", "covered", "hard") and (not self.in_pick_region(getattr(obs, "identity", obs.target.xyz)) or not self.can_reach(obs.target.xyz)):
                 obs.status = "out_of_range"

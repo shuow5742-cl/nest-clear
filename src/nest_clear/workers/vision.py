@@ -126,7 +126,7 @@ class VisionWorker(AsyncRequestWorker):
         start = time.perf_counter()
         pose = payload["pose"]
         cycle = payload.get("cycle")
-        if getattr(cycle, "film_mode", False) and payload.get("work_action") in ("coarse", "fine"):
+        if getattr(cycle, "film_mode", False) and payload.get("work_action") in ("coarse", "fine", "repeat_align"):
             return self._film_detect(payload, start)
         if isinstance(self.detector, HairDetector) and self.detector.calibration is not None:
             self.detector.config = self.detector.for_z(pose[2])
@@ -237,10 +237,11 @@ class VisionWorker(AsyncRequestWorker):
             raise GuardError('FILM-CONFIG', '菲林模式缺少平面标定或不可去目标配置', '菲林目标识别', '检查本盘测试模式配置。')
         observations = []
         image = payload['image']
-        fine = payload['work_action'] == 'fine'
+        repeat = payload['work_action'] == 'repeat_align'
+        fine = repeat or payload['work_action'] == 'fine'
         coarse = cycle.current_target() if fine else None
         label = getattr(coarse, 'film_label', None)
-        refine_pick = fine and self.pick_accuracy.get('target_center') == 'cross'
+        refine_pick = repeat or (fine and self.pick_accuracy.get('target_center') == 'cross')
         regions = self.config.ignore_regions_px if self.config is not None else ()
 
         def ignored(u, v):
@@ -271,9 +272,10 @@ class VisionWorker(AsyncRequestWorker):
                     observation.status = 'other_view'
         result = {'observations': observations}
         if fine:
-            choices = [o for o in observations if label is not None and getattr(o, 'film_label', None) == label and o.status == 'eligible']
+            choices = [o for o in observations if label is not None and o.film_label == label
+                       and (repeat or o.status == 'eligible')]
             center = None
-            if self.config is not None:
+            if self.config is not None and not repeat:
                 center = pixel_to_module(calibration.K[0, 2], calibration.K[1, 2], pose, calibration)
                 choices = [o for o in choices if not cycle.is_attempted(o.identity) and
                            (refine_pick or all(abs(o.identity[axis] - center[axis]) <= self.config.fine_box_half_mm
