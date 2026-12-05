@@ -237,31 +237,26 @@ class VisionWorker(AsyncRequestWorker):
             raise GuardError('FILM-CONFIG', '菲林模式缺少平面标定或不可去目标配置', '菲林目标识别', '检查本盘测试模式配置。')
         observations = []
         image = payload['image']
-        use_cross = self.pick_accuracy.get('target_center') == 'cross'
+        fine = payload['work_action'] == 'fine'
+        coarse = cycle.current_target() if fine else None
+        label = getattr(coarse, 'film_label', None)
+        refine_pick = fine and self.pick_accuracy.get('target_center') == 'cross'
+        regions = self.config.ignore_regions_px if self.config is not None else ()
+
+        def ignored(u, v):
+            return any(a <= u <= c and b <= v <= d for a, b, c, d in regions)
+
         for film in detect(image, sheet=self.pick_accuracy.get('sheet', 'v2')):
             u, v = film.ring_uv
-            reason = None
-            if use_cross:
-                refined_uv, quality = refine_cross_center(image, film)
-                rejection = cross_rejection_reason(
-                    film, refined_uv, quality,
-                    gross_tol_mm=self.pick_accuracy['cross_gross_tol_mm'],
-                    fit_tol_mm=self.pick_accuracy['cross_fit_tol_mm'],
-                )
-                if rejection is None:
-                    u, v = refined_uv
-                else:
-                    reason = f'十字中心精化失败：{rejection}'
-            if reason is None and self.config is not None and any(
-                    a <= u <= c and b <= v <= d for a, b, c, d in self.config.ignore_regions_px):
+            # 精拍待选靶用精化后的扎点检查屏蔽区。
+            if not (refine_pick and film.label == label) and ignored(u, v):
                 continue
             xyz = pixel_to_module(u, v, pose, calibration)
             marker = np.asarray(film.marker)
             size = max(8., float(np.linalg.norm(marker[1] - marker[0])) * 2)
             candidate = HairCandidate((u, v), None, (), (u-size, v-size, u+size, v+size),
                                       (u, v), 0, 0, None, None, 'film', 'film')
-            if reason is None and film.label in non_pickable_labels:
-                reason = '不可去'
+            reason = '不可去' if film.label in non_pickable_labels else None
             obs = Observation(ModuleTarget(PixelTarget(u, v, 1., film), xyz), xyz,
                               candidate, 0., 1., reason, 'rejected' if reason is not None else 'eligible')
             obs.film_label = film.label
@@ -274,20 +269,49 @@ class VisionWorker(AsyncRequestWorker):
             for observation in observations:
                 if observation.status == 'eligible' and not owns_target(observation.target.xyz[:2], center[:2], centers):
                     observation.status = 'other_view'
-        result = {'observations': observations, 'elapsed_ms': (time.perf_counter()-start)*1000}
-        if payload['work_action'] == 'fine':
-            coarse = cycle.current_target()
-            label = getattr(coarse, 'film_label', None)
+        result = {'observations': observations}
+        if fine:
             choices = [o for o in observations if label is not None and getattr(o, 'film_label', None) == label and o.status == 'eligible']
+            center = None
             if self.config is not None:
                 center = pixel_to_module(calibration.K[0, 2], calibration.K[1, 2], pose, calibration)
                 choices = [o for o in choices if not cycle.is_attempted(o.identity) and
-                           all(abs(o.identity[axis] - center[axis]) <= self.config.fine_box_half_mm
-                               for axis in (0, 1))]
+                           (refine_pick or all(abs(o.identity[axis] - center[axis]) <= self.config.fine_box_half_mm
+                                               for axis in (0, 1)))]
             selected = min(choices, key=lambda o: math.dist(o.identity[:2], coarse.identity[:2]), default=None)
-            result['fine_result'] = (FineResult('ok', selected.candidate, selected.candidate.pick_uv,
-                                                 selected.target.xyz, identity=selected.identity,
-                                                 box_candidate_count=len(choices)) if selected else FineResult('fine_empty'))
+            reason = None
+            status = 'ok'
+            if selected is not None and refine_pick:
+                film = selected.target.pixel.info
+                uv, quality = refine_cross_center(image, film)
+                rejection = cross_rejection_reason(
+                    film, uv, quality,
+                    gross_tol_mm=self.pick_accuracy['cross_gross_tol_mm'],
+                    fit_tol_mm=self.pick_accuracy['cross_fit_tol_mm'],
+                )
+                if rejection is not None:
+                    status, reason = 'fine_rejected', f'十字中心精化失败：{rejection}'
+                else:
+                    xyz = pixel_to_module(*uv, pose, calibration)
+                    if ignored(*uv):
+                        status, reason = 'fine_rejected', '精化十字中心位于屏蔽区'
+                    elif center is not None and any(
+                            abs(xyz[axis] - center[axis]) > self.config.fine_box_half_mm for axis in (0, 1)):
+                        status, reason = 'fine_point_outside', '精化十字中心在精定位框外'
+                    else:
+                        # 扎点用十字中心，跨帧匹配继续用圆环身份点。
+                        selected.target = ModuleTarget(replace(selected.target.pixel, u=uv[0], v=uv[1]), xyz)
+                        selected.candidate = replace(selected.candidate, pick_uv=uv)
+            if selected is None:
+                result['fine_result'] = FineResult('fine_empty')
+            elif reason is not None:
+                selected.status, selected.reason = 'rejected', reason
+                result['fine_result'] = FineResult(status, selected.candidate, box_candidate_count=len(choices), reason=reason)
+            else:
+                result['fine_result'] = FineResult('ok', selected.candidate, selected.candidate.pick_uv,
+                                                   selected.target.xyz, identity=selected.identity,
+                                                   box_candidate_count=len(choices))
+        result['elapsed_ms'] = (time.perf_counter() - start) * 1000
         return result
 
 

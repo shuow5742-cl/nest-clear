@@ -346,7 +346,7 @@ class WorkCycle:
                     capture_id=attempt["capture_id"], task_id=attempt["task_id"], request_func=attempt["request_func"],
                     xid=attempt["xid"], result=result.status)
         if fine is None:
-            self._result(attempt, "not_sent", reason=result.status)
+            self._result(attempt, "not_sent", reason=getattr(result, "reason", None) or result.status)
         identity = tuple(getattr(self.current_target(), "identity", coarse))
         fine_identity = tuple(result.identity) if result.identity is not None else None
         if result.status not in ("fine_covered", "fine_hard"):
