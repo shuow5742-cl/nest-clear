@@ -193,6 +193,17 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert all(v.focus_percent >= 90.0 for v in saved.views)
 
         # 2) T171: 标准尖保守间隙不足时先保持 XY 只抬 Z，连续抬升 2 次仍不足才回 131 且不写目标寄存器
+        def assert_latched_and_clear(expected_code: int, *, verify_reject: bool = False) -> None:
+            bb = batch.blackboard
+            assert bb.read("fault_latched") is True
+            assert bb.read("fault_code") == expected_code
+            if verify_reject:
+                assert request(100, STATION_ORIGIN) == 999
+            # 模拟 PLC 初始化清除故障锁存（T179b/T179c）
+            bb.write("fault_latched", False, "test")
+            bb.write("fault_code", None, "test")
+            bb.write("fault_reason", None, "test")
+
         camera.cone_rows = physical_cone_rows(497)
         low_pose = (*STATION_ORIGIN[:2], STATION_ORIGIN[2] + 1.0)
         assert request(110, low_pose) == 110
@@ -204,6 +215,7 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert registers.writes == [40935, 40934, 40933]
         assert "已尝试抬高 Z 仍不足" in events.status.data["auto_baseline"]["message"]
         assert "比例尺模式" in events.status.data["auto_baseline"]["message"]
+        assert_latched_and_clear(131, verify_reject=True)
 
         # 3) Z 起点超上限时回 131，且不写目标寄存器
         z_max = tc.station_z_max_mm
@@ -213,11 +225,13 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert registers.writes == [40935, 40934, 40933]
         assert station_limit in events.status.data["auto_baseline"]["message"]
         assert "Z=" in events.status.data["auto_baseline"]["message"]
+        assert_latched_and_clear(131)
 
         # 4) Z 探测目标超上限时回 131，且不写目标寄存器
         assert request(100, (*STATION_ORIGIN[:2], z_max - 0.1)) == 131
         assert registers.writes == [40935, 40934, 40933]
         assert station_limit in events.status.data["auto_baseline"]["message"]
+        assert_latched_and_clear(131)
 
         # 5) 首轮忽略滞后样本，以稳定位置建立 X0。下一轮稳定在对刀站行程外时拦截。
         camera.model = StationGuardPlanes(STATION_ORIGIN, 15)
@@ -227,6 +241,8 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert request(100, outside) == 131
         assert registers.writes == [40935, 40934, 40933]
         assert station_limit in events.status.data["auto_baseline"]["message"]
+        assert batch.blackboard.read("fault_latched") is True
+        assert batch.blackboard.read("fault_code") == 131
     finally:
         clock.shutdown()
 
@@ -375,6 +391,24 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
                 plc.set_actual_xyz(rep["calibration1_xyz"])
             assert got_99
             assert _station_limit_message(tc.station_xy_half_mm, tc.station_z_max_mm) in app.events.status.data["tooloffset"]["message"]
+
+            # T179b/T179c：99 失败触发故障锁存，后续请求回 999，模拟 PLC 初始化清锁存后再测场景 3
+            bb = app.handle.batch.blackboard
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (
+                not bb.read("fault_latched") or app.events.request_pending
+            ):
+                time.sleep(0.002)
+            assert bb.read("fault_latched") is True
+            assert bb.read("fault_code") == 99
+            assert plc.wait_reply(plc.request(90, tool_id=1), 5)["func_code"] == 999
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and app.events.request_pending:
+                time.sleep(0.002)
+            time.sleep(0.01)
+            bb.write("fault_latched", False, "test")
+            bb.write("fault_code", None, "test")
+            bb.write("fault_reason", None, "test")
 
             # 3) 对刀站低间隙：第四步改为 P0+4 mm，继续到 111。
             tip_z_state["z"] = tip_z_contact
