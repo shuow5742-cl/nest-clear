@@ -27,6 +27,26 @@ def _camcal_travel(config):
     return config.camera_calibration.get("travel") or DEFAULT_CAMERA_CALIBRATION_TRAVEL
 
 
+def write_session_record(ctx, session, engine=None):
+    """写出相机标定会话记录与到位摘要（优先在 CamcalWorker 后台线程调用，避免阻塞行为树 tick）。"""
+    if ctx.events.run_directory is None or session.get("timed_out") or session.get("record_written"):
+        return
+    try:
+        path = ctx.events.run_directory / "camcal" / session["directory"] / "session_record.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = engine.session_record() if engine is not None else {"version": 1, "observations": []}
+        record["arrivals"] = session.get("arrivals", [])
+        path.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+        from nest_clear.camcal.probe import summarize
+        (path.parent / "plc_actual_summary.json").write_text(
+            json.dumps(summarize(session.get("probes", [])), ensure_ascii=False, allow_nan=False, indent=2),
+            encoding="utf-8",
+        )
+        session["record_written"] = True
+    except Exception as exc:
+        ctx.events.emit("error", operation="camcal_record", reason=str(exc))
+
+
 def finish(ctx, bb, outcome, **fields):
     session = bb.read("camcal_session", None)
     if session:
@@ -39,17 +59,7 @@ def finish(ctx, bb, outcome, **fields):
             title = "相机标定 完成" if outcome == "done" else f"相机标定 失败：{fields.get('reason', '')}"
             batch = f"camcal-{session['directory']}-result"
         publish_result(ctx, title, batch, passed=outcome == "done", image=session.get("push_image"))
-        if ctx.events.run_directory is not None and not session.get("timed_out"):
-            try:
-                path = ctx.events.run_directory / "camcal" / session["directory"] / "session_record.json"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                record = engine.session_record() if engine is not None else {"version": 1, "observations": []}
-                record["arrivals"] = session.get("arrivals", [])
-                path.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
-                from nest_clear.camcal.probe import summarize
-                (path.parent / "plc_actual_summary.json").write_text(json.dumps(summarize(session.get("probes", [])), ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
-            except Exception as exc:
-                ctx.events.emit("error", operation="camcal_record", reason=str(exc))
+        write_session_record(ctx, session, engine)
         ctx.events.emit("camcal_" + outcome, task_id=bb.read("task_id"), start_time=session["start_time"],
                         end_time=ctx.events.clock().isoformat(), n_images=session["shots"], **fields)
     if bb.read("mode") == Mode.CAMERA_CALIBRATING:

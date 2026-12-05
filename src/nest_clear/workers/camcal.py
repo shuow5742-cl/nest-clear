@@ -97,4 +97,7 @@ class CamcalWorker(AsyncRequestWorker):
             ctx.events.emit('camcal_glare_warning', task_id=task_id, sequence=session['shots'],
                             image_index=session['shots'], bboxes=[b['bbox'] for b in step.detail['glare_blobs']],
                             excluded_corners=step.detail['glare_excluded_corners'])
+        if step.kind in ('done', 'fail'):
+            from nest_clear.flow.camera_calibration import write_session_record
+            write_session_record(ctx, session, engine)
         return {'step': step, 'raw_path': raw}
