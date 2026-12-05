@@ -363,3 +363,26 @@ def test_app_check_plc_init_clears_all_pictures_including_hidden_cone_curve_and_
     _write_png(center_path, (30, 180, 180), mtime_s=2020.0)
     assert ui._depth_zoom_source('roi')[0] == roi_path
     assert ui._depth_zoom_source('center')[0] == center_path
+
+
+def test_clear_during_inflight_load_does_not_freeze_picture(tmp_path, monkeypatch):
+    """PLC 初始化恰在一次加载结果入队后、被 poll 取走前清空：busy 必须复位，新图照常显示（12-05 现场预览卡“等待新图像”）。"""
+    class ImmediateThread:
+        def __init__(self, target, daemon=True):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(threading, 'Thread', ImmediateThread)
+    monkeypatch.setattr(ui_app.ImageTk, 'PhotoImage', lambda img, **_kw: ('photo', img.size))
+    img_path = live_image_file(tmp_path, 'preview_latest')
+    _write_png(img_path, (200, 10, 10), mtime_s=1000.0)
+    pic = _FakePicture(img_path, keep_on_missing=True)
+    pic.busy = True  # 模拟加载线程已把结果放入队列、尚未被 poll 取走
+    pic.results.put((img_path, 1000 * 10**9, (120, 90), None, None))
+    pic.clear_for_plc_init(1010.0)
+    _write_png(img_path, (10, 200, 10), mtime_s=1020.0)
+    pic.poll()
+    assert pic.image is not None
+    assert pic.config_state['text'] == ''

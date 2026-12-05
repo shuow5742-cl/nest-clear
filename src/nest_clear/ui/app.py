@@ -282,6 +282,8 @@ class Picture(tk.Label):
                 self.results.get_nowait()
             except queue.Empty:
                 break
+        # 丢弃了在途加载结果就必须复位 busy，否则 poll 永远不再加载（12-05 预览一直“等待新图像”）。
+        self.busy = False
         self.configure(image='', text=WAITING_IMAGE_TEXT)
         zoom_canvas = getattr(self, '_zoom_canvas', None)
         zoom_top = getattr(self, '_zoom_top', None)
