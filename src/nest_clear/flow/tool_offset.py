@@ -15,7 +15,7 @@ from autoweaver.motion_policy.nodes.node import Status
 from nest_clear.comm.codec import decode_real32, encode_real32
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.cone_depth_mode import end_session as end_cone_depth_session, start_session as start_cone_depth_session
-from nest_clear.display.calibration import calibration_publisher
+from nest_clear.display.calibration import calibration_publisher, publish_pair, publish_result
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.preview.control import REQUEST_CAMERAS, close_previews_for
 from nest_clear.record.live import write_live
@@ -126,8 +126,20 @@ def _restore_exposure_sync(ctx, session):
         return err
 
 
-def finish(ctx, bb, outcome, reason=None):
+def finish(ctx, bb, outcome, reason=None, *, result_queued=False, result_message=None):
     """结束工具偏移会话、等待后台图像落盘、写 session_record.json 并恢复空闲模式。"""
+    session = bb.read('tooloffset_session', None)
+    publisher = calibration_publisher(ctx)
+    if publisher is not None and not result_queued:
+        tool = session.get('tool') if session else None
+        prefix = f'工具{tool} 工具偏移' if tool else '工具偏移'
+        result = result_message or ('完成' if outcome == 'done' else f'失败：{reason}')
+        batch = f"tooloffset-{session['directory'] if session else bb.read('task_id')}-result"
+        views = (session or {}).get('push_result_views', {})
+        if views.keys() >= {'front', 'side'}:
+            publish_pair(publisher, views, f'{prefix} {result}', batch, final=True)
+        else:
+            publish_result(ctx, f'{prefix} {result}', batch, passed=outcome == 'done')
     flush_io = getattr(ctx.events, 'flush_tooloffset_io', None)
     io_stats = None
     if callable(flush_io):
@@ -135,7 +147,6 @@ def finish(ctx, bb, outcome, reason=None):
             io_stats = flush_io()
         except Exception:
             logging.getLogger(__name__).exception('等待工具偏移后台图像落盘出错')
-    session = bb.read('tooloffset_session', None)
     if session:
         if isinstance(io_stats, dict) and (io_stats.get('dropped') or io_stats.get('failed') or io_stats.get('pending')):
             logging.getLogger(__name__).warning('工具偏移异步写盘统计：%s', io_stats)
@@ -274,13 +285,13 @@ class ToolOffset(DeviceSampling):
         s = self._blackboard.read('tooloffset_session', None)
         self._publish_cone_failure(s, reason)
         diag_fields = _failure_fields(reason, code=code, where=where, hint=hint)
-        status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint)
+        queued = bool(s and s.get('phase') == 'triangulate' and not s.get('cone_depth_mode')
+                      and self._push_triangulation_card(s, failure=reason))
         self.publish('failed', reason, **diag_fields)
-        finish(self.ctx, self._blackboard, 'failed', reason)
+        status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint)
+        finish(self.ctx, self._blackboard, 'failed', reason, result_queued=queued)
         if s and s.get('cone_depth_mode'):
             self._push_cone_focus_result(s)
-        elif s and s.get('phase') == 'triangulate':
-            self._push_triangulation_card(s, failure=reason)
         return status
 
     def fail_cone_tool(self, reason, *, code='CONEDEPTH-TOOL-FAILED', where='标定尖下针逼近', hint='检查 Z 范围、防撞间隙与对刀相机识别。'):
@@ -322,7 +333,7 @@ class ToolOffset(DeviceSampling):
     def _push_triangulation_card(self, s, *, failure=None):
         publisher = calibration_publisher(self.ctx)
         submit = getattr(self.ctx.events, 'submit_tooloffset_image', None)
-        if publisher is None or submit is None:
+        if publisher is None or not (failure or submit):
             return
         tri = s.get('tri_session')
         result = tri.result if tri else None
@@ -334,13 +345,20 @@ class ToolOffset(DeviceSampling):
         label = f'工具{tool}' if tool else '工具偏移'
         title = f'{label} 三角法 {"失败" if failure else "成功"}'
 
-        def push():
+        def render():
             from nest_clear.tooloffset.triangulation_card import render_triangulation_card
 
-            image = render_triangulation_card(tool, views, result, failure=failure)
-            publisher.publish('cam2', image, title=title, batch_id=batch)
+            return render_triangulation_card(tool, views, result, failure=failure)
+
+        if failure:
+            publisher.publish('cam2', render, title=title, batch_id=batch, final=True)
+            return True
+
+        def push():
+            publisher.publish('cam2', render(), title=title, batch_id=batch)
 
         submit(push, label='三角法结果卡')
+        return False
 
     def interrupt(self, reason):
         bb, ctx = self._blackboard, self.ctx
@@ -348,11 +366,11 @@ class ToolOffset(DeviceSampling):
         restore_err = _restore_exposure_sync(ctx, s) if s else None
         full_reason = f"{reason}；主相机曝光恢复失败，请重启程序（{restore_err}）" if restore_err else reason
         self._publish_cone_failure(s, full_reason)
-        finish(ctx, bb, 'aborted', full_reason)
+        queued = bool(s and s.get('phase') == 'triangulate' and not s.get('cone_depth_mode')
+                      and self._push_triangulation_card(s, failure=full_reason))
+        finish(ctx, bb, 'aborted', full_reason, result_queued=queued)
         if s and s.get('cone_depth_mode'):
             self._push_cone_focus_result(s)
-        elif s and s.get('phase') == 'triangulate':
-            self._push_triangulation_card(s, failure=full_reason)
 
     def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
         """新协议业务失败统一恢复曝光、结束会话、发布失败诊断并回 99。"""
@@ -1932,5 +1950,5 @@ class ToolOffset(DeviceSampling):
         ctx.events.emit('tooloffset_saved', **result_doc, verification_only=tools_backup is None, message=message)
         self.publish('done', message)
         status = self.set_reply(130)
-        finish(ctx, bb, 'done')
+        finish(ctx, bb, 'done', result_message=message)
         return status

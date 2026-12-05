@@ -13,7 +13,7 @@ import time
 import numpy as np
 from autoweaver.motion_policy.nodes.node import Status
 
-from nest_clear.display.calibration import calibration_publisher, publish_pair
+from nest_clear.display.calibration import calibration_publisher, publish_pair, publish_result
 from nest_clear.baseline.auto_capture import FocusCapture, archive_images, publish_images, publish_raw_images
 from nest_clear.baseline.auto_search import AutoBaselineFailed, AutoSearch, Sample, VIEWS, _missing_tip_details, fit_peak
 from nest_clear.baseline import ref_cone_guard
@@ -295,6 +295,8 @@ class AutoBaseline(DeviceSampling):
             self.session.result('interrupted', reason)
             self.session.state('failed', reason, active=False)
         finally:
+            publish_result(self.ctx, f'工具{self.session.tool} 自动基准 中断：{reason}',
+                           f'auto-baseline-{self.session.key}-interrupted', passed=False)
             self.finish()
 
     def fail(self, exc, *, preserve=False, blocked_manual=False):
@@ -319,10 +321,15 @@ class AutoBaseline(DeviceSampling):
             logger.exception('记录自动建立失败')
             code = 999
         if not preserve:
+            if not getattr(self, '_failure_pushed', False):
+                task = self._blackboard.read('task_id')
+                publish_result(self.ctx, f'工具{self.session.tool} 自动基准 建立失败：{reason}',
+                               f'auto-baseline-{self.session.key}-{task}', passed=False)
             self.finish()
         return self.reply(code)
 
     def on_start(self):
+        self._failure_pushed = False
         bb = self._blackboard
         mode, func, tool_id, task = (bb.read(k) for k in ('mode', 'request_func', 'plc_tool_id', 'task_id'))
         session = bb.read('auto_baseline_session', None)
@@ -435,7 +442,7 @@ class AutoBaseline(DeviceSampling):
             'camera_settings': self.confirming,
             'prepare_timings': self.session.prepare_timings if self.preparing else None}, 'auto_images')
 
-    def confirm(self, sample, images):
+    def confirm(self, sample, images, *, publisher=None, overlays=None):
         session, search = self.session, self.session.search
         tolerance = session.cfg.confirm_tol_px
         pixels = {name: (math.dist(sample.views[name]['uv'], search.best.views[name]['uv'])
@@ -524,14 +531,20 @@ class AutoBaseline(DeviceSampling):
         self.ctx.events.emit('baseline_saved', tool=tool, path=str(path), p0=baseline.p0, offset_xyz=list(offset),
                              detector=baseline.detector, task_id=self._blackboard.read('task_id'), **cone_fields)
         refresh_existing(self.ctx)
+        task = self._blackboard.read('task_id')
+        if overlays:
+            self._push_capture(publisher, overlays, task, '130 最终复测通过', final=True)
+        else:
+            publish_result(self.ctx, f'工具{tool} 自动基准 130 最终复测通过',
+                           f'auto-baseline-{session.key}-{task}', passed=True)
         session.state('saved', active=False)
         self.finish()
         return self.reply(130)
 
-    def _push_capture(self, publisher, overlays, task, result):
+    def _push_capture(self, publisher, overlays, task, result, *, final=False):
         session = self.session
         publish_pair(publisher, overlays, f'工具{session.tool} 自动基准 {result}',
-                     f'auto-baseline-{session.key}-{task}')
+                     f'auto-baseline-{session.key}-{task}', final=final)
 
     def process_capture(self):
         bb = self._blackboard
@@ -587,10 +600,7 @@ class AutoBaseline(DeviceSampling):
                 publish_images(self.ctx.events.directory, images, sample, search, mark_baseline=True, holds=session.holds,
                                result_images=overlays)
                 if self.confirming:
-                    result = self.confirm(sample, images)
-                    if overlays:
-                        self._push_capture(publisher, overlays, task, '130 最终复测通过')
-                    return result
+                    return self.confirm(sample, images, publisher=publisher, overlays=overlays)
                 if not search.at_position(sample, search.best.xyz):
                     raise AutoBaselineFailed('工具已偏离最佳点，请重新建立对刀基准')
                 session.state()
@@ -619,7 +629,8 @@ class AutoBaseline(DeviceSampling):
                                result_images=overlays)
                 if overlays:
                     title = '130 最终复测不通过' if self.confirming else '建立失败'
-                    self._push_capture(publisher, overlays, task, title)
+                    self._push_capture(publisher, overlays, task, title, final=True)
+                    self._failure_pushed = True
             decision = '拦截' if (guarded and isinstance(exc, AutoBaselineFailed)) else '已关闭' if isinstance(exc, AutoBaselineFailed) else '异常'
             reason = str(exc)
             raise

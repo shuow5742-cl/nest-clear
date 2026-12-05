@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import subprocess
 from autoweaver.motion_policy.nodes.node import Status
+from nest_clear.display.calibration import publish_result
 from nest_clear.guard import GuardError, diagnostic
 from nest_clear.pickaccuracy import feeler_instruction
 from nest_clear.pickaccuracy.session import Session
@@ -19,6 +20,9 @@ from .tool_offset import ToolOffset, reader
 def finish(ctx, bb, outcome, reason=None):
     s=bb.read('pickaccuracy_session',None)
     if s:
+        label = '保存成功' if outcome == 'done' else f'失败：{reason}'
+        publish_result(ctx, f"工具{s['tool']} 挑取精度 {label}", f"pickacc-{s['directory']}-result",
+                       passed=outcome == 'done', image=s.get('push_pick_crop'), camera='cam2')
         engine=s.get('engine')
         record={'tool':s.get('tool'), 'start_time':s['start_time'], 'end_time':ctx.events.clock().isoformat(),
                 'outcome':outcome,'reason':reason,'requests':s['requests'], 'commands':s['commands'],
@@ -150,10 +154,18 @@ class PickAccuracy(ToolOffset):
         return Status.SUCCESS
 
     def fail(self,reason,business=True):
+        if not self._blackboard.read('pickaccuracy_session', None):
+            task = self._blackboard.read('task_id')
+            publish_result(self.ctx, f'挑取精度 失败：{reason}', f'pickacc-{task}', passed=False)
         self.publish('failed',reason); finish(self.ctx,self._blackboard,'failed',reason)
         if business: return self.set_reply(152,reason=reason)
         self._blackboard.write('error',reason,self.name); self._blackboard.write('error_diagnostic',diagnostic(reason,code='PICKACC-PROTOCOL',where=self.name),self.name)
         return Status.FAILURE
+
+    def _push_point_result(self, session, sample, *, passed, label):
+        batch = f"pickacc-{session['directory']}-point-{len(session['engine'].samples)}"
+        title = f"工具{session['tool']} 挑取精度 {sample['target']} {label}"
+        publish_result(self.ctx, title, batch, passed=passed, image=session.get('push_pick_crop'), camera='cam2')
 
     def on_start(self):
         self.call=None; bb=self._blackboard; ctx=self.ctx; s=bb.read('pickaccuracy_session',None); func=bb.read('request_func')
@@ -266,9 +278,13 @@ class PickAccuracy(ToolOffset):
                         self.publish('z_step', f'{exc.what}，请调整后重新按【记录下针 Z】')
                         return Status.RUNNING
                     raise
+                last = e.samples[-1]
+                point_ok = result != 'failed' and not last.get('outlier')
+                label = (f"记录成功 Z={last['pick_z_mm']:.3f} mm" if point_ok else
+                         '疑似对准失误，待重测' if last.get('outlier') else '记录失败')
+                self._push_point_result(s, last, passed=point_ok, label=label)
                 if result=='continue':
                     s['phase']='wait150'
-                    last=e.samples[-1]
                     message='疑似对准失误，已排入重测' if last.get('outlier') else '等待下一相机位置'
                     self.publish('wait150',message)
                     if last.get('outlier'): ctx.events.emit('warning',reason=message,target=last['target'])
@@ -312,6 +328,7 @@ class PickAccuracy(ToolOffset):
                 if not cmd: return Status.RUNNING
                 if cmd[0]=='pickacc_discard':
                     result=s['engine'].discard()
+                    self._push_point_result(s, s['engine'].samples[-1], passed=False, label='本点作废，等待重测')
                     if result=='failed': return self.fail(s['engine'].failure)
                     s['phase']='wait150'; self.z_jitter_mm=None; self.publish('wait150','本点作废，等待重测'); return self.set_reply(156)
                 if self.stage=='tool' and not s['engine'].is_v3:

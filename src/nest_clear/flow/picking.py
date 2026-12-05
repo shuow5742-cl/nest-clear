@@ -9,6 +9,7 @@ from typing import Any
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 from autoweaver.motion_policy.nodes.node import TreeNode
 
+from nest_clear.display.calibration import publish_result
 from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.images import record_image_error
@@ -454,6 +455,10 @@ class FinishCapture(Instant):
                         observation.status = "out_of_range"
             reply = cycle.on_fine(bb.read("actual"), result)
         record_detection(self.ctx, bb, cycle, detection, stage, view, coarse_target)
+        terminal = reply.func_code in (9, 10)
+        conclusion_queued = False
+        tray = str(getattr(self.ctx.events, "tray_id", None) or cycle.tray)
+        conclusion = f"盘{tray} {'菲林' if film else '挑毛'} {'完成' if reply.func_code == 9 else '需换针'}"
         # 状态转移和应答不受可选画面处理的异常影响。
         archive = getattr(self.ctx.events, "archive", None)
         run_directory = getattr(self.ctx.events, "run_directory", None)
@@ -526,7 +531,11 @@ class FinishCapture(Instant):
                     else:
                         label = "精拍"
                     title = f"盘{tray} {'菲林 ' if film else ''}{label}"
-                    self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray)
+                    if terminal:
+                        publish_result(self.ctx, conclusion, tray, passed=reply.func_code == 9, image=overlay)
+                        conclusion_queued = True
+                    else:
+                        self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray)
                 if archive and (film or stage == "coarse" or run_directory is None):
                     archive.rendered(overlay, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),
                                      self.ctx.config.vision.preview_window,
@@ -541,6 +550,8 @@ class FinishCapture(Instant):
                                          **({"capture_id": bb.read("capture_id")} if getattr(self.ctx.events, "run_directory", None) is not None else {}))
                     except Exception as fallback_exc:
                         record_image_error(self.ctx.events, "粗拍信息栏", fallback_exc, bb.read("task_id"))
+        if terminal and not conclusion_queued:
+            publish_result(self.ctx, conclusion, tray, passed=reply.func_code == 9)
         apply_reply(bb, reply, self.ctx)
 
 

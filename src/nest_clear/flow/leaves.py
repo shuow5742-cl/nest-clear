@@ -568,11 +568,12 @@ class RecordCapture(Instant):
 class PrepareError(Instant):
     """将业务分支的失败原因转换为 999 应答并记录。"""
 
-    def __init__(self, events: EventRecorder, unknown: bool = False) -> None:
+    def __init__(self, events: EventRecorder, unknown: bool = False, *, ctx=None) -> None:
         """区分未知功能码兜底与已知分支失败。"""
         super().__init__(name="准备未知功能码 999" if unknown else "准备业务错误 999")
         self.events = events
         self.unknown = unknown
+        self.ctx = ctx
 
     def perform(self) -> None:
         """保留失败上下文并准备空坐标的 999 应答。"""
@@ -596,6 +597,11 @@ class PrepareError(Instant):
             raw_path=bb.read("raw_path"),
         )
         details = (None if self.unknown else bb.read("error_diagnostic", None)) or diagnostic(reason, code="WORK-PROTOCOL" if self.unknown or error_type == ProtocolViolation.__name__ else "FLOW-ERROR", where="请求处理", hint="检查 PLC 功能码、当前状态和设备运行情况。")
+        if self.ctx is not None and func in (1, 20, 60):
+            from nest_clear.display.calibration import publish_result
+            tray = str(getattr(cycle, "tray", None) or bb.read("task_id"))
+            label = "菲林" if getattr(cycle, "film_mode", False) else "挑毛"
+            publish_result(self.ctx, f"盘{tray} {label} 失败：{reason}", tray, passed=False)
         bb.write("reply_diagnostic", details, self.name)
         bb.write("reply_func", 999, self.name)
         bb.write("reply_coordinates", {}, self.name)

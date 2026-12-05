@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime
 import copy
+from functools import partial
 import csv
 import json
 import math
@@ -19,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import yaml
 
-from nest_clear.display.calibration import calibration_publisher, publish_pair
+from nest_clear.display.calibration import calibration_publisher, publish_pair, publish_result
 from nest_clear.tip_defaults import TRIDENT_MAX_AXIS_RMS_PX
 from nest_clear.guard import GuardError
 from nest_clear.tooloffset.store import _read, save_mapping
@@ -510,6 +511,7 @@ class BaselineSession:
         self.click = click
         self.publisher = publisher
         self._push_round = 0
+        self._last_measurement_images = None
         self.queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self.phase = "select"
         self.tool: int | None = None
@@ -922,6 +924,7 @@ class BaselineSession:
     def _evaluate(self, images: dict[str, np.ndarray], ds: dict[str, Any], manual: dict[str, ClickResult] | None = None, aux_only: bool = False) -> None:
         """判定检测/点选、主相机容许圆、清晰度及 P0 稳定性并刷新标注图。"""
         publisher = calibration_publisher(self)
+        self._last_measurement_images = None
         result_images = {} if publisher is not None else None
         try:
             self._evaluate_measurement(images, ds, manual, aux_only, result_images)
@@ -933,6 +936,7 @@ class BaselineSession:
             raise
         if result_images:
             status = '成功' if aux_only or self.candidate.get('inside', True) else '候选（超出容差）'
+            self._last_measurement_images = result_images
             self._push_measurement(publisher, result_images, manual, status)
 
     def _measurement_push_fields(self, manual, status):
@@ -943,22 +947,17 @@ class BaselineSession:
 
     def _push_measurement(self, publisher, images, manual, status):
         title, batch = self._measurement_push_fields(manual, status)
-        publish_pair(publisher, images, title, batch)
+        publish_pair(publisher, images, title, batch, final=True)
 
     def _push_rejected_measurement(self, images, detections, *, manual):
         publisher = calibration_publisher(self)
-        submit = getattr(self.events, 'submit_tooloffset_image', None)
-        if publisher is None or submit is None:
+        if publisher is None:
             return
         title, batch = self._measurement_push_fields(manual, '失败')
-        args = {view: self._view_overlay_args(images[view], view, detections.get(view), {}, candidate=False)
-                for view in ('front', 'side')}
-
-        def push():
-            overlays = {view: self._render_view(*values, failure=True) for view, values in args.items()}
-            publish_pair(publisher, overlays, title, batch)
-
-        submit(push, label='人工基准测量失败')
+        overlays = {view: partial(self._render_view, *self._view_overlay_args(
+            images[view], view, detections.get(view), {}, candidate=False), failure=True)
+            for view in ('front', 'side')}
+        publish_pair(publisher, overlays, title, batch, final=True)
 
     def _evaluate_measurement(self, images, ds, manual, aux_only, result_images):
         points: dict[str, list[float] | None] = {
@@ -1173,6 +1172,14 @@ class BaselineSession:
             self.events.emit("tooloffset_state", existing=_existing(self))
         except Exception as exc:
             self.events.emit("baseline_error", reason=f"刷新工具偏移状态失败：{exc}")
+        publisher = calibration_publisher(self)
+        if publisher is not None:
+            title = f'工具{self.tool} 人工基准 保存成功'
+            batch = f'baseline-{self.directory}-saved-{self._push_round}'
+            if self._last_measurement_images:
+                publish_pair(publisher, self._last_measurement_images, title, batch, final=True)
+            else:
+                publish_result(self, title, batch, passed=True)
         self.phase = "saved"
         self.message = f"请在 PLC 侧记录当前坐标为工具{self.tool}对刀基准位置：{c['p0']}"
         self.publish()
@@ -1503,9 +1510,17 @@ class BaselineSession:
                 loop_start = time.monotonic()
                 try:
                     command, params = self.queue.get_nowait()
+                    push_round = self._push_round
                     try:
                         self._command(command, params)
                     except Exception as exc:
+                        if self._push_round == push_round and command in (
+                            'baseline_measure', 'baseline_manual', 'baseline_aux', 'baseline_confirm'
+                        ):
+                            manual = command in ('baseline_manual', 'baseline_aux')
+                            status = f'失败：{exc}' if command != 'baseline_confirm' else f'保存失败：{exc}'
+                            title, batch = self._measurement_push_fields(manual, status)
+                            publish_result(self, title, batch, passed=False)
                         if command == "baseline_aux" and self.candidate and self.candidate.get("p0"):
                             self.phase = "success"
                         else:
@@ -1578,6 +1593,9 @@ class BaselineSession:
                         pass
                 self.cameras.on_stop()
             finally:
+                if self.tool is not None and not self.saved_path:
+                    publish_result(self, f'工具{self.tool} 人工基准 结束未保存：{self.message}',
+                                   f'baseline-{self.directory}-unsaved', passed=False)
                 self.phase = "done"
                 self.closed = True
                 record = {

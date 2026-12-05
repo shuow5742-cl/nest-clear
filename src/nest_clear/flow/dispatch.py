@@ -149,7 +149,7 @@ def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = Non
     if branches is None:
         nodes.insert(0, Sequence([
             Predicate("对刀基准自动建立请求", handles_auto),
-            Fallback([AutoBaseline(ctx), PrepareError(ctx.events)], name="自动建立或 999"),
+            Fallback([AutoBaseline(ctx), PrepareError(ctx.events, ctx=ctx)], name="自动建立或 999"),
         ], name="对刀基准自动建立分发"))
     for code, (allowed, factory) in entries.items():
         match = Predicate(f"功能码 == {code}", lambda bb, code=code: bb.read("request_func") == code)
@@ -162,8 +162,8 @@ def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = Non
                           ToolOffset(ctx)], name="执行工具偏移标定"),
                 Sequence(steps, name="执行换针对刀"),
             ], name="按工具 ID 分流")]
-        business = Fallback([Sequence(steps, name="执行请求"), PrepareError(ctx.events)], name=f"功能码 {code} 业务或 999")
-        rejected = Sequence([RejectMode(ctx), PrepareError(ctx.events)], name="模式拒绝并应答 999")
+        business = Fallback([Sequence(steps, name="执行请求"), PrepareError(ctx.events, ctx=ctx)], name=f"功能码 {code} 业务或 999")
+        rejected = Sequence([RejectMode(ctx), PrepareError(ctx.events, ctx=ctx)], name="模式拒绝并应答 999")
         routes = [
             Sequence([Predicate("模式允许", lambda bb, allowed=allowed: bb.read("mode") != Mode.BASELINE and bb.read("mode") in allowed), business], name="模式允许后执行"),
         ]
@@ -178,7 +178,7 @@ def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = Non
         if code in (90, 100, 110, 130, 150, 155, 156):
             checked = Fallback([
                 Sequence([CheckToolID(ctx), checked], name="工具 ID 有效后检查模式"),
-                PrepareError(ctx.events),
+                PrepareError(ctx.events, ctx=ctx),
             ], name="工具 ID 检查")
         nodes.append(Sequence([match, checked], name=f"功能码 {code}"))
     nodes.append(Sequence([RejectMode(ctx), PrepareError(ctx.events, unknown=True)], name="拒绝未知功能码"))

@@ -177,7 +177,7 @@ class ImageArchive:
                     focus: dict[str, Any] | None = None, um_per_px: float = 15.2,
                     radius_mm: float = .05, manual: bool = False, threshold: float = 127, hold=None,
                     ref_point: tuple[float, float] | None = None, *,
-                    publisher=None, push_title: str = '', push_batch: str | None = None) -> str | None:
+                    publisher=None, push_title: str = '', push_batch: str | None = None, push_images=None) -> str | None:
         """提交对刀原图或针尖与目标像素叠加图，沿用同一限流队列。"""
         stem = f"calib_{tool}_{task_id}_{iteration}_{view}_{self.events.clock().strftime('%H%M%S_%f')}"
         if point is None and target is None:
@@ -189,6 +189,8 @@ class ImageArchive:
                                   manual=manual, threshold=threshold, ref_point=ref_point)
         if publisher is not None:
             from nest_clear.display.calibration import publish_view
+            if push_images is not None:
+                push_images[view] = rendered
             publish_view(publisher, view, rendered, push_title, push_batch)
         path = self._submit(rendered, [], iteration, task_id, raw_path, stem)
         from nest_clear.record.live import write_tip_images

@@ -79,8 +79,13 @@ class CamcalWorker(AsyncRequestWorker):
                     result = '求解失败' if final else '剔除'
                 else:
                     result = '通过'
-                publisher.publish('main', step.overlay, title=f"相机标定 第{session['shots']}张 {result}",
-                                  batch_id=f"camcal-{session['directory']}-{session['shots']}")
+                title = f"相机标定 第{session['shots']}张 {result}"
+                batch = f"camcal-{session['directory']}-{session['shots']}"
+                session['push_image'] = step.overlay
+                if step.kind in ('done', 'fail'):
+                    session['push_terminal'] = (step.kind, title, batch)
+                else:
+                    publisher.publish('main', step.overlay, title=title, batch_id=batch)
             write_live(ctx.events.directory, "camcal_latest", step.overlay)
             if archive:
                 archive._submit(step.overlay, [], 0, task_id, raw, capture_id=capture_id)
