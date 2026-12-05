@@ -85,12 +85,14 @@ class AutoSession:
         self.cone_config = station_ref_config(ctx.config)
         visual = view_settings()
         self.mm_per_px = {name: scale / 1000 for name, scale in station_scales_um_per_px(visual).items()}
+        align_cfg = ctx.config.tool_offset.get('align', {}) if isinstance(ctx.config.tool_offset, dict) else {}
         self.search = AutoSearch(
             self.cfg,
             None,
             self.mm_per_px,
             station_xy_half_mm=tc.station_xy_half_mm,
             station_z_max_mm=tc.station_z_max_mm,
+            align_clearance_mm=float(align_cfg.get('align_clearance_mm', 2.0)),
         )
         self.capture = None
         self.abort_requested = False

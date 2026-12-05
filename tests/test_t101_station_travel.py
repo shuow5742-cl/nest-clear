@@ -1,8 +1,9 @@
-"""T101 对刀站允许范围（起点 XY±3、Z≤0，不用主流程全局行程）回归测试。"""
+"""T101 对刀站使用独立行程范围的回归测试。"""
 
 from dataclasses import replace
 import math
 from pathlib import Path
+import re
 import threading
 import time
 
@@ -27,7 +28,7 @@ from nest_clear.flow.picking import calculate_pick_coords
 from nest_clear.guard import GuardError, station_travel
 from nest_clear.main import Application
 from nest_clear.plan.scan_path import guard_position
-from nest_clear.tooloffset.alignment import AlignConfig, ToolAlignmentSession
+from nest_clear.tooloffset.alignment import ToolAlignmentSession
 from nest_clear.tooloffset.commands import send
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.store import initialize_tools, load_baseline, load_tools, save_baseline, save_tools
@@ -45,31 +46,40 @@ STATION_ORIGIN = (-27.0, 200.0, -41.0)
 
 
 def test_station_travel_helper_and_config_defaults(tmp_path: Path) -> None:
-    cfg = load_config(ROOT / "config/nest_clear.yaml", require_tools=False)
-    assert cfg.tool_calibration.station_xy_half_mm == 3.0
-    assert cfg.tool_calibration.station_z_max_mm == 0.0
+    config_path = ROOT / "config/nest_clear.yaml"
+    cfg = load_config(config_path, require_tools=False)
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    half = raw["tool_calibration"]["station_xy_half_mm"]
+    z_max = raw["tool_calibration"].get("station_z_max_mm", 0.0)
+    assert cfg.tool_calibration.station_xy_half_mm == half
+    assert cfg.tool_calibration.station_z_max_mm == z_max
     assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
 
-    bounds = station_travel(STATION_ORIGIN)
-    assert bounds == ((-30.0, -24.0), (197.0, 203.0), (-math.inf, 0.0))
+    x, y, z = STATION_ORIGIN
+    bounds = station_travel(STATION_ORIGIN, xy_half=half, z_max=z_max)
+    assert bounds == ((x - half, x + half), (y - half, y + half), (-math.inf, z_max))
+    message = re.escape(_station_limit_message(half, z_max))
 
-    guard_position((-27.0, 200.0, -41.0), bounds, "测试")
-    guard_position((-30.0, 203.0, 0.0), bounds, "测试边界")
+    guard_position(STATION_ORIGIN, bounds, "测试")
+    guard_position((x - half, y + half, z_max), bounds, "测试边界")
 
-    with pytest.raises(GuardError, match=r"超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）：X=-30\.100"):
-        guard_position((-30.1, 200.0, -41.0), bounds, "测试 X 越界")
-    with pytest.raises(GuardError, match=r"超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）：Y=203\.200"):
-        guard_position((-27.0, 203.2, -41.0), bounds, "测试 Y 越界")
-    with pytest.raises(GuardError, match=r"超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）：Z=0\.100"):
-        guard_position((-27.0, 200.0, 0.1), bounds, "测试 Z 上限越界")
+    with pytest.raises(GuardError, match=rf"{message}：X="):
+        guard_position((x - half - 0.1, y, z), bounds, "测试 X 越界")
+    with pytest.raises(GuardError, match=rf"{message}：Y="):
+        guard_position((x, y + half + 0.2, z), bounds, "测试 Y 越界")
+    with pytest.raises(GuardError, match=rf"{message}：Z="):
+        guard_position((x, y, z_max + 0.1), bounds, "测试 Z 上限越界")
 
-    bad_cfg = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text(encoding="utf-8"))
-    bad_cfg["tool_calibration"]["directory"] = str(tmp_path)
-    bad_cfg["tool_calibration"]["station_xy_half_mm"] = 0.0
+    raw["tool_calibration"]["directory"] = str(tmp_path)
+    raw["tool_calibration"]["station_xy_half_mm"] = 0.0
     p_bad = tmp_path / "bad_station.yaml"
-    p_bad.write_text(yaml.safe_dump(bad_cfg), encoding="utf-8")
+    p_bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(GuardError, match="station_xy_half_mm"):
         load_config(p_bad, require_tools=False)
+
+
+def _station_limit_message(half, z_max):
+    return f"超出对刀站允许范围（起点 X0±{half:g}/Y0±{half:g}，Z≤{z_max:g}）"
 
 
 class StationFocusPlanes(FocusPlanes):
@@ -119,7 +129,6 @@ def _make_auto_loop(tmp_path: Path, monkeypatch, *, guard_mode: str = "required"
         max_rounds=3,
         ref_cone_guard=guard_mode,
     )
-    # 保持全局行程 ((80,180), (-10,150), (-15,0)) 与代码默认 station_xy_half_mm=3.0 / station_z_max_mm=0.0
     config = replace(
         raw,
         tool_calibration=replace(raw.tool_calibration, directory=str(init_dir), auto_baseline=automatic),
@@ -168,8 +177,10 @@ def Handshake_from_registers(registers, events):
 
 @pytest.mark.usefixtures('legacy_station_scales')
 def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_path: Path, monkeypatch) -> None:
-    """40905=3 在 (-27, 200, -41) 正常完成，超 X0±3 / Z>0 被拦截且不写寄存器，Z 向下仍受标定尖守卫拦截。"""
+    """40905=3 在 (-27, 200, -41) 完成并检查对刀站边界与标准尖间隙。"""
     request, registers, camera, batch, events, config, clock = _make_auto_loop(tmp_path, monkeypatch, guard_mode="required")
+    tc = config.tool_calibration
+    station_limit = _station_limit_message(tc.station_xy_half_mm, tc.station_z_max_mm)
     try:
         # 1) 正常在 (-27, 200, -41 + 1.0) 完成：Z 居中至 ~-41.0，远远超出全局 travel (80..180, -10..150, -15..0)
         camera.cone_rows = physical_cone_rows(950)
@@ -181,33 +192,41 @@ def test_auto_baseline_works_at_station_outside_global_travel_and_guards(tmp_pat
         assert math.dist(saved.p0, STATION_ORIGIN) < 0.20
         assert all(v.focus_percent >= 90.0 for v in saved.views)
 
-        # 2) Z 向下仍被标准尖守卫拦截（工具 2 尚未测雅可比走比例尺模式 0.65mm 门限，回 131 且不写目标寄存器）
+        # 2) T171: 标准尖保守间隙不足时先保持 XY 只抬 Z，连续抬升 2 次仍不足才回 131 且不写目标寄存器
         camera.cone_rows = physical_cone_rows(497)
-        assert request(110, (*STATION_ORIGIN[:2], STATION_ORIGIN[2] + 1.0)) == 131
+        low_pose = (*STATION_ORIGIN[:2], STATION_ORIGIN[2] + 1.0)
+        assert request(110, low_pose) == 110
+        lifted = registers.read_real32_block(40954, 3)
+        assert lifted[:2] == pytest.approx(STATION_ORIGIN[:2], abs=1e-4)
+        assert lifted[2] > low_pose[2]
+        assert request(110, low_pose) == 110
+        assert request(110, low_pose) == 131
         assert registers.writes == [40935, 40934, 40933]
+        assert "已尝试抬高 Z 仍不足" in events.status.data["auto_baseline"]["message"]
         assert "比例尺模式" in events.status.data["auto_baseline"]["message"]
 
-        # 3) Z > 0 起点被拦截回 131，且不写目标寄存器
-        camera.model = StationGuardPlanes((STATION_ORIGIN[0], STATION_ORIGIN[1], -0.1), 15)
+        # 3) Z 起点超上限时回 131，且不写目标寄存器
+        z_max = tc.station_z_max_mm
+        camera.model = StationGuardPlanes((*STATION_ORIGIN[:2], z_max - 0.1), 15)
         camera.cone_rows = physical_cone_rows(950)
-        assert request(100, (STATION_ORIGIN[0], STATION_ORIGIN[1], 0.5)) == 131
+        assert request(100, (*STATION_ORIGIN[:2], z_max + 0.5)) == 131
         assert registers.writes == [40935, 40934, 40933]
-        assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in events.status.data["auto_baseline"]["message"]
+        assert station_limit in events.status.data["auto_baseline"]["message"]
         assert "Z=" in events.status.data["auto_baseline"]["message"]
 
-        # 4) Z=-0.1 时 Z+0.2 探测目标 (+0.1 > 0) 被拦截回 131，且不写目标寄存器
-        assert request(100, (STATION_ORIGIN[0], STATION_ORIGIN[1], -0.1)) == 131
+        # 4) Z 探测目标超上限时回 131，且不写目标寄存器
+        assert request(100, (*STATION_ORIGIN[:2], z_max - 0.1)) == 131
         assert registers.writes == [40935, 40934, 40933]
-        assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in events.status.data["auto_baseline"]["message"]
+        assert station_limit in events.status.data["auto_baseline"]["message"]
 
-        # 5) 首轮忽略滞后样本，以稳定位置建立 X0。下一轮稳定在 X0±3 外时拦截。
+        # 5) 首轮忽略滞后样本，以稳定位置建立 X0。下一轮稳定在对刀站行程外时拦截。
         camera.model = StationGuardPlanes(STATION_ORIGIN, 15)
-        outside = (STATION_ORIGIN[0] - 3.1, *STATION_ORIGIN[1:])
+        outside = (STATION_ORIGIN[0] - tc.station_xy_half_mm - 0.1, *STATION_ORIGIN[1:])
         registers.actual_reads = [outside]
         assert request(100, STATION_ORIGIN) == 100
         assert request(100, outside) == 131
         assert registers.writes == [40935, 40934, 40933]
-        assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in events.status.data["auto_baseline"]["message"]
+        assert station_limit in events.status.data["auto_baseline"]["message"]
     finally:
         clock.shutdown()
 
@@ -355,7 +374,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
                     break
                 plc.set_actual_xyz(rep["calibration1_xyz"])
             assert got_99
-            assert "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in app.events.status.data["tooloffset"]["message"]
+            assert _station_limit_message(tc.station_xy_half_mm, tc.station_z_max_mm) in app.events.status.data["tooloffset"]["message"]
 
             # 3) 对刀站低间隙：第四步改为 P0+4 mm，继续到 111。
             tip_z_state["z"] = tip_z_contact
@@ -377,13 +396,18 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
             app.close()
             assert not errors
 
-    # 4) 单测直接校验 AlignmentSession(travel=None) 越过 X0±3 或 Z>0 拦截
-    align_sess = ToolAlignmentSession(1, (92.0, 30.0), None, AlignConfig())
+    # 4) 直接校验 AlignmentSession(travel=None) 拦截超出配置行程的位置。
+    align_sess = ToolAlignmentSession(
+        1, (92.0, 30.0), None, cfg.tool_offset["align"],
+        station_xy_half_mm=tc.station_xy_half_mm, station_z_max_mm=tc.station_z_max_mm,
+    )
+    station_limit = _station_limit_message(tc.station_xy_half_mm, tc.station_z_max_mm)
     assert align_sess.step(STATION_ORIGIN, {"front": (320.0, 200.0), "side": (320.0, 200.0)}, ref_uv)["status"] == "move"
-    out_x = align_sess.step((-23.8, 200.0, -41.0), {"front": (320.0, 200.0), "side": (320.0, 200.0)}, ref_uv)
-    assert out_x["status"] == "failed" and "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in out_x["reason"] and "X=" in out_x["reason"]
-    out_z = align_sess.step((-27.0, 200.0, 0.2), {"front": (320.0, 200.0), "side": (320.0, 200.0)}, ref_uv)
-    assert out_z["status"] == "failed" and "超出对刀站允许范围（起点 X0±3/Y0±3，Z≤0）" in out_z["reason"] and "Z=" in out_z["reason"]
+    x, y, z = STATION_ORIGIN
+    out_x = align_sess.step((x + tc.station_xy_half_mm + 0.2, y, z), {"front": (320.0, 200.0), "side": (320.0, 200.0)}, ref_uv)
+    assert out_x["status"] == "failed" and station_limit in out_x["reason"] and "X=" in out_x["reason"]
+    out_z = align_sess.step((x, y, tc.station_z_max_mm + 0.2), {"front": (320.0, 200.0), "side": (320.0, 200.0)}, ref_uv)
+    assert out_z["status"] == "failed" and station_limit in out_z["reason"] and "Z=" in out_z["reason"]
 
 
 @pytest.mark.usefixtures('legacy_station_scales')
@@ -394,7 +418,6 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     config = load_config(ROOT / "config/nest_clear.yaml")
     for settings in config.tool_calibration.detection.values():
         settings["method"] = "silhouette"
-    # 保持全局行程 ((80, 180), (-10, 150), (-15, 0)) 与默认 station_xy_half_mm=3.0 / station_z_max_mm=0.0
     config = replace(
         config,
         tool_calibration=replace(config.tool_calibration, enabled=True, directory=str(tmp_path), tip_tolerance_mm=0.03),
@@ -471,14 +494,14 @@ def test_tooltip_change_at_station_outside_global_travel_and_guards(tmp_path: Pa
     assert n_z4.start_status == Status.SUCCESS
     assert bb_z.read("reply_coordinates")["calibration1_xyz"] == pytest.approx((-27, 200, -.3))
 
-    # 3) 超过起点 XY±3 的修正自动拆步
+    # 3) 超过单步上限的修正自动拆步
     bb_p = Board(
         task_id=3,
         request_func=100,
         plc_tool_id=2,
         actual=STATION_ORIGIN,
         tooltip_session={"tool": 1, "iterations": 0, "offset": False, "ended": False, "station_origin": STATION_ORIGIN, "rounds": [], "task_ids": [3], "images": []},
-        tooltip_result=type("Res", (), {"delta_xyz": np.array([3.2, 0.0, 0.0])})(),
+        tooltip_result=type("Res", (), {"delta_xyz": np.array([config.tool_calibration.station_xy_half_mm + 0.2, 0.0, 0.0])})(),
         tooltip_focus={"front": {"focused": True, "edge_width_px": 2.0, "max_edge_width_px": 10.0}, "side": {"focused": True, "edge_width_px": 2.0, "max_edge_width_px": 10.0}},
         tooltip_points={"front": (320.0, 240.0), "side": (320.0, 240.0)},
         tooltip_ref_points={"front": (320.0, 400.0), "side": (320.0, 400.0)},
