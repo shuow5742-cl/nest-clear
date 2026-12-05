@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,7 +12,8 @@ import os
 import json
 import logging
 import math
-from threading import Condition, Thread, current_thread
+import socket
+from threading import Condition, Event, Thread, current_thread
 import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -30,6 +32,9 @@ _MAX_PIXELS = 16_000_000
 _MAX_BODY = 20 * 1024 * 1024
 _LOG_INTERVAL_S = 30.0
 _FAILURES_BEFORE_BACKOFF = 2
+_FINAL_CAPACITY = 8
+_FINAL_RETRIES = 2
+_FINAL_RETRY_INITIAL_S = 0.25
 
 
 @dataclass(frozen=True)
@@ -42,21 +47,23 @@ class PushStats:
 @dataclass(frozen=True, slots=True)
 class _Frame:
     camera: str
-    image: np.ndarray
+    image: np.ndarray | Callable[[], np.ndarray]
     title: str
     batch_id: str | None
     position: str | None
     timestamp: float
+    final: bool
 
 
 class _PendingFrames:
-    """原子替换最旧帧。条件锁只保护队列和计数，等待只发生在消费端。"""
+    """分别保留最新普通帧与结论帧，消费端按剩余帧的入队顺序发送。"""
 
     def __init__(self, capacity: int) -> None:
         self.frames: deque[_Frame] = deque()
         self.capacity = capacity
         self.ready = Condition()
         self.closed = False
+        self.aborted = Event()
         self.paused_until = 0.0
         self.dropped = 0
         self.invalid_camera = 0
@@ -64,11 +71,15 @@ class _PendingFrames:
     def put_nowait(self, frame: _Frame) -> None:
         evicted = None
         with self.ready:
-            if self.closed or (self.paused_until and time.monotonic() < self.paused_until):
+            if self.closed or (not frame.final and time.monotonic() < self.paused_until):
                 self.dropped += 1
                 return
-            if len(self.frames) == self.capacity:
-                evicted = self.frames.popleft()
+            capacity = _FINAL_CAPACITY if frame.final else self.capacity
+            matching = [index for index, pending in enumerate(self.frames) if pending.final == frame.final]
+            if len(matching) == capacity:
+                index = matching[0]
+                evicted = self.frames[index]
+                del self.frames[index]
                 self.dropped += 1
             self.frames.append(frame)
             self.ready.notify()
@@ -85,15 +96,18 @@ class _PendingFrames:
             self.ready.wait_for(lambda: self.frames or self.closed, timeout=0.25)
             return self.frames.popleft() if self.frames else None
 
-    def stop_pending(self, *, pause_until: float | None = None) -> None:
+    def discard_pending(self, *, drain: bool = False, pause_until: float | None = None) -> None:
         with self.ready:
             if pause_until is None:
                 self.closed = True
+                if not drain:
+                    self.aborted.set()
             else:
                 self.paused_until = pause_until
             pending = self.frames
-            self.frames = deque()
-            self.dropped += len(pending)
+            keep_finals = not self.aborted.is_set()
+            self.frames = deque(frame for frame in pending if keep_finals and frame.final)
+            self.dropped += len(pending) - len(self.frames)
             self.ready.notify()
         del pending
 
@@ -131,6 +145,14 @@ class ImagePublisher:
                 # 自测时不得把测试图推到现场电气上位机（12-04 现场上位机出现自测图）。
                 logger.warning("关键帧推送已停用：%s=1，只允许本机地址，拒绝 %s", LOOPBACK_ONLY_ENV, config.url)
                 return
+            self._source_address = (config.source_ip, 0) if config.source_ip else None
+            if self._source_address is not None:
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(self._source_address)
+                except OSError as exc:
+                    logger.warning("本机不是设备工控机，关键帧推送停用（%s：%s）", config.source_ip, exc)
+                    return
             self._thread = Thread(target=self._run, name="image-push", daemon=True)
             self._thread.start()
 
@@ -147,12 +169,12 @@ class ImagePublisher:
     def pending_count(self) -> int:
         return self._pending.qsize()
 
-    def publish(self, camera: str, image_bgr: np.ndarray, *, title: str,
-                batch_id: str | None = None, position: str | None = None) -> None:
+    def publish(self, camera: str, image_bgr: np.ndarray | Callable[[], np.ndarray], *, title: str,
+                batch_id: str | None = None, position: str | None = None, final: bool = False) -> None:
         """尝试立即入队。传入已绘制完成的图，调用方此后不得修改该数组。
 
         双路上图由调用方给同一轮 cam1/cam2 传相同的 batch_id。
-        图像按引用入队，缩放、JPEG 编码、网络和日志都在发送线程处理。
+        图像或渲染函数按引用入队，渲染、缩放、JPEG 编码、网络和日志都在发送线程处理。
         """
         if not self.enabled:
             return
@@ -160,16 +182,20 @@ class ImagePublisher:
             if type(camera) is not str or camera not in _CAMERAS:
                 self._pending.discard(invalid_camera=True)
                 return
-            self._pending.put_nowait(_Frame(camera, image_bgr, title, batch_id, position, time.time()))
+            self._pending.put_nowait(_Frame(camera, image_bgr, title, batch_id, position, time.time(), final))
         except Exception:
             self._pending.discard()
 
-    def close(self, timeout: float = 1.0) -> None:
-        """丢弃待发送帧，至多等待 timeout 秒让在途请求结束。"""
-        if self._thread is not None:
-            self._pending.stop_pending()
-            if self._thread is not current_thread():
-                self._thread.join(timeout=timeout)
+    def close(self, timeout: float | None = None) -> None:
+        """正常关闭时只排空结论帧，timeout=0 立即撤销所有待发帧。"""
+        if self._thread is None or self._pending.aborted.is_set():
+            return
+        wait = self._config.drain_timeout_s if timeout is None else timeout
+        self._pending.discard_pending(drain=wait > 0)
+        if wait > 0 and self._thread is not current_thread():
+            self._thread.join(timeout=wait)
+            if self._thread.is_alive():
+                self._pending.discard_pending()
 
     def _log(self, key, level, message, *args) -> bool:
         now = time.monotonic()
@@ -182,7 +208,7 @@ class ImagePublisher:
     def _run(self) -> None:
         failures = 0
         reported_drops = reported_invalid = 0
-        while not self._pending.closed:
+        while not self._pending.aborted.is_set():
             frame = self._pending.get()
             dropped, invalid = self._pending.dropped, self._pending.invalid_camera
             if invalid > reported_invalid and self._log(
@@ -194,13 +220,15 @@ class ImagePublisher:
             ):
                 reported_drops = dropped - invalid
             if frame is None:
+                if self._pending.closed and not self._pending.qsize():
+                    break
                 continue
             try:
                 self._send(frame)
             except Exception as exc:
                 failures += 1
                 if failures >= _FAILURES_BEFORE_BACKOFF:
-                    self._pending.stop_pending(pause_until=time.monotonic() + self._config.backoff_s)
+                    self._pending.discard_pending(pause_until=time.monotonic() + self._config.backoff_s)
                 self._failed += 1
                 key = exc.status if isinstance(exc, _UploadError) else type(exc)
                 self._log(key, logging.WARNING, "关键帧发送失败（连续 %d 次）：%s", failures, exc)
@@ -214,7 +242,7 @@ class ImagePublisher:
                 del frame
 
     def _send(self, frame: _Frame) -> None:
-        image = frame.image
+        image = frame.image() if callable(frame.image) else frame.image
         height, width = image.shape[:2]
         scale = min(1.0, self._config.max_width / width, math.sqrt(_MAX_PIXELS / (width * height)))
         if scale < 1:
@@ -244,23 +272,31 @@ class ImagePublisher:
             raise ValueError("关键帧上传请求超过 20 MiB")
         headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(size)}
 
-        for attempt in range(self._config.retry + 1):
+        retries = _FINAL_RETRIES if frame.final else 0
+        for attempt in range(retries + 1):
+            if self._pending.aborted.is_set():
+                raise OSError("关键帧发送已停止")
             try:
                 self._post(body, headers)
                 return
             except (OSError, HTTPException, _UploadError) as exc:
-                if (attempt >= self._config.retry or self._pending.closed
-                        or isinstance(exc, _UploadError) and exc.status < 500):
+                if (attempt >= retries
+                        or isinstance(exc, _UploadError) and 400 <= exc.status < 500
+                        and exc.status not in (408, 429)):
                     raise
                 key = exc.status if isinstance(exc, _UploadError) else type(exc)
                 self._log(key, logging.WARNING, "关键帧上传失败，将重试：%s", exc)
+                delay = min(self._config.backoff_s, _FINAL_RETRY_INITIAL_S * 2**attempt)
+                if self._pending.aborted.wait(delay):
+                    raise
 
     def _post(self, body, headers) -> None:
         endpoint = self._endpoint
         path = endpoint.path or "/"
         if endpoint.query:
             path += "?" + endpoint.query
-        conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=self._config.connect_timeout_s)
+        conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=self._config.connect_timeout_s,
+                              source_address=self._source_address)
         try:
             conn.connect()
             conn.sock.settimeout(self._config.upload_timeout_s)

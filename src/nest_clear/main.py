@@ -450,7 +450,6 @@ class Application:
     def close(self) -> None:
         """释放时钟、相机和 PLC；当前流程没有设备动作收尾树。"""
         publisher = getattr(self, "publisher", NOOP_PUBLISHER)
-        publisher.close(timeout=0)
         main_preview = getattr(self, 'main_preview', None)
         if main_preview is not None:
             try:
@@ -497,9 +496,16 @@ class Application:
             self.events.emit("error", operation="clear_algorithm_ready", reason=str(exc))
         self.io.close()
         self.summary.finish("interrupted", self.events.clock().isoformat(), self.events.monotonic())
+        publisher.close()
+        if publisher is not NOOP_PUBLISHER:
+            stats = publisher.stats
+            logger.info("关键帧推送统计：成功 %d，失败 %d，丢弃 %d", stats.sent, stats.failed, stats.dropped)
         self.archive.close()
         self.events.emit("process_stop")
-        publisher.close()
+
+
+class _FastStop(KeyboardInterrupt):
+    """父程序因急停、重新初始化或故障要求立即停止推送。"""
 
 
 def run(
@@ -515,15 +521,22 @@ def run(
     clear_stale_tray(config.record_directory)
     clear_stale_session(config.record_directory)
     app = Application(config, config_path, events=events)
-    if gate is None and (supervised or supervisor_state_file(config.record_directory).exists()):
-        gate = SupervisorGate(config.record_directory, mark=app.mark)
     try:
+        if gate is None and (supervised or supervisor_state_file(config.record_directory).exists()):
+            gate = SupervisorGate(config.record_directory, mark=app.mark)
         while True:
             app.step(gate)
             time.sleep(0.02)
+    except BaseException as exc:
+        if isinstance(exc, _FastStop) or not isinstance(exc, KeyboardInterrupt):
+            getattr(app, "publisher", NOOP_PUBLISHER).close(timeout=0)
+        raise
     finally:
         try:
             app.close()
+        except BaseException:
+            getattr(app, "publisher", NOOP_PUBLISHER).close(timeout=0)
+            raise
         finally:
             end_tray(config.record_directory)
             end_session(config.record_directory)
@@ -542,6 +555,7 @@ def main() -> None:
     logging.getLogger().addHandler(logging.StreamHandler())
     logging.getLogger().setLevel(logging.INFO)
     signal.signal(signal.SIGTERM, lambda signum, frame: (_ for _ in ()).throw(KeyboardInterrupt()))
+    signal.signal(signal.SIGUSR1, lambda signum, frame: (_ for _ in ()).throw(_FastStop()))
     try:
         config = load_config(args.config)
         root_logger = logging.getLogger()

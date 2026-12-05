@@ -136,6 +136,8 @@ class ImagePushConfig:
 
     enabled: bool = False
     url: str = "http://192.168.10.50:8088/upload"
+    source_ip: str = "192.168.10.101"
+    drain_timeout_s: float = 3.0
     connect_timeout_s: float = 1.0
     upload_timeout_s: float = 3.0
     retry: int = 0
@@ -381,7 +383,15 @@ def _image_push(value: Any) -> ImagePushConfig:
         parse_image_push_url(options["url"])
     except ValueError as exc:
         _fail("image_push.url", str(exc))
-    for key in ("connect_timeout_s", "upload_timeout_s", "backoff_s"):
+    source_ip = options["source_ip"]
+    try:
+        if not isinstance(source_ip, str):
+            raise ValueError
+        if source_ip:
+            ipaddress.IPv4Address(source_ip)
+    except ValueError:
+        _fail("image_push.source_ip", "应为 IPv4 地址或空字符串")
+    for key in ("connect_timeout_s", "upload_timeout_s", "backoff_s", "drain_timeout_s"):
         options[key] = _number(options[key], f"image_push.{key}", positive=True)
     for key, minimum in (("retry", 0), ("queue_size", 1), ("max_width", 1), ("jpeg_quality", 0)):
         if type(options[key]) is not int or options[key] < minimum:
