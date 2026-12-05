@@ -565,9 +565,31 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
         thread = threading.Thread(target=loop)
         thread.start()
         try:
+            def assert_latched_and_clear(expected_code: int, *, verify_reject: bool = False) -> None:
+                bb = app.handle.batch.blackboard
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and (
+                    not bb.read("fault_latched") or app.events.request_pending
+                ):
+                    time.sleep(0.002)
+                assert bb.read("fault_latched") is True
+                assert bb.read("fault_code") == expected_code
+                if verify_reject:
+                    r_latched = plc.wait_reply(plc.request(90, tool_id=1), 5)
+                    assert r_latched["func_code"] == 999
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and app.events.request_pending:
+                        time.sleep(0.002)
+                    time.sleep(0.01)
+                # 模拟 PLC 初始化清除故障锁存（同 test_camera_calibration_flow.py 写法）
+                bb.write("fault_latched", False, "test")
+                bb.write("fault_code", None, "test")
+                bb.write("fault_reason", None, "test")
+
             # 1) 会话外收到 100 且 40905=1 -> 回 999 并写 40935=1
             r_oos = plc.wait_reply(plc.request(100, tool_id=1), 5)
             assert (r_oos["func_code"], r_oos["pc_tool_id"]) == (999, 1)
+            assert_latched_and_clear(999, verify_reject=True)
 
             def run_full_tool_offset(tool: int, p0_xy: tuple[float, float], p0_z: float = -6.8):
                 state["active_tool"] = tool
@@ -669,6 +691,7 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             plc.set_actual_xyz((p_f[0] + 0.5, p_f[1], p_f[2]))
             rep_bad130 = plc.wait_reply(plc.request(130, tool_id=1), 8)
             assert (rep_bad130["func_code"], rep_bad130["pc_tool_id"]) == (99, 1)
+            assert_latched_and_clear(99)
 
             # 6) 40905=1 低间隙：第四步改抬 Z 至 P0+4 mm，仍能对准。
             plc.set_actual_xyz((162.0, 70.0, 122.0))
@@ -712,11 +735,13 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
             rep_col2 = plc.wait_reply(plc.request(100, tool_id=2), 8)
             assert (rep_col2["func_code"], rep_col2["pc_tool_id"]) == (131, 2)
             assert "已尝试抬高 Z 仍不足" in app.events.status.data["tooltip"]["message"]
+            assert_latched_and_clear(131)
 
             state["tooltip_tip_offset"] = [0.0, 0.0, 0.0]
             state["hide_cone"] = True
             rep_miss2 = plc.wait_reply(plc.request(100, tool_id=2), 8)
             assert (rep_miss2["func_code"], rep_miss2["pc_tool_id"]) == (131, 2)
+            assert_latched_and_clear(131)
         finally:
             stop.set()
             thread.join(3)
