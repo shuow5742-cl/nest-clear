@@ -227,7 +227,7 @@ class ToolOffset(DeviceSampling):
         fields.update(extra)
         self.ctx.events.emit('tooloffset_state', **fields)
 
-    def set_reply(self, code, coords=None, reason=None, *, code_id='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
+    def set_reply(self, code, coords=None, reason=None, *, code_id='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。', failure=False):
         """设置应答功能码与数据区；40935 由统一应答出口自动写入。"""
         bb = self._blackboard
         s = bb.read('tooloffset_session', None)
@@ -239,6 +239,7 @@ class ToolOffset(DeviceSampling):
                 'reason': reason,
             })
         bb.write('reply_func', code, self.name)
+        bb.write('reply_failure', bool(failure), self.name)
         bb.write('reply_coordinates', coords or {}, self.name)
         bb.write('reply_tool', None, self.name)
         if reason:
@@ -270,11 +271,11 @@ class ToolOffset(DeviceSampling):
         )
         return Status.RUNNING
 
-    def _finish_fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。', reply_code=99):
+    def _finish_fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。', reply_code=99, failure=True):
         s = self._blackboard.read('tooloffset_session', None)
         self._publish_cone_failure(s, reason)
         diag_fields = _failure_fields(reason, code=code, where=where, hint=hint)
-        status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint)
+        status = self.set_reply(reply_code, reason=reason, code_id=code, where=where, hint=hint, failure=failure)
         self.publish('failed', reason, **diag_fields)
         finish(self.ctx, self._blackboard, 'failed', reason)
         if s and s.get('cone_depth_mode'):
@@ -354,13 +355,13 @@ class ToolOffset(DeviceSampling):
         elif s and s.get('phase') == 'triangulate':
             self._push_triangulation_card(s, failure=full_reason)
 
-    def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。'):
-        """新协议业务失败统一恢复曝光、结束会话、发布失败诊断并回 99。"""
+    def fail(self, reason, *, code='TOOLOFFSET-FAILED', where='工具偏移标定', hint='检查标定尖、相机视野与 PLC 坐标。', failure=True):
+        """新协议业务失败统一恢复曝光、结束会话、发布失败诊断并回 99；忙碌应答传 failure=False 不锁存。"""
         if self.restore_stage is None:
-            restoring = self._begin_restore('fail_99', (reason, code, where, hint))
+            restoring = self._begin_restore('fail_99', (reason, code, where, hint, failure))
             if restoring is not None:
                 return restoring
-        return self._finish_fail(reason, code=code, where=where, hint=hint)
+        return self._finish_fail(reason, code=code, where=where, hint=hint, failure=failure)
 
     def on_start(self):
         """校验会话与请求顺序，准备稳定采样或 130 核对。"""
@@ -380,7 +381,8 @@ class ToolOffset(DeviceSampling):
                 if mode != Mode.IDLE:
                     return self.fail(f'当前模式 {mode.value} 无法开始工具偏移标定',
                                      code='TOOLOFFSET-BUSY', where='90 会话启动',
-                                     hint='请先结束当前流程，再从 90 发起标定。')
+                                     hint='请先结束当前流程，再从 90 发起标定。',
+                                     failure=False)
                 now = ctx.events.clock()
                 cone_depth = start_cone_depth_session(ctx.config.record_directory)
                 ctx.events.emit('cone_depth_mode_session', enabled=cone_depth, task_id=task_id)
@@ -570,7 +572,7 @@ class ToolOffset(DeviceSampling):
         bb, ctx = self._blackboard, self.ctx
         s = bb.read('tooloffset_session', None)
         if s is None:
-            return self.set_reply(99, reason='工具偏移会话已结束')
+            return self.set_reply(99, reason='工具偏移会话已结束', failure=True)
         try:
             if self.restore_stage == 'restoring':
                 status = self.tick_call()
@@ -595,18 +597,19 @@ class ToolOffset(DeviceSampling):
                             where='90 结束恢复曝光',
                             hint='请重启主程序与父程序，避免后续流程采图曝光异常。',
                         )
-                    reason, code, where, hint = exit_payload
+                    reason, code, where, hint, is_fail = exit_payload
                     return self._finish_fail(
                         f'{reason}；主相机曝光恢复失败，请重启程序（{err}）',
                         code=code,
                         where=where,
                         hint=f'{hint} 主相机曝光恢复失败，请重启程序。'.strip(),
+                        failure=True,
                     )
                 s['exposure_restored'] = True
                 if exit_kind == 'done_91':
                     return self._finish_triangulation_91()
-                reason, code, where, hint = exit_payload
-                return self._finish_fail(reason, code=code, where=where, hint=hint)
+                reason, code, where, hint, is_fail = exit_payload
+                return self._finish_fail(reason, code=code, where=where, hint=hint, failure=is_fail)
 
             cmd = reader(ctx).poll({'tooloffset_abort', 'abort'})
             if cmd:

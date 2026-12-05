@@ -411,9 +411,11 @@ class _Harness:
         self.clock.shutdown()
 
 
-def _assert_latched_blocks_all(h: _Harness) -> None:
-    """验证锁存后发任何功能码都回 999 且原因含“需 PLC 重新初始化”，并记录事件。"""
+def _assert_latched_blocks_all(h: _Harness, expected_code: int | None = None) -> None:
+    """验证锁存后发任何功能码都回 999，原因含原始失败码与“需 PLC 重新初始化”，并记录事件。"""
     assert h.bb.read("fault_latched") is True
+    if expected_code is not None:
+        assert h.bb.read("fault_code") == expected_code
     for func, kw in (
         (1, {}),
         (100, {"tool_id": 2}),
@@ -423,9 +425,12 @@ def _assert_latched_blocks_all(h: _Harness) -> None:
     ):
         reply = h.send(func, **kw)
         assert reply["func"] == 999, f"锁存状态下功能码 {func} 应回 999，实际 {reply['func']}"
-        assert "需 PLC 重新初始化" in (reply["diagnostic"] or {}).get("what", "")
+        what = (reply["diagnostic"] or {}).get("what", "")
+        assert "需 PLC 重新初始化" in what
+        if expected_code is not None:
+            assert f"应答 {expected_code}" in what
     events = h.read_events()
-    assert any(e["event"] == "fault_latched" for e in events)
+    assert any(e["event"] == "fault_latched" and (expected_code is None or e.get("reply_func") == expected_code) for e in events)
     rejected = [e for e in events if e["event"] == "fault_latch_rejected"]
     assert len(rejected) >= 5
 
@@ -547,32 +552,64 @@ def test_picking_reply_10_allows_tooltip_change_and_resume(tmp_path, monkeypatch
 
 
 # ===========================================================================
-# 4. 标定流程正常结束与非 999 业务失败（82/99/131/152）及界面中止不锁存
+# 4. 业务失败码（82/99失败/131/152）一律锁存；99 忙碌、131 手动基准忙碌、界面中止不锁存
 # ===========================================================================
 
-def test_camcal_82_and_tooltip_131_and_busy_99_and_ui_abort_do_not_latch(tmp_path, monkeypatch):
-    # 相机标定业务失败回 82（非 999）-> 回空闲，不锁存，可直接发 1
+def test_business_failure_codes_82_99_131_152_all_latch_and_recover_after_plc_init(tmp_path, monkeypatch):
+    # (a) 相机标定失败 82 -> 锁存（原因含原始失败码 82）-> 模拟初始化恢复
     h = _Harness(tmp_path / "camcal_82", monkeypatch, camcal_outcome="fail")
     try:
         assert h.send(80, pose=(0.0, 0.0, 0.0))["func"] == 82
         assert h.bb.read("mode") == Mode.IDLE
-        assert h.bb.read("fault_latched") is False
+        _assert_latched_blocks_all(h, expected_code=82)
+        h.simulate_plc_init()
         assert h.send(1)["func"] == 1
     finally:
         h.close()
 
-    # 换针对刀业务失败回 131（非 999）-> 回空闲，不锁存，可直接发 1
+    # (b) 工具偏移标定失败 99 -> 锁存（原因含原始失败码 99）-> 模拟初始化恢复
+    h = _Harness(tmp_path / "tooloffset_99_fail", monkeypatch)
+    try:
+        h.camera.fail = True
+        assert h.send(90, tool_id=1, pose=(0.0, 0.0, 0.0))["func"] == 99
+        assert h.bb.read("mode") == Mode.IDLE
+        h.camera.fail = False
+        _assert_latched_blocks_all(h, expected_code=99)
+        h.simulate_plc_init()
+        assert h.send(1)["func"] == 1
+    finally:
+        h.close()
+
+    # (c) 换针对刀失败 131 -> 锁存（原因含原始失败码 131）-> 模拟初始化恢复
     h = _Harness(tmp_path / "tooltip_131", monkeypatch, tip_missing=True)
     try:
         assert h.send(100, tool_id=2, pose=(0.0, 0.0, 0.0))["func"] == 131
         assert h.bb.read("mode") == Mode.IDLE
-        assert h.bb.read("fault_latched") is False
+        _assert_latched_blocks_all(h, expected_code=131)
+        h.tip_missing = False
+        h.simulate_plc_init()
         assert h.send(1)["func"] == 1
     finally:
         h.close()
 
-    # 手动 BASELINE 中发 90 回 99（忙碌应答，不锁存），界面结束 BASELINE 后可直接发 1
-    h = _Harness(tmp_path / "busy_99", monkeypatch)
+    # (d) 挑取精度标定失败 152 -> 锁存（原因含原始失败码 152）-> 模拟初始化恢复
+    h = _Harness(tmp_path / "pickacc_152", monkeypatch)
+    try:
+        assert h.send(150, pickacc_tool_id=1)["func"] == 150
+        h.camera.fail = True
+        assert h.send(155, pickacc_tool_id=1, pose=(0.0, 0.0, 0.0))["func"] == 152
+        assert h.bb.read("mode") == Mode.IDLE
+        h.camera.fail = False
+        _assert_latched_blocks_all(h, expected_code=152)
+        h.simulate_plc_init()
+        assert h.send(1)["func"] == 1
+    finally:
+        h.close()
+
+
+def test_busy_99_and_busy_131_and_ui_abort_do_not_latch(tmp_path, monkeypatch):
+    # 手动 BASELINE 中发 90 回 99（忙碌）、发 100(40905=3) 回 131（手动基准忙碌）均不锁存；界面结束后可直接发 1
+    h = _Harness(tmp_path / "busy_no_latch", monkeypatch)
     try:
         h.bb.write("mode", Mode.BASELINE, "test")
         fake_baseline = SimpleNamespace(closed=False)
@@ -580,7 +617,10 @@ def test_camcal_82_and_tooltip_131_and_busy_99_and_ui_abort_do_not_latch(tmp_pat
         assert h.send(90, tool_id=1)["func"] == 99
         assert h.bb.read("mode") == Mode.BASELINE
         assert h.bb.read("fault_latched") is False
-        # 界面主动结束 BASELINE（非 PLC 请求）-> 不触发锁存
+        assert h.send(100, tool_id=3)["func"] == 131
+        assert h.bb.read("mode") == Mode.BASELINE
+        assert h.bb.read("fault_latched") is False
+        # 界面主动结束 BASELINE（非 PLC 请求）-> 不触发锁存，可直接开新盘
         fake_baseline.closed = True
         assert h.send(1)["func"] == 1
         assert h.bb.read("mode") == Mode.PICKING

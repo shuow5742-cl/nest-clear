@@ -196,8 +196,13 @@ def test_limit_and_picking(rig):
     seed_chain(Path(rig.cfg.tool_calibration.directory), rig.path, rig.cfg.tools)
     FakeSession.target = (26., 0., 0.)
     assert rig.request(1, 80)[0] == 82
-    assert rig.request(2, 1)[0] == 1
-    assert rig.request(3, 80)[0] == 999
+    # T179b：82 相机标定失败触发故障锁存，须 PLC 重新初始化
+    assert rig.batch.blackboard.read('fault_latched') is True
+    assert rig.request(2, 1)[0] == 999
+    # 模拟初始化后可正常挑毛，挑毛中发 80 被拒回 999 并保持挑毛状态
+    rig.batch.blackboard.write('fault_latched', False, 'test')
+    assert rig.request(3, 1)[0] == 1
+    assert rig.request(4, 80)[0] == 999
     assert rig.batch.blackboard.read('mode') == Mode.PICKING
 
 
@@ -295,9 +300,13 @@ def test_reply_diagnostics_protocol_arrival_camera_and_82(rig):
     FakeSession.outcome='fail'
     assert rig.request(1,80)[0]==82
     glare=reply_row(rig,1); assert_diagnostic(glare,82); assert glare['reason_code']=='CAMCAL-GLARE' and '亮斑' in glare['what']
+    assert rig.batch.blackboard.read('fault_latched') is True
+    # 模拟初始化清除锁存后继续验证采图失败 82、到位超差 999 及锁存拒绝
+    rig.batch.blackboard.write('fault_latched', False, 'test')
     FakeSession.outcome='done'; rig.camera.fail=True
     assert rig.request(2,80)[0]==82
     capture=reply_row(rig,2); assert_diagnostic(capture,82); assert '采图失败' in capture['what']
+    rig.batch.blackboard.write('fault_latched', False, 'test')
     rig.camera.fail=False
     assert rig.request(3, 80)[0]==80
     assert rig.request(4, 80)[0]==999
@@ -310,6 +319,9 @@ def test_reply_diagnostic_internal_and_tooltip(rig,monkeypatch):
     monkeypatch.setattr(FakeSession,'add',broken)
     assert rig.request(1,80)[0]==82
     row=reply_row(rig,1); assert_diagnostic(row,82); assert '模拟内部异常' in row['what']
+    assert rig.batch.blackboard.read('fault_latched') is True
+    # 模拟初始化后验证对刀缺少基准的 999 诊断
+    rig.batch.blackboard.write('fault_latched', False, 'test')
     assert rig.request(2,100)[0]==999
     row=reply_row(rig,2); assert_diagnostic(row,999)
     assert '需重做对刀基准' in row['what']

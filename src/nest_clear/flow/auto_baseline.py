@@ -266,7 +266,7 @@ class AutoBaseline(DeviceSampling):
         self.ctx = ctx
         self.call = None
 
-    def reply(self, code, target=None):
+    def reply(self, code, target=None, *, failure=False):
         bb = self._blackboard
         if target is not None:
             self.session.search.check_target(target)
@@ -278,6 +278,7 @@ class AutoBaseline(DeviceSampling):
             except OSError:
                 logger.exception('记录准备阶段计时失败，继续应答 PLC')
         bb.write('reply_func', code, self.name)
+        bb.write('reply_failure', bool(failure), self.name)
         bb.write('reply_coordinates', {f'calibration{self.session.tool}_xyz': target} if target is not None else {}, self.name)
         bb.write('reply_tool', self.session.tool, self.name)
         return Status.SUCCESS
@@ -320,7 +321,7 @@ class AutoBaseline(DeviceSampling):
             code = 999
         if not preserve:
             self.finish()
-        return self.reply(code)
+        return self.reply(code, failure=not blocked_manual)
 
     def on_start(self):
         bb = self._blackboard
