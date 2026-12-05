@@ -42,6 +42,8 @@ def _wait_until(predicate, timeout=3):
 
 @contextmanager
 def _publisher(**options):
+    # 自测只允许本机地址（conftest 设置 NEST_CLEAR_IMAGE_PUSH_LOOPBACK_ONLY=1）；未指定时用本机占位地址，_send 由用例替换。
+    options.setdefault("url", "http://127.0.0.1:9/upload")
     publisher = push.ImagePublisher(replace(ImagePushConfig(enabled=True), **options))
     try:
         yield publisher
@@ -502,3 +504,13 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
     assert order[0][4] == ("盘test 菲林 粗拍 第2拍" if film else "盘test 复检")
     assert np.array_equal(coarse[1], coarse[2]) and np.array_equal(fine[1], fine[2])
     assert np.all(image == 160)
+
+
+def test_selftest_refuses_non_loopback_push(monkeypatch):
+    """自测环境下推送地址不是本机时必须停用，防止测试图推到现场电气上位机。"""
+    monkeypatch.setenv(push.LOOPBACK_ONLY_ENV, "1")
+    publisher = push.ImagePublisher(ImagePushConfig(enabled=True, url="http://192.168.10.99:8088/upload"))
+    try:
+        assert not publisher.enabled
+    finally:
+        publisher.close()

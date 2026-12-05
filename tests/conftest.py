@@ -1,4 +1,5 @@
 """Keep default configuration calibration paths private to each test."""
+import os
 from pathlib import Path
 import shutil
 
@@ -7,6 +8,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / 'config/calibration/examples'
+
+# 自测进程（含子进程）关键帧推送只允许本机地址，绝不推到现场电气上位机。
+os.environ['NEST_CLEAR_IMAGE_PUSH_LOOPBACK_ONLY'] = '1'
 
 
 @pytest.fixture

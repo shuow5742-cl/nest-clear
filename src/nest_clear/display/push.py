@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from http.client import HTTPConnection, HTTPException
+import os
 import json
 import logging
 import math
@@ -107,6 +108,10 @@ class _UploadError(Exception):
         self.status = status
 
 
+LOOPBACK_ONLY_ENV = "NEST_CLEAR_IMAGE_PUSH_LOOPBACK_ONLY"
+LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+
+
 class ImagePublisher:
     """顺序上传关键帧，队列满时保留最新画面。"""
 
@@ -121,6 +126,10 @@ class ImagePublisher:
                 self._endpoint = parse_image_push_url(config.url)
             except ValueError as exc:
                 logger.warning("关键帧推送已停用：%s", exc)
+                return
+            if os.environ.get(LOOPBACK_ONLY_ENV) == "1" and self._endpoint.hostname not in LOOPBACK_HOSTS:
+                # 自测时不得把测试图推到现场电气上位机（12-04 现场上位机出现自测图）。
+                logger.warning("关键帧推送已停用：%s=1，只允许本机地址，拒绝 %s", LOOPBACK_ONLY_ENV, config.url)
                 return
             self._thread = Thread(target=self._run, name="image-push", daemon=True)
             self._thread.start()
