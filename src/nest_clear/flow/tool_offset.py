@@ -1612,7 +1612,7 @@ class ToolOffset(DeviceSampling):
         sharp_txt = f"清晰度 正={f_val:.1f}/侧={s_val:.1f}" if (f_val is not None and s_val is not None) else '清晰度测量中'
         if lift_info is not None:
             msg = (
-                f"工具 {tool} {lift_info['reason']}（Z {self.actual[2]:.3f}→{target[2]:.3f} mm，"
+                f"工具 {tool} {stage_label}{lift_info['reason']}（Z {self.actual[2]:.3f}→{target[2]:.3f} mm，"
                 f"预测间隙 {lift_info['predicted_gap_before_lift_mm']:.3f}→{lift_info['predicted_gap_mm']:.3f} mm）"
             )
         else:

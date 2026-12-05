@@ -46,7 +46,6 @@ class ToolPrefocusSearch(AutoSearch):
             fallback_ratio=float(focus_ratio),
             focus_max_px=float(skip_edge_px),
         )
-        self.align_clearance_mm = float(align_clearance_mm)
         self.focus_ratio = float(focus_ratio)
         self.skip_edge_px = float(skip_edge_px)
         self.initial_focus_ok: bool | None = None
@@ -54,8 +53,6 @@ class ToolPrefocusSearch(AutoSearch):
         self.z_centered: bool = False
         self.refocused_after_z: bool = False
         self.early_stopped_scans: int = 0
-        self.last_lift_info: dict | None = None
-        self.lift_count: int = 0
         self.step_history: list[dict] = []
         super().__init__(
             cfg,
@@ -63,6 +60,7 @@ class ToolPrefocusSearch(AutoSearch):
             mm_per_px=mm_per_px,
             station_xy_half_mm=station_xy_half_mm,
             station_z_max_mm=station_z_max_mm,
+            align_clearance_mm=cfg.min_clearance_mm,
         )
 
     def phase_name(self) -> str:
@@ -119,7 +117,6 @@ class ToolPrefocusSearch(AutoSearch):
         return rows
 
     def step(self, sample):
-        self.last_lift_info = None
         try:
             return super().step(sample)
         except AutoBaselineFailed as exc:
@@ -128,71 +125,6 @@ class ToolPrefocusSearch(AutoSearch):
             if '预对焦' not in text and 'Z 居中' not in text:
                 raise AutoBaselineFailed(f'{label}失败：{text}') from exc
             raise
-
-    def constrain_z(self, target, *, center=False, clip_upper=False):
-        current = self.current
-        z = current.xyz[2]
-        want = float(target[2])
-        self.guard_target_z = want
-        clearance = self.cone_gap()
-        if clearance is not None:
-            current = self.current
-            threshold = self.cfg.min_clearance_mm
-            floor = z + threshold - clearance
-            pred_before = clearance + min(want, float(np.float32(want))) - z
-            self.guard_predicted_mm = pred_before
-            if min(want, float(np.float32(want))) < floor - 1e-9:
-                if center and want < z and floor <= z:
-                    allowed = min(z, self.wire_inside(floor, lower=True))
-                    self.record_z_limit(want, allowed, '标准尖间隙下限')
-                    want = allowed
-                else:
-                    travel_hi = self.travel[2][1]
-                    rel_hi = self.initial[2] + self.cfg.z_limit_mm
-                    cam_hi = self._upper_z_ceiling(current)
-                    z_upper = min(travel_hi, rel_hi, cam_hi)
-                    z_upper_wire = self.wire_inside(z_upper, lower=False)
-                    floor_wire = self.wire_inside(floor, lower=True)
-                    if floor_wire > z_upper_wire + 1e-9:
-                        if travel_hi <= rel_hi and travel_hi <= cam_hi:
-                            block = f'超出对刀站 Z 上限 {travel_hi:g}mm'
-                        elif rel_hi <= cam_hi:
-                            block = f'超出相对起点 Z 上限 ±{self.cfg.z_limit_mm:g}mm'
-                        else:
-                            block = '超出两路相机图像上边缘'
-                        self.guard_error_kind = '间隙不足'
-                        margin = self.guard_evaluation.uncertainty_margin_mm if self.guard_evaluation else 0.0
-                        raise AutoBaselineFailed(
-                            f'{self.stage_label()}阶段标准尖间隙不足：预测保守间隙 {pred_before:.3f}mm'
-                            f'（余量 {margin:.3f}mm）低于下限 {threshold:g}mm，已尝试抬高 Z 仍受限（{block}）'
-                        )
-                    lifted = min(self.wire_inside(floor + 0.2, lower=True), z_upper_wire)
-                    if lifted < floor_wire:
-                        lifted = floor_wire
-                    self.record_z_limit(want, lifted, f'{self.stage_label()}间隙不足抬升 Z')
-                    pred_after = clearance + min(lifted, float(np.float32(lifted))) - z
-                    self.last_lift_info = {
-                        'from_z': z,
-                        'requested_z': want,
-                        'lifted_z': lifted,
-                        'predicted_gap_before_lift_mm': pred_before,
-                        'predicted_gap_mm': pred_after,
-                        'reason': f'{self.stage_label()}预测间隙不足，已抬 Z 再识别',
-                    }
-                    self.lift_count += 1
-                    want = lifted
-        if want > z:
-            ceiling = self._upper_z_ceiling(current)
-            if max(want, float(np.float32(want))) > ceiling:
-                allowed = max(z, self.wire_inside(ceiling, lower=False))
-                self.record_z_limit(want, allowed, '两路相机图像上边缘')
-                if clip_upper:
-                    want = allowed
-                else:
-                    raise AutoBaselineFailed(f'{self.stage_label()}目标 Z 超出两路相机上边缘允许范围，请调整针尖起始位置')
-        if clearance is not None:
-            self.guard_predicted_mm = clearance + min(want, float(np.float32(want))) - z
-        return axis_point(target, 2, want)
 
     def ensure_safe_clearance(self, sample):
         """若当前保守间隙低于 align_clearance_mm，先原地纯抬 Z 再继续。"""

@@ -375,32 +375,36 @@ def test_prefocus_low_clearance_lifts_z_and_z_center_clamps_floor():
     """6c：预对焦中预测间隙不足 → 先抬 Z 而非失败；Z 居中向下受 align_clearance_mm 约束。"""
     ref_xyz = (100.0, 50.0, -10.0)
     station = _SyntheticOpticalStation(focus_xy=(100.0, 50.0), ref_xyz=ref_xyz)
-    # P0 在 Z=-8.6（间隙 1.4mm < align_clearance_mm 2.0mm），有抬升空间（station_z_max_mm=0.0）
+    # P0 间隙不足且 front 离焦，第一条指令必须是原地抬 Z。
     pf = ToolPrefocusSearch(
         AutoBaselineConfig(),
         align_clearance_mm=2.0,
         mm_per_px=station.mm_per_px,
         station_z_max_mm=0.0,
     )
-    pose = (100.0, 50.0, -8.6)
-    first_target = pf.step(station.sample(pose, jacobians=pf.guard_jacobians))
-    assert first_target is not None
-    assert first_target[2] > pose[2]  # 抬 Z！
-    assert pf.lift_count == 1
-    assert pf.last_lift_info is not None and "抬 Z" in pf.last_lift_info["reason"]
-
-    # 继续推进直至预对焦完成
-    pose = tuple(float(np.float32(v)) for v in first_target)
+    start = pose = (100.0, 49.0, -8.6)
+    targets = []
+    recorded_lifts = []
     while True:
-        nxt = pf.step(station.sample(pose, jacobians=pf.guard_jacobians))
-        if nxt is None:
+        target = pf.step(station.sample(pose, jacobians=pf.guard_jacobians))
+        if target is None:
             break
-        pose = tuple(float(np.float32(v)) for v in nxt)
-    assert pf.best is not None
-    assert pf.best.xyz[2] >= -8.0  # 至少满足 2.0mm 间隙
+        pose = tuple(float(np.float32(v)) for v in target)
+        targets.append(pose)
+        if pf.last_lift_info is not None:
+            recorded_lifts.append(pf.last_lift_info['lifted_z'])
+            assert pf.guard_predicted_mm == pytest.approx(2.2)
+        arrived = station.sample(pose)
+        assert all(view["uv"][1] >= pf.cfg.edge_margin_px for view in arrived.views.values())
+    lift, first_xy = targets[:2]
+    assert lift[:2] == pytest.approx(start[:2])
+    assert lift[2] == pytest.approx(-7.608, abs=1e-5)
+    assert first_xy[:2] != pytest.approx(lift[:2])
+    assert first_xy[2] == pytest.approx(lift[2])
+    assert recorded_lifts == [lift[2]]
+    assert pf.lift_count == len(recorded_lifts)
 
-    # Z 居中想往下移到低于 align_clearance_mm 时，被限幅在间隙下限而不撞
-    # 让 ref_uv 位于 v=320（这样 v=240 对应的间隙仅 80/65=1.23mm < 2.0mm）
+    # 相机画面中心低于间隙下限，Z 居中应只下行到安全下限。
     station_low = _SyntheticOpticalStation(focus_xy=(100.0, 50.0), ref_xyz=ref_xyz, ref_uv=(320.0, 320.0))
     pf_clamp = ToolPrefocusSearch(
         AutoBaselineConfig(),
@@ -408,16 +412,20 @@ def test_prefocus_low_clearance_lifts_z_and_z_center_clamps_floor():
         mm_per_px=station_low.mm_per_px,
         station_z_max_mm=0.0,
     )
-    pose = (100.0, 50.0, -6.5)  # 间隙 3.5mm，front v=92.5 < 240，居中需下移 Z
+    pose = (100.0, 50.0, -6.5)
+    down_targets = []
     while True:
-        nxt = pf_clamp.step(station_low.sample(pose, jacobians=pf_clamp.guard_jacobians))
-        if nxt is None:
+        target = pf_clamp.step(station_low.sample(pose, jacobians=pf_clamp.guard_jacobians))
+        if target is None:
             break
-        pose = tuple(float(np.float32(v)) for v in nxt)
-    assert pf_clamp.best is not None
-    # 停在间隙 >= 2.0mm 对应的高度（Z >= -8.0）
-    assert pf_clamp.best.xyz[2] >= -8.0 - 0.05
-    assert any(c["reason"] == "标准尖间隙下限" for c in pf_clamp.z_constraints)
+        arrived = tuple(float(np.float32(v)) for v in target)
+        if arrived[2] < pose[2]:
+            assert arrived[:2] == pytest.approx(pose[:2])
+            down_targets.append(arrived)
+        pose = arrived
+    assert down_targets == [pytest.approx((100.0, 50.0, -7.95), abs=1e-5)]
+    assert pf_clamp.best.xyz == down_targets[0]
+    assert pf_clamp.cone_gap() == pytest.approx(2.0)
 
 
 def test_prefocus_cannot_lift_z_fails_with_stage_name():

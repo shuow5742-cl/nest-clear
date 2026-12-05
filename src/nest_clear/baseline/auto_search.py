@@ -142,6 +142,8 @@ class AutoSearch:
         self.guard_evaluation: ClearanceEvaluation | None = None
         self.guard_error_kind = ''
         self.z_constraints = []
+        self.lift_count = 0
+        self.last_lift_info: dict | None = None
         self.origin = None
         self.z_travel_mm = 0.0
         self.peak_samples = {name: [] for name in VIEWS}
@@ -168,6 +170,7 @@ class AutoSearch:
         return AXIS_INDEX[self.focus_axis_name(name)]
 
     def step(self, sample):
+        self.last_lift_info = None
         self.guard_target_z = self.guard_predicted_mm = None
         self.guard_evaluation = None
         self.guard_error_kind = ''
@@ -336,7 +339,17 @@ class AutoSearch:
             except AutoBaselineFailed as exc:
                 self.guard_error_kind = '间隙不足'
                 raise AutoBaselineFailed(f'标准尖间隙不足：已尝试抬高 Z 仍不足（已抬升 Z {lifts} 次，{exc}）') from exc
-            self.record_z_limit(want, lift_target[2], '标准尖间隙不足抬升 Z')
+            self.record_z_limit(want, lift_target_z, '标准尖间隙不足抬升 Z')
+            self.last_lift_info = {
+                'from_z': z,
+                'requested_z': want,
+                'lifted_z': lift_target_z,
+                'predicted_gap_before_lift_mm': self.guard_predicted_mm,
+                'predicted_gap_mm': clearance + (lift_target_z - z),
+                'reason': '预测间隙不足，已抬 Z 再识别',
+            }
+            self.guard_predicted_mm = self.last_lift_info['predicted_gap_mm']
+            self.lift_count += 1
             self.moves += 1
             lifts += 1
             sample = yield lift_target
