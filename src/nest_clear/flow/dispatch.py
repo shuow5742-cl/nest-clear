@@ -138,6 +138,49 @@ class CheckToolID(Instant):
         raise GuardError("PLC-TOOL-ID", reason, f"PLC 地址 {address}", "检查工具 ID 及当前标定会话。")
 
 
+class RejectFaultLatched(Instant):
+    """故障锁存后拒绝一切 PLC 功能码，统一回 999，须 PLC 重新初始化解除。"""
+
+    def __init__(self, ctx: FlowContext) -> None:
+        super().__init__(name="故障锁存拒绝")
+        self.events = ctx.events
+
+    def perform(self) -> None:
+        bb = self._blackboard
+        func = bb.read("request_func")
+        mode = bb.read("mode")
+        fault_reason = bb.read("fault_reason", None) or "未知错误"
+        reason = f"上次流程出错（{fault_reason}），需 PLC 重新初始化后才能执行新流程"
+        details = diagnostic(
+            reason,
+            code="FAULT-LATCHED",
+            where="故障锁存",
+            hint="请由 PLC 重新初始化（重启主程序）后再执行新流程。",
+        )
+        bb.write("error", reason, self.name)
+        bb.write("error_type", "FaultLatched", self.name)
+        bb.write("error_diagnostic", details, self.name)
+        bb.write("reply_diagnostic", details, self.name)
+        bb.write("reply_func", 999, self.name)
+        bb.write("reply_coordinates", {}, self.name)
+        bb.write("reply_tool", None, self.name)
+        logger.warning(
+            "故障锁存拒绝：当前模式=%s，功能码=%s，Task_ID=%s，原因=%s",
+            mode.value if isinstance(mode, Mode) else mode,
+            func,
+            bb.read("task_id"),
+            reason,
+        )
+        self.events.emit(
+            "fault_latch_rejected",
+            task_id=bb.read("task_id"),
+            request_func=func,
+            mode=mode.value if isinstance(mode, Mode) else str(mode),
+            fault_reason=fault_reason,
+            reason=reason,
+        )
+
+
 def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = None) -> TreeNode:
     """每项先匹配功能码，再统一检查模式并执行对应工厂。"""
     entries = BRANCHES if branches is None else branches
@@ -151,6 +194,10 @@ def build_dispatch(ctx: FlowContext, branches: Mapping[int, Branch] | None = Non
             Predicate("对刀基准自动建立请求", handles_auto),
             Fallback([AutoBaseline(ctx), PrepareError(ctx.events)], name="自动建立或 999"),
         ], name="对刀基准自动建立分发"))
+    nodes.insert(0, Sequence([
+        Predicate("故障锁存中", lambda bb: bool(bb.read("fault_latched", False))),
+        RejectFaultLatched(ctx),
+    ], name="故障锁存拦截"))
     for code, (allowed, factory) in entries.items():
         match = Predicate(f"功能码 == {code}", lambda bb, code=code: bb.read("request_func") == code)
         steps = [factory(ctx)]

@@ -256,9 +256,11 @@ def test_next_tray_without_init_full_two_trays_and_single_summary(tmp_path):
         assert r1[0]["coordinates"]["scan_xyz"] == h.path[0]
         assert any(r["func"] == 3 for r in r1)
         assert r1[-1]["func"] == 9
-        assert h.bb.read("mode") == Mode.PICKING
+        assert h.bb.read("mode") == Mode.IDLE
+        assert h.bb.read("work_cycle") is None
 
-        cycle1 = h.bb.read("work_cycle")
+        cycle1 = h.events.active_cycle
+        assert cycle1 is not None
         assert cycle1.state == State.DONE
         assert len(cycle1.attempted) == 1
         assert len(cycle1.attempts_ledger) == 1
@@ -314,6 +316,8 @@ def test_next_tray_without_init_full_two_trays_and_single_summary(tmp_path):
         assert r2[-1]["func"] == 9
         assert any(r["func"] == 3 for r in r2)
         assert cycle2.state == State.DONE
+        assert h.bb.read("mode") == Mode.IDLE
+        assert h.bb.read("work_cycle") is None
 
         # d) summary 与 tray_end 每盘只写一次，且事件中记录了 tray_start 与回 9 后直接开新盘
         summaries = h.read_summaries()
@@ -348,23 +352,26 @@ def test_next_tray_without_init_full_two_trays_and_single_summary(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_tool_change_rejects_func_1_and_done_rejects_non_1(tmp_path):
-    """TOOL_CHANGE（回 10）收到 1 仍回 999；DONE 收到 20 / 60 仍回 999。"""
-    # 先测试 DONE 下发 20 / 60 -> 999
+    """T179 更新：回 9 / 回 10 后回到 IDLE，20 / 60 仍回 999，1 可正常开新盘。"""
+    # 先测试回 9 后发 20 / 60 -> 999，再发 1 开新盘
     h_done = _Harness(tmp_path / "done_case", lambda payload: {"observations": []})
     try:
         r = h_done.run_tray()
         assert r[-1]["func"] == 9
-        assert h_done.bb.read("work_cycle").state == State.DONE
+        assert h_done.bb.read("mode") == Mode.IDLE
+        assert h_done.bb.read("work_cycle") is None
+        assert h_done.events.active_cycle.state == State.DONE
         assert h_done.send(20, pose=h_done.path[0])["func"] == 999
         assert h_done.send(60)["func"] == 999
-        # 仍处于 DONE，再发 1 仍可正常开新盘
+        assert h_done.bb.read("work_cycle") is None
+        # T179 故障锁存：回 999 后发 1 仍回 999，须 PLC 重新初始化
+        assert h_done.bb.read("fault_latched") is True
         r_new = h_done.send(1)
-        assert r_new["func"] == 1
-        assert r_new["coordinates"]["scan_xyz"] == h_done.path[0]
+        assert r_new["func"] == 999
     finally:
         h_done.close()
 
-    # 再测试 TOOL_CHANGE（回 10）后发 1 -> 999
+    # 再测试回 10（TOOL_CHANGE）后回到 IDLE：20 / 60 仍回 999，且不创建新 WorkCycle
     def vision_tool_change(payload: dict[str, Any]) -> dict[str, Any]:
         if payload["work_action"] == "coarse":
             # 同一目标持续存在，触发换工具判定
@@ -379,15 +386,16 @@ def test_tool_change_rejects_func_1_and_done_rejects_non_1(tmp_path):
     try:
         r_tc = h_tc.run_tray()
         assert r_tc[-1]["func"] == 10
-        tc_cycle = h_tc.bb.read("work_cycle")
+        assert h_tc.bb.read("mode") == Mode.IDLE
+        assert h_tc.bb.read("work_cycle") is None
+        tc_cycle = h_tc.events.active_cycle
         assert tc_cycle.state == State.TOOL_CHANGE
 
-        # 回 10 后任何请求（含 1、20、60）必须回 999，不创建新 WorkCycle
-        for code in (1, 20, 60):
+        for code in (20, 60):
             resp = h_tc.send(code, pose=h_tc.path[0])
             assert resp["func"] == 999
-            assert h_tc.bb.read("work_cycle") is tc_cycle
-            assert tc_cycle.state == State.TOOL_CHANGE
+            assert h_tc.bb.read("work_cycle") is None
+            assert h_tc.bb.read("mode") == Mode.IDLE
     finally:
         h_tc.close()
 
@@ -413,7 +421,9 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
         # 第一盘：菲林模式开启
         r1 = h.run_tray()
         assert r1[-1]["func"] == 9
-        cycle1 = h.bb.read("work_cycle")
+        assert h.bb.read("mode") == Mode.IDLE
+        assert h.bb.read("work_cycle") is None
+        cycle1 = h.events.active_cycle
         assert cycle1.film_mode is True
         assert cycle1.exposure_gate is False
         assert getattr(cycle1, "film_calibration", None) is not None
@@ -424,7 +434,8 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
         assert r2[0]["func"] == 1
         assert r2[0]["coordinates"]["scan_xyz"] == h.path[0]
         assert r2[-1]["func"] == 9
-        cycle2 = h.bb.read("work_cycle")
+        assert h.bb.read("mode") == Mode.IDLE
+        cycle2 = h.events.active_cycle
         assert cycle2 is not cycle1
         assert cycle2.film_mode is True
         assert cycle2.exposure_gate is False
@@ -436,7 +447,8 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
         r3 = h.run_tray()
         assert r3[0]["func"] == 1
         assert r3[-1]["func"] == 9
-        cycle3 = h.bb.read("work_cycle")
+        assert h.bb.read("mode") == Mode.IDLE
+        cycle3 = h.events.active_cycle
         assert cycle3 is not cycle2
         assert cycle3.film_mode is False
         assert cycle3.exposure_gate is True

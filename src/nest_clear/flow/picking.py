@@ -19,7 +19,7 @@ from nest_clear.vision.hair_integration import COLORS, draw_fine_view, render, r
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
 from .modes import Mode
-from .work_cycle import State, WorkCycle
+from .work_cycle import ProtocolViolation, State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
 
@@ -130,27 +130,37 @@ def _reset_tray_blackboard(bb: Any, writer: str) -> None:
         bb.write(key, value, writer)
 
 
+def finish_tray(events: Any, bb: Any, cycle: WorkCycle | None, *, record_directory: Any = None) -> None:
+    """幂等完成一盘收尾：结清待判挑取、清理菲林活动盘标记并发出一次 tray_end。"""
+    directory = record_directory if record_directory is not None else getattr(events, "directory", None)
+    if cycle is not None:
+        if getattr(cycle, "tray_ended", False):
+            return
+        cycle.pending()
+        from nest_clear.film_mode import end_tray
+        try:
+            end_tray(directory)
+        except (OSError, AttributeError):
+            logger.exception("清理上一盘菲林状态失败")
+        current_tray = getattr(events, "tray_id", None)
+        if current_tray is None or current_tray == cycle.tray:
+            events.emit("tray_end", task_id=bb.read("task_id"), scans=bb.read("next_index"))
+        cycle.tray_ended = True
+        return
+    from nest_clear.film_mode import end_tray
+    try:
+        end_tray(directory)
+    except (OSError, AttributeError):
+        logger.exception("清理菲林盘状态失败")
+    events.emit("tray_end", task_id=bb.read("task_id"), scans=bb.read("next_index"))
+
+
 class WorkRequest(Instant):
     """检查请求与状态，并在无需拍照时准备状态机应答。"""
 
     def __init__(self, ctx: FlowContext) -> None:
         super().__init__(name="检查工作状态")
         self.ctx = ctx
-
-    def _finish_previous_tray(self, bb: Any, cycle: WorkCycle) -> None:
-        """若回 9 时尚未完成收尾，补齐上一盘的菲林状态与盘结束摘要，避免重复写出。"""
-        if getattr(cycle, "tray_ended", False):
-            return
-        cycle.pending()
-        from nest_clear.film_mode import end_tray
-        try:
-            end_tray(self.ctx.config.record_directory)
-        except (OSError, AttributeError):
-            logger.exception("清理上一盘菲林状态失败")
-        current_tray = getattr(self.ctx.events, "tray_id", None)
-        if current_tray is not None and current_tray == cycle.tray:
-            self.ctx.events.emit("tray_end", task_id=bb.read("task_id"), scans=bb.read("next_index"))
-        cycle.tray_ended = True
 
     def _create_work_cycle(
         self,
@@ -328,12 +338,14 @@ class WorkRequest(Instant):
         cycle = bb.read("work_cycle")
         request_func = bb.read("request_func")
         if cycle is None:
-            cycle = self._create_work_cycle(bb, restarted=False)
-        elif bb.read("mode") == Mode.PICKING and cycle.state == State.DONE and request_func == 1:
-            # 回 9 后 PLC 直接发 1：收尾上一盘（幂等）并按新盘逻辑重新初始化，无需 PLC 初始化。
-            previous_tray_id = cycle.tray
-            self._finish_previous_tray(bb, cycle)
-            cycle = self._create_work_cycle(bb, restarted=True, previous_tray_id=previous_tray_id)
+            if request_func != 1:
+                raise ProtocolViolation(State.IDLE, 1, request_func, -1)
+            prev = getattr(self.ctx.events, "active_cycle", None)
+            if prev is not None:
+                finish_tray(self.ctx.events, bb, prev, record_directory=self.ctx.config.record_directory)
+                cycle = self._create_work_cycle(bb, restarted=True, previous_tray_id=prev.tray)
+            else:
+                cycle = self._create_work_cycle(bb, restarted=False)
         if getattr(cycle, "film_mode", False) and getattr(cycle, "film_failure", None):
             raise GuardError("FILM-PICK-Z", getattr(cycle, "film_failure"), "菲林测试挑取坐标", "完成对应工具的工具偏移标定。")
         action = cycle.expect(request_func)

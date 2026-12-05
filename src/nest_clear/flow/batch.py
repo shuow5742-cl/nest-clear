@@ -99,6 +99,8 @@ def build_batch(
         "request_func": 0,
         "actual": None,
         "done": False,
+        "fault_latched": False,
+        "fault_reason": None,
         "error": "",
         "error_type": None,
         "raw_path": None,

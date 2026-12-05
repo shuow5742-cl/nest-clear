@@ -139,15 +139,14 @@ def test_full_tray_and_wrap(running, monkeypatch):
     assert writes[i:i + 4] == [plc.contract[name].address for name in ("pick1_x", "pick2_x", "reply_func", "result_id")]
     assert plc.contract["pc_tool_id"].address not in writes
     assert plc.wait_reply(plc.request(20), 5)["func_code"] == 999
-    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 1
+    # T179 故障锁存：回 999 后必须 PLC 重新初始化，直接发 1 仍回 999
+    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 999
 
 
 
 def test_unknown_and_arrival_warning(running: tuple[FakePLC, Application, SequenceDetector, Path]) -> None:
-    """未知请求返回 999；扫描到位超差只记录并继续拍照。"""
+    """扫描到位超差只记录并继续拍照；未知请求返回 999 并进入故障锁存。"""
     plc, app, detector, directory = running
-    task = plc.request(123)
-    assert plc.wait_reply(task, 5)["func_code"] == 999
     task = plc.request(1)
     reply = plc.wait_reply(task, 5)
     assert reply["func_code"] == 1
@@ -157,6 +156,10 @@ def test_unknown_and_arrival_warning(running: tuple[FakePLC, Application, Sequen
     task = plc.request(20)
     assert plc.wait_reply(task, 5)["func_code"] != 999
     assert detector.calls > 0
+    task = plc.request(123)
+    assert plc.wait_reply(task, 5)["func_code"] == 999
+    # T179 故障锁存：未知功能码回 999 后后续请求均回 999
+    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 999
     events = [json.loads(line) for line in next(directory.glob("*/*/events.jsonl")).read_text().splitlines()]
     assert any(event["event"] == "error" and "功能码 123" in event["reason"] for event in events)
     assert any(event["event"] == "arrival_warning" and not event["ok"] for event in events)
@@ -225,13 +228,13 @@ def test_detector_failure_returns_999(running: tuple[FakePLC, Application, Seque
 
 
 def test_terminal_rejects_new_tray(running, monkeypatch):
-    """一盘回 9 结束后非 1 请求回 999，发 1 可直接开新盘（T141）。"""
+    """一盘回 9 结束后非 1 请求回 999 并触发故障锁存（T179）。"""
     from nest_clear.workers.vision import VisionWorker
     plc, app, detector, directory = running
     monkeypatch.setattr(VisionWorker, "execute", lambda worker, payload: {"observations": []})
     assert plc.drive_tray(timeout_s=5)[-1]["func_code"] == 9
     assert plc.wait_reply(plc.request(20), 5)["func_code"] == 999
-    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 1
+    assert plc.wait_reply(plc.request(1), 5)["func_code"] == 999
 
 
 def test_run_record_end_to_end(running):
