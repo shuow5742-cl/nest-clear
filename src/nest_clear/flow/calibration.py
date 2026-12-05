@@ -931,6 +931,7 @@ class CalibrationFailed(Instant):
         unexpected = (session and session.get("measurement_exception")) or error_type not in (None, "GuardError")
         blocked = details["reason_code"] == "CALIBRATION-CHAIN"
         bb.write("reply_func", 999 if blocked or unexpected else 131, self.name)
+        bb.write("reply_failure", True, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
 

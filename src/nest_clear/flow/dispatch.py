@@ -149,8 +149,10 @@ class RejectFaultLatched(Instant):
         bb = self._blackboard
         func = bb.read("request_func")
         mode = bb.read("mode")
+        fault_code = bb.read("fault_code", None)
         fault_reason = bb.read("fault_reason", None) or "未知错误"
-        reason = f"上次流程出错（{fault_reason}），需 PLC 重新初始化后才能执行新流程"
+        code_prefix = f"应答 {fault_code}，" if fault_code is not None else ""
+        reason = f"上次流程出错（{code_prefix}{fault_reason}），需 PLC 重新初始化后才能执行新流程"
         details = diagnostic(
             reason,
             code="FAULT-LATCHED",
@@ -162,6 +164,7 @@ class RejectFaultLatched(Instant):
         bb.write("error_diagnostic", details, self.name)
         bb.write("reply_diagnostic", details, self.name)
         bb.write("reply_func", 999, self.name)
+        bb.write("reply_failure", True, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
         logger.warning(
@@ -176,6 +179,7 @@ class RejectFaultLatched(Instant):
             task_id=bb.read("task_id"),
             request_func=func,
             mode=mode.value if isinstance(mode, Mode) else str(mode),
+            fault_code=fault_code,
             fault_reason=fault_reason,
             reason=reason,
         )

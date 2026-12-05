@@ -71,6 +71,7 @@ class DepthCalibration(DeviceSampling):
     def reply(self, code, coords=None):
         bb = self._blackboard
         bb.write('reply_func', code, self.name)
+        bb.write('reply_failure', code == 999, self.name)
         bb.write('reply_coordinates', coords or {}, self.name)
         bb.write('reply_tool', None, self.name)
         return Status.SUCCESS

@@ -464,13 +464,10 @@ def test_arrival_timeout_uses_window_and_abort_or_exception_answers(plc_loop):
     assert session.search.samples[0].xyz[2] == pytest.approx(shifted[2], abs=.0001)
     send(events.directory, 'auto_baseline_abort', {'session': session.key})
     assert request(100, session.search.target) == 131
-    # 131 非 999 不锁存，可重新发起；错工具号回 999 后触发故障锁存
-    assert request(100, START) == 100
-    session2 = batch.blackboard.read('auto_baseline_session')
-    assert request(100, session2.search.target, tool_id=2) == 999
-    assert batch.blackboard.read('auto_baseline_session') is session2
+    # T179b：131 业务失败同样触发故障锁存，后续请求回 999
     assert batch.blackboard.read('fault_latched') is True
-    assert request(100, session2.search.target) == 999
+    assert batch.blackboard.read('fault_code') == 131
+    assert request(100, START) == 999
 
 
 def test_unstable_arrival_never_starts_auto_baseline_capture(plc_loop):

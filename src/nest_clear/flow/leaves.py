@@ -251,6 +251,7 @@ class WaitRequest(CallWorker):
         self._blackboard.write("error_type", None, self.name)
         self._blackboard.write("error_diagnostic", None, self.name)
         self._blackboard.write("reply_diagnostic", None, self.name)
+        self._blackboard.write("reply_failure", False, self.name)
         self.events.begin_request(task, func)
         tool_fields = {"plc_tool_id": tool_id}
         if pickacc_tool_id is not None:
@@ -598,6 +599,7 @@ class PrepareError(Instant):
         details = (None if self.unknown else bb.read("error_diagnostic", None)) or diagnostic(reason, code="WORK-PROTOCOL" if self.unknown or error_type == ProtocolViolation.__name__ else "FLOW-ERROR", where="请求处理", hint="检查 PLC 功能码、当前状态和设备运行情况。")
         bb.write("reply_diagnostic", details, self.name)
         bb.write("reply_func", 999, self.name)
+        bb.write("reply_failure", True, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
 
@@ -665,7 +667,7 @@ class CommitReply(Instant):
         elif cycle is not None and bb.read("reply_func") == 3:
             cycle.fine_not_sent("挑取应答未提交")
         details = {}
-        if func in (999, 131, 99, 82):
+        if func in (999, 152, 131, 99, 82):
             actual = getattr(self.events, "reply_diagnostics", {}).pop(bb.read("task_id"), None)
             details = actual or bb.read("reply_diagnostic", None) or diagnostic(bb.read("error"), code="REPLY-ERROR", where="应答提交")
         self.events.emit(
@@ -722,16 +724,18 @@ class CommitReply(Instant):
             except Exception as exc:
                 record_image_error(self.events, "精定位已提交应答叠加图", exc, bb.read("task_id"))
             bb.write("fine_render_data", None, self.name)
-        if func == 999 and not bb.read("fault_latched", False):
+        is_failure = bool(bb.read("reply_failure", False)) or func == 999
+        if is_failure and not bb.read("fault_latched", False):
             summary = str(details.get("what") or bb.read("error") or "未知错误")
             bb.write("fault_latched", True, self.name)
+            bb.write("fault_code", func, self.name)
             bb.write("fault_reason", summary, self.name)
             mode_now = bb.read("mode")
             self.events.emit(
                 "fault_latched",
                 task_id=bb.read("task_id"),
                 request_func=bb.read("request_func"),
-                reply_func=999,
+                reply_func=func,
                 reason=summary,
                 mode=mode_now.value if isinstance(mode_now, Mode) else str(mode_now),
             )

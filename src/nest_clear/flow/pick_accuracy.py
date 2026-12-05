@@ -144,14 +144,14 @@ class PickAccuracy(ToolOffset):
             s=self._blackboard.read('pickaccuracy_session'); s['commands'].append({'seq':reader(self.ctx).last_seq,'command':item[0],'params':item[1]})
         return item
 
-    def set_reply(self,code,coords=None,reason=None):
-        bb=self._blackboard; bb.write('reply_func',code,self.name); bb.write('reply_coordinates',coords or {},self.name); bb.write('reply_tool',None,self.name)
+    def set_reply(self,code,coords=None,reason=None,*,failure=False):
+        bb=self._blackboard; bb.write('reply_func',code,self.name); bb.write('reply_failure',bool(failure),self.name); bb.write('reply_coordinates',coords or {},self.name); bb.write('reply_tool',None,self.name)
         if reason: bb.write('reply_diagnostic',diagnostic(reason,code='PICKACC-FAILED',where=self.name),self.name)
         return Status.SUCCESS
 
     def fail(self,reason,business=True):
         self.publish('failed',reason); finish(self.ctx,self._blackboard,'failed',reason)
-        if business: return self.set_reply(152,reason=reason)
+        if business: return self.set_reply(152,reason=reason,failure=True)
         self._blackboard.write('error',reason,self.name); self._blackboard.write('error_diagnostic',diagnostic(reason,code='PICKACC-PROTOCOL',where=self.name),self.name)
         return Status.FAILURE
 

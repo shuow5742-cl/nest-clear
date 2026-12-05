@@ -200,6 +200,7 @@ class Process(Instant):
         if reply != 80:
             bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_func", reply, self.name)
+        bb.write("reply_failure", reply == 82, self.name)
         bb.write("reply_tool", None, self.name)
 
 
@@ -230,6 +231,7 @@ class Failed(Instant):
             finish(self.ctx, bb, "failed", code=(bb.read("error_diagnostic", None) or {}).get("reason_code", "CAMCAL-FLOW"), reason=reason, detail={}, raw_path=bb.read("raw_path"))
         bb.write("reply_diagnostic", bb.read("error_diagnostic", None) or diagnostic(reason, code="CAMCAL-FLOW", where="相机标定", hint="检查相机连接、标定板和光照。"), self.name)
         bb.write("reply_func", 82, self.name)
+        bb.write("reply_failure", True, self.name)
         bb.write("reply_coordinates", {}, self.name)
         bb.write("reply_tool", None, self.name)
 
