@@ -15,6 +15,8 @@ import pytest
 from nest_clear.camcal.session import Step
 from nest_clear.config import load_config
 from nest_clear.flow.calibration import ConfirmCalibration, DetectTips
+from nest_clear.flow.camera_calibration import finish as finish_camcal
+from nest_clear.flow.modes import Mode
 from nest_clear.flow.tool_offset import ToolOffset
 from nest_clear.pickaccuracy.layout import v6_paper_targets
 from nest_clear.record.events import EventRecorder
@@ -49,17 +51,19 @@ class Frame:
     batch: str
     digest: bytes
     thread: str
+    final: bool
 
 
 class Recorder:
     def __init__(self):
         self.frames = []
 
-    def publish(self, camera, image, *, title, batch_id=None, position=None):
+    def publish(self, camera, image, *, title, batch_id=None, position=None, final=False):
+        image = image() if callable(image) else image
         assert image.dtype == np.uint8 and image.ndim == 3 and image.shape[2] == 3
         assert batch_id and title
         self.frames.append(Frame(camera, image, title, batch_id, sha256(image.tobytes()).digest(),
-                                 current_thread().name))
+                                 current_thread().name, final))
 
     def verify_unchanged(self):
         assert all(sha256(frame.image.tobytes()).digest() == frame.digest for frame in self.frames)
@@ -140,7 +144,10 @@ def test_triangulation_rings_and_terminal_card(run_90, monkeypatch, publisher, f
         assert card.camera == 'cam2'
         assert ('失败' if failed else '成功') in card.title
         assert {frame.batch for frame in publisher.frames} == {card.batch}
-        assert all(frame.thread.startswith('tooloffset-io') for frame in publisher.frames)
+        assert all(frame.thread.startswith('tooloffset-io') for frame in views)
+        assert card.final is failed
+        if not failed:
+            assert card.thread.startswith('tooloffset-io')
         assert card.image.shape == (960, 1280, 3)
 
 
@@ -379,14 +386,19 @@ def test_camcal_overlay_titles_and_timeout(ctx, publisher, terminal):
             return Step('move' if self.calls == 1 else 'fail' if terminal == 'reject' else terminal,
                         overlay=annotated, detail={})
 
-    session = {'directory': 'corners', 'target': (1., 2., 3.), 'engine': Engine(), 'shots': 0}
+    session = {'directory': 'corners', 'target': (1., 2., 3.), 'engine': Engine(), 'shots': 0,
+               'start_time': 'now'}
     image = np.full((48, 64), 190, np.uint8)
     worker = CamcalWorker()
     for shot in (1, 2, 3):
         session['timed_out'] = shot == 3
         result = worker.execute(dict(context=ctx, session=session, captured=image, actual=session['target'], task_id=shot))
         assert (result['step'].overlay is None) == (shot != 3)
+    assert len(publisher.frames) == 1
+    board = Board(camcal_session=session, mode=Mode.CAMERA_CALIBRATING, task_id=2)
+    finish_camcal(ctx, board, "done" if terminal == "done" else "failed")
     first, final = publisher.frames
+    assert not first.final and final.final
     assert first.camera == final.camera == 'main'
     assert first.batch != final.batch and '第1张 通过' in first.title
     expected = {'done': '求解完成', 'fail': '求解失败', 'reject': '剔除'}

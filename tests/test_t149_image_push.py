@@ -44,6 +44,7 @@ def _wait_until(predicate, timeout=3):
 def _publisher(**options):
     # 自测只允许本机地址（conftest 设置 NEST_CLEAR_IMAGE_PUSH_LOOPBACK_ONLY=1）；未指定时用本机占位地址，_send 由用例替换。
     options.setdefault("url", "http://127.0.0.1:9/upload")
+    options.setdefault("source_ip", "127.0.0.1")
     publisher = push.ImagePublisher(replace(ImagePushConfig(enabled=True), **options))
     try:
         yield publisher
@@ -190,8 +191,8 @@ def test_http_status_and_recovery(http_transport, status, caplog, monkeypatch):
 
 
 def test_http_retry_is_bounded_and_counts_one_frame(monkeypatch, caplog):
-    with _receiver("memory", monkeypatch, 503) as (url, received), _publisher(url=url, retry=2) as publisher:
-        publisher.publish("main", np.zeros((12, 12, 3), np.uint8), title="retry")
+    with _receiver("memory", monkeypatch, 503) as (url, received), _publisher(url=url, backoff_s=.01) as publisher:
+        publisher.publish("main", np.zeros((12, 12, 3), np.uint8), title="retry", final=True)
         _wait_until(lambda: publisher.stats.sent == 1)
         assert len(received) == 3
         assert publisher.stats == push.PushStats(1, 0, 0)
@@ -213,7 +214,8 @@ def test_http_failures_without_tcp(monkeypatch, status, caplog):
     requests = []
 
     class Connection:
-        def __init__(self, host, port, *, timeout):
+        def __init__(self, host, port, *, timeout, source_address):
+            assert source_address == ("127.0.0.1", 0)
             assert (host, port, timeout) == ("127.0.0.1", 8088, 1.0)
             self.sock = self
 
@@ -416,7 +418,7 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
     order = []
 
     class Publisher:
-        def publish(self, camera, image, *, title, batch_id):
+        def publish(self, camera, image, *, title, batch_id, final=False):
             order.append(("publish", image, image.copy(), camera, title, batch_id))
 
     class Archive:
@@ -501,7 +503,7 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
                       capture_id="review", task_id=4)
     finish.perform()
     assert [row[0] for row in order] == ["publish", "archive"]
-    assert order[0][4] == ("盘test 菲林 粗拍 第2拍" if film else "盘test 复检")
+    assert order[0][4] == ("盘test 菲林 完成" if film else "盘test 挑毛 完成")
     assert np.array_equal(coarse[1], coarse[2]) and np.array_equal(fine[1], fine[2])
     assert np.all(image == 160)
 
