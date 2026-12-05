@@ -14,7 +14,7 @@ from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 from autoweaver.motion_policy.nodes.node import TreeNode, Status
 
-from nest_clear.display.calibration import calibration_publisher
+from nest_clear.display.calibration import calibration_publisher, publish_pair, publish_result
 from nest_clear.comm.position import DEFAULT_FINAL_CHECK_TOL_MM, check_final_position, format_settle_diagnostic
 from nest_clear.guard import GuardError, diagnostic, format_pose
 from nest_clear.record.summary import write_tooltip_summary
@@ -49,7 +49,8 @@ def save_session_record(ctx, session, result, reason=None):
         return
     path = Path(directory) / 'tooltip' / str(session['task_ids'][0]) / 'session_record.json'
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**session, 'result': result, 'reason': reason}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+    record = {key: value for key, value in session.items() if key != 'push_result_views'}
+    path.write_text(json.dumps({**record, 'result': result, 'reason': reason}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
 
 
 def view_settings():
@@ -137,6 +138,20 @@ class CheckSession(Instant):
             fail("收到 130 时对刀会话尚未结束（未回 111/121）")
 
 
+def _push_tooltip_result(ctx, bb, session, *, passed, label):
+    publisher = calibration_publisher(ctx)
+    if publisher is None:
+        return
+    tool = session.get('tool')
+    title = f'工具{tool} 换针对刀 {label}' if tool else f'换针对刀 {label}'
+    batch = f"tooltip-{session.get('start_time') or bb.read('task_id')}-result"
+    views = session.get('push_result_views', {})
+    if views.keys() >= {'front', 'side'}:
+        publish_pair(publisher, views, title, batch, final=True)
+    else:
+        publish_result(ctx, title, batch, passed=passed)
+
+
 class SaveCompensation(Instant):
     """核对最终位置，持久化后更新运行中的补偿。"""
     def __init__(self, ctx: FlowContext) -> None:
@@ -205,6 +220,7 @@ class SaveCompensation(Instant):
                              quality_warning='；'.join(session.get('round_warnings', [])),
                              camera_drift=session.get('camera_drift'),
                              old_compensation=list(old), new_compensation=list(new), compensation_difference=[n-o for n, o in zip(new, old)], rounds=session.get('rounds', []))
+        _push_tooltip_result(self.ctx, bb, session, passed=True, label=message)
         save_session_record(self.ctx, session, '成功')
         write_tooltip_summary(self.ctx.events, session, "成功")
         change_mode(bb, self.ctx, Mode.IDLE, self.name)
@@ -646,7 +662,8 @@ def _tooltip_push(ctx, session, paths, result, *, revision=0):
     if revision:
         batch += f'-manual-{revision}'
     return dict(publisher=publisher, push_batch=batch,
-                push_title=f"工具{session['tool']} 换针对刀 第{iteration}轮 {result}")
+                push_title=f"工具{session['tool']} 换针对刀 第{iteration}轮 {result}",
+                push_images=session.setdefault("push_result_views", {}))
 
 
 class DetectTips(Instant):
@@ -908,6 +925,7 @@ class CalibrationFailed(Instant):
         reason = bb.read("error")
         logger.warning("对刀失败：%s", reason)
         session = bb.read("tooltip_session")
+        _push_tooltip_result(self.ctx, bb, session or {}, passed=False, label=f"失败：{reason}")
         self.ctx.events.emit("tooltip_failed", task_id=bb.read("task_id"),
                              tool=session["tool"] if session else None,
                              images=session["images"] if session else [],

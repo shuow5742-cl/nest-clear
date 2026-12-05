@@ -11,6 +11,7 @@ from autoweaver.motion_policy.nodes.node import Status
 from autoweaver.motion_policy.nodes.control.fallback import Fallback
 from autoweaver.motion_policy.nodes.control.sequence import Sequence
 
+from nest_clear.display.calibration import publish_result
 from nest_clear.config import DEFAULT_CAMERA_CALIBRATION_TRAVEL
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.guard import GuardError, diagnostic, format_pose
@@ -30,6 +31,14 @@ def finish(ctx, bb, outcome, **fields):
     session = bb.read("camcal_session", None)
     if session:
         engine = session.get("engine")
+        terminal = session.get("push_terminal")
+        expected = "done" if outcome == "done" else "fail"
+        if terminal and terminal[0] == expected:
+            _, title, batch = terminal
+        else:
+            title = "相机标定 完成" if outcome == "done" else f"相机标定 失败：{fields.get('reason', '')}"
+            batch = f"camcal-{session['directory']}-result"
+        publish_result(ctx, title, batch, passed=outcome == "done", image=session.get("push_image"))
         if ctx.events.run_directory is not None and not session.get("timed_out"):
             try:
                 path = ctx.events.run_directory / "camcal" / session["directory"] / "session_record.json"
@@ -229,6 +238,8 @@ class Failed(Instant):
         reason = str(bb.read("error"))
         if bb.read("camcal_session", None):
             finish(self.ctx, bb, "failed", code=(bb.read("error_diagnostic", None) or {}).get("reason_code", "CAMCAL-FLOW"), reason=reason, detail={}, raw_path=bb.read("raw_path"))
+        elif bb.read("mode") != Mode.CAMERA_CALIBRATING:
+            publish_result(self.ctx, f"相机标定 失败：{reason}", f"camcal-{bb.read('task_id')}", passed=False)
         bb.write("reply_diagnostic", bb.read("error_diagnostic", None) or diagnostic(reason, code="CAMCAL-FLOW", where="相机标定", hint="检查相机连接、标定板和光照。"), self.name)
         bb.write("reply_func", 82, self.name)
         bb.write("reply_failure", True, self.name)

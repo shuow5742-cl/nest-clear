@@ -305,7 +305,12 @@ class Supervisor:
         logger.warning("停止主程序：%s", reason)
         self.events.emit("child_stop", reason=reason, child_pid=self.child.pid)
         try:
-            self.child.terminate()
+            command = self.config.supervisor.child_command
+            runs_main = ('-m', 'nest_clear.main') in zip(command, command[1:])
+            if runs_main and reason != "父程序退出":
+                self.child.send_signal(signal.SIGUSR1)
+            else:
+                self.child.terminate()
             self.child.wait(timeout=max(3, self.config.capture_timeout_s * 8 + 10))
         except subprocess.TimeoutExpired:
             self.child.kill()
@@ -670,6 +675,7 @@ class Supervisor:
             logger.warning("无 DISPLAY，显示界面不会启动")
             self._ui_disabled = True
         previous_term = None
+        normal_exit = False
         if threading.current_thread() is threading.main_thread():
             previous_term = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
         try:
@@ -690,6 +696,7 @@ class Supervisor:
                     self._tooltip_heartbeat_next = time.monotonic() + 1.0
                 time.sleep(self.config.supervisor.poll_s)
         except KeyboardInterrupt:
+            normal_exit = True
             logger.info("收到退出信号")
         finally:
             if previous_term is not None:
@@ -708,8 +715,9 @@ class Supervisor:
                     self.ui_process.wait()
                 except OSError:
                     logger.exception("停止显示界面失败")
-            self._stop("父程序退出")
-            self._reply_after_failure("父程序退出", retry=False)
+            reason = "父程序退出" if normal_exit else "父程序异常退出"
+            self._stop(reason)
+            self._reply_after_failure(reason, retry=False)
             self.plc.close()
             self._reset_tooltip_status(stopped=True)
             self.events.emit("process_stop")

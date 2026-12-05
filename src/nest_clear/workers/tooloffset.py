@@ -732,6 +732,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 status_text=status_text,
             )
             if publisher is not None:
+                session.setdefault('push_result_views', {})[view] = ovl
                 publish_view(publisher, view, ovl, title, batch)
             ovl_rel = None
             if ctx.events.run_directory is not None:
@@ -921,6 +922,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 status_text=status_text,
             )
             if publisher is not None:
+                session.setdefault('push_result_views', {})[view] = ovl
                 publish_view(publisher, view, ovl, title, batch)
             ovl_rel = None
             if ctx.events.run_directory is not None:
@@ -1195,6 +1197,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 z_dir_uv=z_dir, delta_mm=None, gap_mm=gap_v, status_text=status_text,
             )
             if publisher is not None:
+                session.setdefault('push_result_views', {})[view] = ovl
                 publish_view(publisher, view, ovl, title, batch)
             ovl_rel = None
             if ctx.events.run_directory is not None:
@@ -1289,6 +1292,7 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 crop, label = _render_pickacc_fallback(annotated, image, targets, selected, principal, target_center=target_center)
             else:
                 label = f'{current.label} 放大'
+            session['push_pick_crop'] = crop
             publisher.publish('cam1', annotated, title=f'{title} 全图 {result}', batch_id=batch)
             publisher.publish('cam2', crop, title=f'{title} {label}', batch_id=batch)
         details = []
