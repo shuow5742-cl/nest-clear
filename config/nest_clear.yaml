@@ -222,6 +222,8 @@ camera_calibration:
   min_corner_ratio: 0.4  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.6
   saturation_level: 250
   max_saturated_fraction: 0.02
+  p99_low: 150  # 标定曝光自测推荐亮度区间
+  p99_high: 200
   glare_corner_margin_px: null  # null 自动取相邻角点间距的 1/4；整数为像素距离
   glare_blob_min_px: 2000
   max_rms_px: 2.0  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.25

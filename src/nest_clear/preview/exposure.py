@@ -5,6 +5,7 @@ import math
 import cv2
 import numpy as np
 
+from nest_clear.camcal.config import CameraCalibConfig
 from nest_clear.preview.analysis import detect_charuco
 from nest_clear.preview.focus import analyze_focus
 
@@ -33,7 +34,8 @@ def measure_exposure(image, config):
             'region': 'board' if count >= 3 and cv2.contourArea(hull) > 0 else 'center'}
 
 
-def select_exposure(rows, mode, max_saturated_fraction):
+def select_exposure(rows, mode, max_saturated_fraction, *,
+                    p99_low=CameraCalibConfig.p99_low, p99_high=CameraCalibConfig.p99_high):
     if not rows:
         return None, '没有有效扫描数据'
     threshold = max_saturated_fraction if mode == 'calibration' else .005
@@ -46,8 +48,14 @@ def select_exposure(rows, mode, max_saturated_fraction):
         best = max(r['corners'] for r in eligible)
         if not best:
             return None, '未检出标定板'
-        tied = sorted((r for r in eligible if r['corners'] >= .98 * best), key=lambda r: r['exposure_us'])
-        return tied[(len(tied)-1)//2], ''
+        tied = [r for r in eligible if r['corners'] >= .98 * best]
+        in_band = [r for r in tied if p99_low <= r['p99'] <= p99_high]
+        if in_band:
+            return max(in_band, key=lambda r: r['exposure_us']), ''
+        below_band = [r for r in tied if r['p99'] < p99_low]
+        if below_band:
+            return max(below_band, key=lambda r: r['p99']), ''
+        return min(tied, key=lambda r: r['p99']), ''
     if mode == 'brightness':
         return min(eligible, key=lambda r: (abs(r['p99']-220), r['exposure_us'])), ''
     raise ValueError('未知曝光自测模式')
@@ -87,7 +95,11 @@ def run_sweep(worker, settings, config, mode, *, progress=lambda _: None, cancel
             rows.append(row)
             progress(result)
         else:
-            chosen, reason = select_exposure(rows, mode, config.get('max_saturated_fraction', .01))
+            chosen, reason = select_exposure(
+                rows, mode, config.get('max_saturated_fraction', .01),
+                p99_low=config.get('p99_low', CameraCalibConfig.p99_low),
+                p99_high=config.get('p99_high', CameraCalibConfig.p99_high),
+            )
             result.update(state='done', recommendation=chosen, reason=reason)
     finally:
         try:

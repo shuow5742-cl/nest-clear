@@ -12,6 +12,7 @@ import yaml
 
 from .baseline.auto_config import AutoBaselineConfig
 from .baseline.tip_display import TipDisplayConfig
+from .camcal.config import CameraCalibConfig
 from .depth_config import DEFAULTS as DEPTH_DEFAULTS, METRICS
 from .guard import GuardError
 from .vision.exposure_gate import ExposureGateConfig
@@ -515,10 +516,11 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     """校验共享接口字段；缺省值由运行时 CameraCalibConfig 提供。"""
     integers = {"cols", "rows", "saturation_level", "glare_blob_min_px", "glare_min_lost_corners"}
     fractions = {"min_corner_ratio", "max_saturated_fraction", "min_coverage", "max_axis_scale_error"}
+    percentiles = {"p99_low", "p99_high"}
     numbers = {"square_mm", "marker_mm", "board_thickness_mm", "xy_limit_mm", "z_limit_mm",
                "grid_half_mm", "z_outer_mm", "z_inner_mm", "position_tolerance_mm", "max_rms_px",
                "max_image_rms_px", "max_repeat_px", "module_repeatability_mm", "repeat_drift_margin_mm", "solve_timeout_s"} | fractions
-    allowed = integers | numbers | {"dictionary", "start_xyz", "glare_corner_margin_px", "travel"}
+    allowed = integers | numbers | percentiles | {"dictionary", "start_xyz", "glare_corner_margin_px", "travel"}
     if not isinstance(data, dict):
         _fail("camera_calibration", "应为映射")
     if set(data) - allowed:
@@ -542,6 +544,9 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
         elif key in integers:
             if type(value) is not int or value < (2 if key in {"cols", "rows"} else 1) or (key == "saturation_level" and value > 255):
                 _fail(path, "整数超出允许范围")
+        elif key in percentiles:
+            if not 0 <= _number(value, path) <= 255:
+                _fail(path, "灰度应在 0 到 255 之间")
         else:
             n = _number(value, path)
             nonnegative = {"board_thickness_mm", "max_saturated_fraction", "max_axis_scale_error", "module_repeatability_mm", "repeat_drift_margin_mm"}
@@ -549,6 +554,8 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
                 _fail(path, "应为正数" + ("且不超过 1" if key in fractions else ""))
     if "travel" not in parsed:
         parsed["travel"] = DEFAULT_CAMERA_CALIBRATION_TRAVEL
+    if parsed.get("p99_low", CameraCalibConfig.p99_low) > parsed.get("p99_high", CameraCalibConfig.p99_high):
+        _fail("camera_calibration.p99_low", "不能大于 p99_high")
     defaults = {"square_mm": 5.0, "marker_mm": 3.75, "xy_limit_mm": 25.0,
                 "z_limit_mm": 5.0, "grid_half_mm": 20.0, "z_outer_mm": 5.0, "z_inner_mm": 2.5}
     v = {**defaults, **parsed}

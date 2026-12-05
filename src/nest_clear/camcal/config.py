@@ -30,3 +30,5 @@ class CameraCalibConfig:
     repeat_drift_margin_mm: float = 0.01
     max_axis_scale_error: float = 0.002
     min_coverage: float = 0.9
+    p99_low: float = 150
+    p99_high: float = 200
