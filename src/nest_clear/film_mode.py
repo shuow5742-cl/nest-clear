@@ -19,13 +19,21 @@ def read_mode(root):
 def write_mode(root, enabled):
     if type(enabled) is not bool:
         raise ValueError('模式须为布尔值')
-    path = Path(root) / 'state' / 'film_mode.json'
+    if not enabled:
+        from nest_clear import repeat_position_mode
+        if repeat_position_mode.state_path(root).exists():
+            repeat_position_mode.write_mode(root, False)
+    _write_state(Path(root) / 'state' / 'film_mode.json', {'enabled': enabled})
+
+
+def _write_state(path, value):
+    """原子保存状态文件，调用方负责跨进程互斥。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix='.film_mode_', delete=False) as stream:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, prefix=f'.{path.stem}_', delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump({'enabled': enabled}, stream)
+            json.dump(value, stream)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -58,12 +66,15 @@ def mode_lock(root):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def start_tray(root):
+def start_tray(root, *, include_repeat=False):
     """与界面切换互斥，先登记活动盘再读取模式。"""
     with mode_lock(root):
         enabled = read_mode(root)
+        if include_repeat:
+            from nest_clear import repeat_position_mode
+            repeat = enabled and repeat_position_mode.read_mode(root)
         (Path(root) / 'state' / 'film_tray.pid').write_text(str(os.getpid()), encoding='ascii')
-        return enabled
+        return (enabled, repeat) if include_repeat else enabled
 
 
 def tray_active(root, child_pid):

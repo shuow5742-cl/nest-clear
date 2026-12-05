@@ -325,3 +325,11 @@ pick_accuracy:
 # 主流程菲林测试：列出的目标不下发挑取坐标。
 test_mode:
   non_pickable: [T03, T06, T09, T12, T15, T18, T21, T24, T27, T30]
+
+repeat_position:
+  targets: [T00, T10, T33, T43, T16]
+  approach: same  # same：负 X/Y 同时靠近；four：分别从 X−、X+、Y−、Y+ 靠近
+  approach_offset_mm: 0.3
+  tolerance_px: 1.0
+  max_step_mm: 2.0
+  max_corrections: 8
