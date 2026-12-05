@@ -193,7 +193,7 @@ tool_calibration:  # 双相机对刀配置；目录保存当前补偿及两把�
       probe_offset_px: 7  # 像素，距针尖回退测量宽度的位置
       max_edge_width_px: 10.0  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 6.0
   position_tolerance_mm: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
-  tip_tolerance_mm: 0.04  # 用户 12-01 定对刀精度 0.04mm
+  tip_tolerance_mm: 0.02  # 用户 12-01 定 0.04mm；12-05 用户定收紧到 0.02mm 提升换针对刀精度
   consistency_tolerance_mm: 0.05  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.01
   change_z_min_mm: -42.0  # 用户 12-01 定换针对刀 Z 范围 -42~0
   max_moves: 60  # 换针对刀每会话移动硬上限，含探测、拆步和精对齐

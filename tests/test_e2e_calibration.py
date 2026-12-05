@@ -239,7 +239,7 @@ def test_finish_saves_compensation(rig, tool, monkeypatch):
     assert [words for addr, words in writes if addr == 40933] == [[r["task_id"]] for r in records]
     assert all(r["pc_tool_id"] == 2 for r in records)
     final = records[0][f"calibration{tool}_xyz"]
-    assert app.config.tool_calibration.tip_tolerance_mm == 0.04
+    assert app.config.tool_calibration.tip_tolerance_mm == 0.02
     assert all(abs(x - p - delta) <= 0.04 for x, p, delta in zip(final, P0, (0.5, 0.3, 0.2)))
     events = [json.loads(line) for line in next((path / 'runs').glob('*/*/events.jsonl')).read_text().splitlines()]
     assert not any(row["event"] == "tooltip_state" and row["phase"] in ("probe", "confirm_move", "in_range")

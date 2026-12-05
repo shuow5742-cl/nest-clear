@@ -284,7 +284,7 @@ def test_hard_move_limit(rig):
 def test_pending_probe_and_alignment_run_automatically(rig, tool):
     from nest_clear.flow.calibration import CheckPosition
     ctx, root = rig
-    assert ctx.config.tool_calibration.tip_tolerance_mm == 0.04
+    assert ctx.config.tool_calibration.tip_tolerance_mm == 0.02
     bb, cameras = setup(rig, tool, pending=True, offset=(-.2,-.2,0))
     codes = []
     for index in range(6):
