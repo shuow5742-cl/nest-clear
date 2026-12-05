@@ -105,11 +105,59 @@ def test_exposure_selection_and_failure_reasons():
         return {'exposure_us': exposure, 'corners': corners, 'p99': p99, 'saturated_fraction': sat}
     rows = [row(500, 90, 60), row(1000, 100, 120), row(2000, 99, 205),
             row(4000, 100, 220), row(8000, 110, 255, .02)]
-    assert select_exposure(rows, 'calibration', .01)[0]['exposure_us'] == 2000
+    assert select_exposure(rows, 'calibration', .01)[0]['exposure_us'] == 1000
     assert select_exposure(rows, 'brightness', .01)[0]['exposure_us'] == 4000
     assert '过曝' in select_exposure([row(1, 0, 255, .1)], 'calibration', .01)[1]
     assert '太暗' in select_exposure([row(1, 0, 50), row(2, 0, 90)], 'calibration', .01)[1]
     assert '未检出' in select_exposure([row(1, 0, 150)], 'calibration', .01)[1]
+
+
+def test_calibration_exposure_chooses_3085_from_field_scan():
+    from nest_clear.config import load_config
+    from nest_clear.preview.exposure import select_exposure
+
+    scan = [
+        (500, 29, 0, 123), (788, 46, 0, 300), (1242, 72, 0, 300),
+        (1957, 113, 0, 300), (3085, 177, 0, 300), (4862, 255, .094, 300),
+        (7663, 255, .277, 300), (12077, 255, .302, 300), (19035, 255, .319, 292),
+        (30000, 255, .433, 160),
+    ]
+    rows = [dict(exposure_us=us, p99=p99, saturated_fraction=sat, corners=corners)
+            for us, p99, sat, corners in scan]
+    config = load_config('config/nest_clear.yaml').camera_calibration
+    chosen, reason = select_exposure(rows, 'calibration', config['max_saturated_fraction'],
+                                     p99_low=config['p99_low'], p99_high=config['p99_high'])
+    assert chosen['exposure_us'] == 3085
+    assert reason == ''
+
+
+@pytest.mark.parametrize('levels,expected', [
+    pytest.param([149, 201, 240], 1, id='band-empty-with-below-and-above'),
+    pytest.param([135, 145, 140], 2, id='all-below-prefer-highest-p99'),
+    pytest.param([221, 210, 220], 2, id='all-above-prefer-lowest-p99'),
+    pytest.param([200, 150, 149], 2, id='band-inclusive-prefer-longest-exposure'),
+])
+def test_calibration_exposure_band_choices(levels, expected):
+    from nest_clear.preview.exposure import select_exposure
+
+    rows = [dict(exposure_us=us, p99=p99, saturated_fraction=0, corners=100)
+            for us, p99 in enumerate(levels, 1)]
+    rows.append(dict(exposure_us=4, p99=175, saturated_fraction=0, corners=97))
+    assert select_exposure(rows, 'calibration', .01) == (rows[expected - 1], '')
+
+
+@pytest.mark.parametrize('values,key', [
+    ({'p99_low': '150'}, 'p99_low'),
+    ({'p99_low': -1}, 'p99_low'),
+    ({'p99_high': 256}, 'p99_high'),
+    ({'p99_low': 200, 'p99_high': 150}, 'p99_low'),
+])
+def test_calibration_exposure_band_config_validation(values, key):
+    from nest_clear.config import _camera_calibration
+    from nest_clear.guard import GuardError
+
+    with pytest.raises(GuardError, match=rf'camera_calibration\.{key}'):
+        _camera_calibration(values)
 
 
 def test_exposure_scan_restore_and_settle():
@@ -123,8 +171,9 @@ def test_exposure_scan_restore_and_settle():
     def measure(value, _):
         return {'p99': min(255, int(value/20)), 'corners': 50 if value < 8000 else 60,
                 'saturated_fraction': .1 if value >= 8000 else 0, 'sharpness': 1}
-    result = run_sweep(camera, settings, {}, 'calibration', measure=measure, progress=lambda v: seen.append(v['index']))
-    assert result['state'] == 'done' and result['recommendation']['exposure_us'] == pytest.approx(1000)
+    result = run_sweep(camera, settings, {'p99_low': 95, 'p99_high': 105}, 'calibration',
+                       measure=measure, progress=lambda v: seen.append(v['index']))
+    assert result['state'] == 'done' and result['recommendation']['exposure_us'] == pytest.approx(2000)
     assert camera.readback['exposure_us'] == 5000 and camera.captures == 10 and max(seen) == 5
     camera.captures = 0
     result = run_sweep(camera, settings, {}, 'brightness', measure=measure, cancelled=lambda: camera.captures >= 2)

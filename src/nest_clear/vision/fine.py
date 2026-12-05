@@ -20,6 +20,7 @@ class FineResult:
     offset_mm: float | None = None
     identity: tuple[float, float, float] | None = None
     box_candidate_count: int = 0
+    reason: str | None = None
 
 
 def fine_camera_xy(target_xyz: tuple[float, float, float], pose: tuple[float, float, float],

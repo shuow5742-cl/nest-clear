@@ -103,6 +103,22 @@ def module_points(targets, pose, calibration):
     return {t.index: pixel_to_module(*t.ring_uv, pose, calibration) for t in targets}
 
 
+def cross_rejection_reason(target, refined_uv, quality, *, gross_tol_mm, fit_tol_mm):
+    """按挑取精度标定的判据检查精化结果。"""
+    if refined_uv is None or not quality or not quality.get('ok'):
+        return '十字识别质量差：请清洁或更换靶纸'
+    ring_cross_mm = quality.get('ring_cross_mm')
+    if ring_cross_mm is None:
+        ring_cross_mm = target.cross_error_mm
+    if ring_cross_mm > gross_tol_mm:
+        return '目标识别质量差'
+    rms_mm = quality.get('rms_mm')
+    gap_mm = quality.get('gap_mm')
+    if rms_mm is None or rms_mm > fit_tol_mm or (gap_mm is not None and gap_mm > fit_tol_mm):
+        return '十字识别质量差：请清洁或更换靶纸'
+    return None
+
+
 def refine_cross_center(gray, target):
     """在原图上沿十字四段臂（圆环外侧约 2.4–4.6 mm）拟合直线并求交点。
 

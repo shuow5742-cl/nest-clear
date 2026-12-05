@@ -301,7 +301,8 @@ class Application:
             detector = detector or (HairDetector(config.vision.hair_detector, calibration, config.scan.z, config.vision.scale_z_bin_mm) if config.vision.detector == "hair" else StubDetector([PixelTarget(*pixel) for pixel in config.vision.pixels]))
             write_meta(self.events, Path(config_path), calibration_path, config, self.camera, detector, self.path, self.calib_camera, assembly)
             vision = VisionWorker(
-                detector, calibration, config.vision.dedup_radius_mm, config.vision.max_targets, config.vision
+                detector, calibration, config.vision.dedup_radius_mm, config.vision.max_targets, config.vision,
+                pick_accuracy=config.pick_accuracy,
             )
             vision = assembly.vision(vision, config, self.path, self.events)
             self.vision = vision

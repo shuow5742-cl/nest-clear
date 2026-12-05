@@ -4,6 +4,7 @@ import math
 import numpy as np
 
 from nest_clear.guard import GuardError
+from nest_clear.tooloffset.detection import cross_rejection_reason
 from nest_clear.tooloffset.session import Session as OffsetSession, film_calibration, fit_similarity
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.geometry import pixel_to_module
@@ -201,22 +202,12 @@ class Session(OffsetSession):
             return self._fail(f'无法识别目标 T{self.current:02d}')
         if self.cfg.get('target_center') == 'cross':
             if hasattr(target, 'cross_quality'):
-                q = target.cross_quality
-                refined = getattr(target, 'cross_refined_uv', None)
-                if refined is None or not q or not q.get('ok'):
-                    return self._fail('十字识别质量差：请清洁或更换靶纸')
-                ring_cross_mm = q.get('ring_cross_mm')
-                if ring_cross_mm is None:
-                    ring_cross_mm = target.cross_error_mm
-                if ring_cross_mm > self.cfg['cross_gross_tol_mm']:
-                    return self._fail('目标识别质量差')
-                rms_mm = q.get('rms_mm')
-                gap_h = q.get('gap_h_mm')
-                gap_v = q.get('gap_v_mm')
-                gap_mm = q.get('gap_mm')
-                fit_tol = self.cfg['cross_fit_tol_mm']
-                if rms_mm is None or rms_mm > fit_tol or (gap_mm is not None and gap_mm > fit_tol):
-                    return self._fail('十字识别质量差：请清洁或更换靶纸')
+                reason = cross_rejection_reason(
+                    target, getattr(target, 'cross_refined_uv', None), target.cross_quality,
+                    gross_tol_mm=self.cfg['cross_gross_tol_mm'], fit_tol_mm=self.cfg['cross_fit_tol_mm'],
+                )
+                if reason is not None:
+                    return self._fail(reason)
             elif target.cross_error_mm > self.cfg['cross_gross_tol_mm']:
                 return self._fail('目标识别质量差')
         else:

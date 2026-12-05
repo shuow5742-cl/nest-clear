@@ -98,7 +98,8 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                           fine_xyz=result.target_xyz,
                           coarse_fine_delta_mm=[b - a for a, b in zip(coarse_target.target.xyz, result.target_xyz)] if coarse_target and result.target_xyz is not None else None,
                           offset_mm=math.dist(coarse_target.target.xyz[:2], result.target_xyz[:2]) if coarse_target and result.target_xyz is not None else None,
-                          failure_reason=None if result.status in ("ok", "fine_covered", "fine_hard") else result.status)
+                          failure_reason=None if result.status in ("ok", "fine_covered", "fine_hard")
+                          else getattr(result, "reason", None) or result.status)
         ctx.events.emit("detection", **fields)
     except Exception:
         logger.exception("检测事件记录失败")
@@ -449,7 +450,7 @@ class FinishCapture(Instant):
         coarse_target = cycle.current_target() if stage == "fine" else None
         if stage == "coarse":
             if film:
-                cycle.film_non_pickable_count = sum(o.status == "rejected" for o in detection["observations"])
+                cycle.film_non_pickable_count = sum(o.reason == "不可去" for o in detection["observations"])
             elif pushing:
                 review = any(a["view_index"] == view and a["done"] and a["outcome"] is None
                              for a in cycle.attempts_ledger)
