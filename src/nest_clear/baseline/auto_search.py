@@ -266,6 +266,21 @@ class AutoSearch:
                 clearance=self.current.clearance.reproject(self.mm_per_px, self.guard_jacobians),
             )
 
+    def _upper_z_ceiling(self, current):
+        ceilings = []
+        for name in VIEWS:
+            uv = current.views[name]['uv']
+            if uv is None:
+                detail = _missing_tip_details(current, (name,))
+                raise AutoBaselineFailed(f'{detail}未识别到针尖，无法预测 Z 上限，请调整视野')
+            # Before the first Z probe, assume motion toward the top edge in
+            # both views at their calibrated pixel/mm scale.
+            slope = self.vertical_slopes.get(name, -1 / self.mm_per_px[name])
+            margin = uv[1] - self.cfg.edge_margin_px
+            ceiling = current.xyz[2] + max(0., margin) / -slope if slope < 0 else current.xyz[2] if margin < 0 else math.inf
+            ceilings.append(ceiling)
+        return min(ceilings)
+
     def constrain_z(self, target, *, center=False, clip_upper=False):
         current = self.current
         z = current.xyz[2]
@@ -291,19 +306,7 @@ class AutoSearch:
                         f'（{current.clearance.mode}），请抬高工具或检查标准尖'
                     )
         if want > z:
-            ceilings = []
-            for name in VIEWS:
-                uv = current.views[name]['uv']
-                if uv is None:
-                    detail = _missing_tip_details(current, (name,))
-                    raise AutoBaselineFailed(f'{detail}未识别到针尖，无法预测 Z 上限，请调整视野')
-                # Before the first Z probe, assume motion toward the top edge in
-                # both views at their calibrated pixel/mm scale.
-                slope = self.vertical_slopes.get(name, -1 / self.mm_per_px[name])
-                margin = uv[1] - self.cfg.edge_margin_px
-                ceiling = z + max(0., margin) / -slope if slope < 0 else z if margin < 0 else math.inf
-                ceilings.append(ceiling)
-            ceiling = min(ceilings)
+            ceiling = self._upper_z_ceiling(current)
             if max(want, float(np.float32(want))) > ceiling:
                 allowed = max(z, self.wire_inside(ceiling, lower=False))
                 self.record_z_limit(want, allowed, '两路相机图像上边缘')
@@ -381,7 +384,7 @@ class AutoSearch:
         else:
             samples = [z_probe]
             for axis in (0, 1):
-                lo, hi = self.travel[axis]
+                lo, hi = self.axis_bounds(z_probe.xyz, axis) if self.origin is not None else self.travel[axis]
                 start = z_probe.xyz[axis]
                 direction = 1 if hi - start >= start - lo else -1
                 avail = (hi - start) if direction > 0 else (start - lo)
@@ -619,6 +622,13 @@ class AutoSearch:
 
     def accepted(self, sample, ratio):
         return self.score(sample) >= ratio and all(self.edge_ok(sample, n) for n in VIEWS)
+
+    def is_initially_focused(self, sample):
+        """未做 XY 扫峰前的单点离焦判定：两路均识别、有有效清晰度且边缘宽度在 focus_max_px 内。"""
+        return all(
+            self.edge_ok(sample, n) and sample.views[n].get('focus') is not None
+            for n in VIEWS
+        )
 
     def focus_failure(self, sample, threshold=None):
         ratios = self.ratios(sample)

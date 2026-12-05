@@ -679,6 +679,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "scale_mode_relative_tol": 0.03,
             "safety_margin_fallback_mm": 0.15,
         },
+        "prefocus": {
+            "enabled": True,
+            "focus_ratio": 0.7,
+            "skip_edge_px": 3.0,
+        },
         "cone_depth": {
             "z_min_mm": -42.0,
             "z_max_mm": 0.0,
@@ -825,6 +830,15 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if align_cfg["max_jacobian_condition"] < 1.0:
         _fail("tool_offset.align.max_jacobian_condition", "条件数门限须 >= 1.0")
     offset["align"] = align_cfg
+    prefocus_raw = offset["prefocus"] if isinstance(offset["prefocus"], dict) else _fail("tool_offset.prefocus", "应为映射")
+    prefocus_cfg = _mapping({**new_offset_defaults["prefocus"], **prefocus_raw}, "tool_offset.prefocus", list(new_offset_defaults["prefocus"]))
+    if type(prefocus_cfg["enabled"]) is not bool:
+        _fail("tool_offset.prefocus.enabled", "须为布尔值")
+    prefocus_cfg["focus_ratio"] = _number(prefocus_cfg["focus_ratio"], "tool_offset.prefocus.focus_ratio", True)
+    if prefocus_cfg["focus_ratio"] > 1.0:
+        _fail("tool_offset.prefocus.focus_ratio", "须满足 0 < focus_ratio ≤ 1")
+    prefocus_cfg["skip_edge_px"] = _number(prefocus_cfg["skip_edge_px"], "tool_offset.prefocus.skip_edge_px", True)
+    offset["prefocus"] = prefocus_cfg
     cd_raw = offset["cone_depth"] if isinstance(offset["cone_depth"], dict) else _fail("tool_offset.cone_depth", "应为映射")
     cd_cfg = _mapping({**new_offset_defaults["cone_depth"], **cd_raw}, "tool_offset.cone_depth", list(new_offset_defaults["cone_depth"]))
     for key in ("z_min_mm", "z_max_mm", "board_thickness_sign"):
