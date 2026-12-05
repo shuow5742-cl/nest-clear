@@ -25,9 +25,13 @@ def pickacc_demo(state, stamp, *, pick_accuracy=None):
     import csv
     project = Path(__file__).resolve().parents[3]
     if pick_accuracy is None:
-        import yaml
-        with (project / 'config/nest_clear.yaml').open(encoding='utf-8') as stream:
-            pick_accuracy = yaml.safe_load(stream).get('pick_accuracy', {})
+        try:
+            import yaml
+        except ImportError:  # 界面进程用系统 Python，可能没有 PyYAML：演示数据退回默认塞尺厚度
+            pick_accuracy = {}
+        else:
+            with (project / 'config/nest_clear.yaml').open(encoding='utf-8') as stream:
+                pick_accuracy = yaml.safe_load(stream).get('pick_accuracy', {})
     feeler = pick_accuracy.get('feeler_gauge_mm', DEFAULT_FEELER_GAUGE_MM)
     path = project / 'docs/pick_test_film/targets.csv'
     with path.open(encoding='utf-8', newline='') as stream:
