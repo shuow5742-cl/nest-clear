@@ -287,6 +287,10 @@ tool_offset:
     max_jacobian_rms_px: 2.0
     max_jacobian_condition: 300.0
     frame_std_max_px: 0.3
+  prefocus:
+    enabled: true  # 对刀相机阶段先离焦判定+XY 聚焦再 Z 居中，false 时沿用旧流程
+    focus_ratio: 0.7  # 预对焦合格线 = 本次扫描清晰度峰值的 70%（够用即可，不影响对刀基准 0.9）
+    skip_edge_px: 3.0  # 两路工具尖边缘宽度都 ≤ 此值时跳过 XY 聚焦，某路 > 此值才聚焦
 
 pick_accuracy:
   sheet: v6  # 12-02 用户定：V5 第一排不可达，改 V6；v5/v4/v3/v2 仍可选

@@ -580,6 +580,190 @@ class ToolOffsetWorker(AsyncRequestWorker):
             'size': (w, h),
         }
 
+    def _execute_prefocus_step(self, payload):
+        """执行 90 工具偏移标定的预对焦 / Z 居中单步采图测量；完成时立即衔接 align_step。"""
+        from dataclasses import replace as dc_replace
+        from nest_clear.baseline import ref_cone_guard
+        from nest_clear.baseline.auto_capture import FocusCapture
+        from nest_clear.baseline.auto_search import AutoBaselineFailed, VIEWS
+        from nest_clear.tooloffset.ref_tip_side import render_tooloffset_side_overlay, station_ref_config
+
+        ctx, session = payload['context'], payload['session']
+        images = payload['images']
+        step_idx = int(payload['step_index'])
+        prefocus_session = payload['prefocus_session']
+        actual = tuple(float(v) for v in payload['actual'])
+        subdir = payload.get('subdir', 'tooloffset')
+        cone_config = station_ref_config(ctx.config)
+
+        capture = getattr(prefocus_session, '_focus_capture', None)
+        if capture is None:
+            capture = FocusCapture(ctx.config.tool_calibration.detection, prefocus_session.cfg)
+            prefocus_session._focus_capture = capture
+
+        rep_images = {}
+        for view in VIEWS:
+            view_frames = list(images.frames.get(view, ()))
+            if not view_frames:
+                view_frames = [images[view]]
+            rep_images[view] = view_frames[len(view_frames) // 2]
+
+        sample = capture.measure(images, actual)
+        if prefocus_session.cfg.ref_cone_guard == 'required':
+            prefocus_session.update_guard_jacobians(sample)
+            clearance = ref_cone_guard.measure_ref_cone(
+                images.frames,
+                sample.views,
+                prefocus_session.mm_per_px,
+                prefocus_session.guard_jacobians,
+                cone_config=cone_config,
+            )
+            sample = dc_replace(sample, clearance=clearance)
+
+        error_reason = None
+        target = None
+        try:
+            target = prefocus_session.step(sample)
+        except AutoBaselineFailed as exc:
+            error_reason = str(exc)
+
+        sample = prefocus_session.current or sample
+        ratios = prefocus_session.ratios(sample)
+        accepted = prefocus_session.step_accepted(sample)
+        phase = prefocus_session.phase_name()
+        stage_label = prefocus_session.stage_label()
+        views_summary = {
+            name: {
+                'uv': sample.views[name]['uv'],
+                'focus': sample.views[name]['focus'],
+                'edge': sample.views[name]['edge'],
+                'ratio': ratios[name],
+                'edge_ok': bool(prefocus_session.edge_ok(sample, name)),
+            }
+            for name in VIEWS
+        }
+        ev = (
+            sample.clearance.evaluation
+            if sample.clearance is not None and sample.clearance.evaluation is not None
+            else prefocus_session.guard_evaluation
+        )
+        gap_mm = float(ev.conservative_gap_mm) if ev is not None else None
+        lift_info = prefocus_session.last_lift_info
+        guard_error_kind = prefocus_session.guard_error_kind
+
+        step_entry = {
+            'step': step_idx,
+            'phase': phase,
+            'stage': stage_label,
+            'substage': prefocus_session.stage,
+            'round': int(prefocus_session.round),
+            'actual_xyz': list(actual),
+            'target_xyz': list(target) if target is not None else None,
+            'accepted': accepted,
+            'views': views_summary,
+            'gap_mm': gap_mm,
+            'predicted_gap_mm': prefocus_session.guard_predicted_mm,
+            'lifted': lift_info is not None,
+            'lift_reason': lift_info['reason'] if lift_info else None,
+        }
+        prefocus_session.step_history.append(step_entry)
+
+        # 预对焦完成 -> 同一组 5 帧直接进入姿态探测第一步，零多余 PLC 往返
+        if error_reason is None and target is None:
+            align_res = self._execute_align_step(payload)
+            return {
+                'ok': True,
+                'done': True,
+                'phase': phase,
+                'stage_label': stage_label,
+                'substage': prefocus_session.stage,
+                'accepted': accepted,
+                'views': views_summary,
+                'gap_mm': gap_mm,
+                'predicted_gap_mm': prefocus_session.guard_predicted_mm,
+                'lift_info': lift_info,
+                'step_entry': step_entry,
+                'align_result': align_res,
+            }
+
+        raw_paths = {}
+        ovl_paths = {}
+        try:
+            for view in VIEWS:
+                view_frames = list(images.frames.get(view, ()))
+                raw_paths[view] = []
+                for f_idx, frame in enumerate(view_frames, 1):
+                    raw_rel = None
+                    if ctx.events.run_directory is not None:
+                        raw_file = (
+                            ctx.events.run_directory
+                            / subdir
+                            / session['directory']
+                            / f'prefocus_s{step_idx:02d}_{view}_f{f_idx}_raw.png'
+                        )
+                        raw_rel = self._save_image_async(raw_file, frame, ctx.events.directory)
+                    raw_paths[view].append(raw_rel)
+        finally:
+            images.frames.clear()
+
+        publisher = calibration_publisher(ctx)
+        batch = f"{subdir}-{session['directory']}-prefocus-{step_idx}"
+        if error_reason is not None:
+            status_text = f'{stage_label}失败'
+        elif lift_info is not None:
+            status_text = f'{stage_label} · 抬 Z'
+        else:
+            status_text = stage_label
+        title = f"工具{session['tool']} 工具偏移 {status_text} 第{step_idx}步"
+
+        for view in VIEWS:
+            t_uv = tuple(sample.views[view]['uv']) if sample.views[view]['uv'] is not None else None
+            cone = getattr(sample.clearance, view).cone if sample.clearance is not None else None
+            r_uv = tuple(cone.point_uv) if (cone is not None and cone.ok and cone.point_uv is not None) else None
+            gap_v = getattr(sample.clearance, view).mm if sample.clearance is not None else None
+            ovl = render_tooloffset_side_overlay(
+                rep_images[view],
+                view,
+                tool_uv=t_uv,
+                ref_uv=r_uv,
+                z_dir_uv=None,
+                delta_mm=None,
+                gap_mm=gap_v,
+                status_text=status_text,
+            )
+            if publisher is not None:
+                publish_view(publisher, view, ovl, title, batch)
+            ovl_rel = None
+            if ctx.events.run_directory is not None:
+                ovl_file = (
+                    ctx.events.run_directory
+                    / subdir
+                    / session['directory']
+                    / f'prefocus_s{step_idx:02d}_{view}_ovl.png'
+                )
+                ovl_rel = self._save_image_async(ovl_file, ovl, ctx.events.directory)
+            ovl_paths[view] = ovl_rel
+            write_tip_images(ctx.events.directory, f'tooloffset_{view}_latest', ovl)
+
+        return {
+            'ok': error_reason is None,
+            'done': False,
+            'reason': error_reason or '',
+            'guard_error_kind': guard_error_kind,
+            'phase': phase,
+            'stage_label': stage_label,
+            'substage': prefocus_session.stage,
+            'target': list(target) if target is not None else None,
+            'accepted': accepted,
+            'views': views_summary,
+            'gap_mm': gap_mm,
+            'predicted_gap_mm': prefocus_session.guard_predicted_mm,
+            'lift_info': lift_info,
+            'step_entry': step_entry,
+            'raw_paths': raw_paths,
+            'overlay_paths': ovl_paths,
+        }
+
     def _execute_align_step(self, payload):
         """在后台线程保存对刀原始图像、同时检测五帧工具尖与标定尖，并计算本轮对准/防撞结果。"""
         from nest_clear.tooloffset.alignment import solve_view_delta, view_gap_mm
@@ -1049,6 +1233,8 @@ class ToolOffsetWorker(AsyncRequestWorker):
                 pass
         if payload.get('operation') == 'triangulate_shot':
             return self._execute_triangulate_shot(payload)
+        if payload.get('operation') == 'prefocus_step':
+            return self._execute_prefocus_step(payload)
         if payload.get('operation') == 'align_step':
             return self._execute_align_step(payload)
         if payload.get('operation') == 'cone_focus_shot':

@@ -62,6 +62,7 @@ def _write_session_record(ctx, session, outcome, reason=None):
         'replies': session.get('replies', []),
         'commands': session.get('commands', []),
         'triangulation': session.get('triangulation_record'),
+        'prefocus': session.get('prefocus_record'),
         'alignment': session.get('alignment_record'),
         'p0_xyz_mm': session.get('p0'),
         'p_final_xyz_mm': session.get('p_final'),
@@ -209,6 +210,8 @@ class ToolOffset(DeviceSampling):
                 }
             if s.get('triangulation_state') is not None:
                 fields['triangulation'] = s['triangulation_state']
+            if s.get('prefocus_state') is not None:
+                fields['prefocus'] = s['prefocus_state']
             if s.get('alignment_state') is not None:
                 fields['alignment'] = s['alignment_state']
             if s.get('p0') is not None:
@@ -427,6 +430,11 @@ class ToolOffset(DeviceSampling):
                     'current_exposure_us': None,
                     'align_session': None,
                     'alignment_state': None,
+                    'prefocus_enabled': bool(ctx.config.tool_offset.get('prefocus', {}).get('enabled', True)) and not cone_depth,
+                    'prefocus_session': None,
+                    'prefocus_state': None,
+                    'prefocus_record': None,
+                    'prefocus_done': False,
                     'triangulation_record': None,
                     'alignment_record': None,
                     'p0': None,
@@ -517,8 +525,8 @@ class ToolOffset(DeviceSampling):
                 if s['phase'] == 'wait_tool_start':
                     s['tool'] = tool
                     s['old_offset_xy'] = list(ctx.config.tools[tool - 1][:2])
-                    s['phase'] = 'probing'
-                elif s['phase'] in ('probing', 'aligning', 'approaching'):
+                    s['phase'] = 'prefocus' if s.get('prefocus_enabled') else 'probing'
+                elif s['phase'] in ('prefocus', 'z_center', 'probing', 'aligning', 'approaching'):
                     if s['tool'] != tool:
                         return self.fail(f"标定工具 {s['tool']} 过程中收到另一把工具功能码 {func}", code='TOOLOFFSET-TOOL-MISMATCH', where='工具功能码检查')
                 else:
@@ -526,7 +534,14 @@ class ToolOffset(DeviceSampling):
                 self.stage = 'settle_tool'
                 self._settler = None
                 self.samples, self.round, self.next_read = [], 0, 0.0
-                label = '读取初始坐标 P0' if s['align_session'] is None else ('检查 Z 逼近到位' if s['phase'] == 'approaching' else '检查工具到位')
+                if s['phase'] in ('prefocus', 'z_center'):
+                    label = (
+                        '读取初始坐标 P0'
+                        if s.get('prefocus_session') is None
+                        else ('检查 Z 居中到位' if s['phase'] == 'z_center' else '检查预对焦到位')
+                    )
+                else:
+                    label = '读取初始坐标 P0' if s['align_session'] is None else ('检查 Z 逼近到位' if s['phase'] == 'approaching' else '检查工具到位')
                 self.publish(s['phase'], label)
                 return Status.RUNNING
 
@@ -818,10 +833,14 @@ class ToolOffset(DeviceSampling):
 
             if self.stage == 'settle_tool':
                 is_cone = bool(s.get('cone_depth_mode'))
+                in_prefocus = bool(s.get('prefocus_enabled') and not s.get('prefocus_done'))
+                prefocus_sess = s.get('prefocus_session') if in_prefocus else None
                 align_sess = s.get('align_session')
                 approach_sess = s.get('cone_approach_session')
                 if is_cone and s['phase'] == 'approaching' and approach_sess is not None:
                     expected = approach_sess.last_target
+                elif in_prefocus:
+                    expected = prefocus_sess.target if prefocus_sess is not None else None
                 else:
                     expected = align_sess.last_target if align_sess is not None else None
                 tol = ctx.config.tool_offset['align']['position_tolerance_mm']
@@ -830,8 +849,12 @@ class ToolOffset(DeviceSampling):
                     return Status.RUNNING
                 res = self.last_settle
                 if res is not None:
+                    arrival_stage = (
+                        'approach' if (is_cone and s['phase'] == 'approaching')
+                        else (s['phase'] if in_prefocus else 'tool')
+                    )
                     entry = {'task_id': bb.read('task_id'), 'request_func': bb.read('request_func'),
-                             'stage': 'approach' if (is_cone and s['phase'] == 'approaching') else 'tool',
+                             'stage': arrival_stage,
                              'actual': list(res.xyz), 'target': list(expected) if expected is not None else None,
                              **res.to_record()}
                     s.setdefault('arrivals', []).append(entry)
@@ -840,7 +863,8 @@ class ToolOffset(DeviceSampling):
                     if is_cone:
                         return self.fail_cone_tool('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查')
                     else:
-                        return self.fail('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where='100/110 坐标稳定检查', hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
+                        where_settle = f"100/110 {'Z 居中' if s['phase'] == 'z_center' else '预对焦'}坐标稳定检查" if in_prefocus else '100/110 坐标稳定检查'
+                        return self.fail('对刀拍照前模组坐标未停稳', code='TOOLOFFSET-SETTLE', where=where_settle, hint='检查模组振动、PLC 到位时序与 jitter_tol_mm。')
                 actual = res.xyz if res is not None else actual
                 self.actual = actual
                 if is_cone:
@@ -854,19 +878,28 @@ class ToolOffset(DeviceSampling):
                         )
                     if expected is not None and any(abs(a - b) > tol for a, b in zip(actual, expected)):
                         s['cone_warnings'].append(f'工具到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm')
+                elif in_prefocus and expected is not None:
+                    if any(abs(a - b) > tol for a, b in zip(actual, expected)):
+                        stage_cn = 'Z 居中' if s['phase'] == 'z_center' else '预对焦'
+                        return self.fail(f'{stage_cn}到位超差：期望 {expected}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where=f'100/110 {stage_cn}到位核对', hint='检查 PLC 运动控制与到位公差。')
                 elif align_sess is not None and align_sess.last_target is not None:
                     if any(abs(a - b) > tol for a, b in zip(actual, align_sess.last_target)):
                         return self.fail(f'工具到位超差：期望 {align_sess.last_target}，实际 {actual}，公差 {tol} mm', code='TOOLOFFSET-ARRIVAL', where='100/110 工具到位核对', hint='检查 PLC 运动控制与到位公差。')
                 from nest_clear.baseline.runout import FRAME_COUNT
                 self.align_std_recaptures = 0
                 self.align_expected_target = expected if expected is not None else actual
+                frames_per_view = (
+                    prefocus_sess.cfg.scan_frames_per_view
+                    if (in_prefocus and prefocus_sess is not None and prefocus_sess.stage in ('scan_x', 'scan_y'))
+                    else FRAME_COUNT
+                )
                 self.start_call('calib_camera', {
                     'task_id': bb.read('task_id'),
                     'request_func': bb.read('request_func'),
                     'actual': actual,
                     'target': self.align_expected_target,
                     'iteration': s['shots'] + 1,
-                    'frames_per_view': FRAME_COUNT,
+                    'frames_per_view': frames_per_view,
                     'capture_after': time.monotonic(),
                 }, 'tooloffset_calib_images')
                 self.stage = 'capture_tool'
@@ -908,6 +941,38 @@ class ToolOffset(DeviceSampling):
                         station_z_max_mm=tc.station_z_max_mm,
                         scales_um_per_px=station_scales_um_per_px(view_settings()),
                     )
+                if s.get('prefocus_enabled') and not s.get('prefocus_done'):
+                    if s['prefocus_session'] is None:
+                        from nest_clear.baseline.session import station_scales_um_per_px
+                        from nest_clear.tooloffset.prefocus import ToolPrefocusSearch
+                        tc = ctx.config.tool_calibration
+                        scales = station_scales_um_per_px(view_settings())
+                        mm_per_px = {name: scale / 1000.0 for name, scale in scales.items()}
+                        pf_cfg = ctx.config.tool_offset.get('prefocus', {})
+                        s['prefocus_session'] = ToolPrefocusSearch(
+                            tc.auto_baseline,
+                            align_clearance_mm=float(ctx.config.tool_offset['align']['align_clearance_mm']),
+                            focus_ratio=float(pf_cfg.get('focus_ratio', 0.7)),
+                            skip_edge_px=float(pf_cfg.get('skip_edge_px', 3.0)),
+                            mm_per_px=mm_per_px,
+                            station_xy_half_mm=tc.station_xy_half_mm,
+                            station_z_max_mm=tc.station_z_max_mm,
+                        )
+                    self.start_call('tooloffset', {
+                        'operation': 'prefocus_step',
+                        'subdir': 'tooloffset',
+                        'cone_depth_mode': False,
+                        'images': bb.read('tooloffset_calib_images'),
+                        'actual': self.actual,
+                        'step_index': s['shots'] + 1,
+                        'context': ctx,
+                        'session': s,
+                        'prefocus_session': s['prefocus_session'],
+                        'align_session': s['align_session'],
+                        'task_id': bb.read('task_id'),
+                    }, 'tooloffset_prefocus_step')
+                    self.stage = 'detect_prefocus'
+                    return Status.RUNNING
                 self.start_call('tooloffset', {
                     'operation': 'align_step',
                     'subdir': 'conedepth' if s.get('cone_depth_mode') else 'tooloffset',
@@ -922,6 +987,15 @@ class ToolOffset(DeviceSampling):
                 }, 'tooloffset_align_step')
                 self.stage = 'detect_tool'
                 return Status.RUNNING
+
+            if self.stage == 'detect_prefocus':
+                status = self.tick_call()
+                if status == Status.RUNNING:
+                    return Status.RUNNING
+                if status == Status.FAILURE:
+                    stage_cn = 'Z 居中' if s['phase'] == 'z_center' else '预对焦'
+                    return self.fail(f'{stage_cn}检测或计算失败：' + str(bb.read('error')), code='TOOLOFFSET-PREFOCUS', where=f'100/110 {stage_cn}', hint='检查对刀相机背光、对焦与工具位置。')
+                return self._handle_tool_prefocus()
 
             if self.stage == 'detect_tool':
                 status = self.tick_call()
@@ -1459,6 +1533,96 @@ class ToolOffset(DeviceSampling):
                 where=f"工具 {s['tool']} Z 逼近识别（第 {s['shots']} 步）",
             )
         return self._finish_cone_approach_decision(res['decision'])
+
+    def _handle_tool_prefocus(self):
+        bb, ctx = self._blackboard, self.ctx
+        s = bb.read('tooloffset_session')
+        res = bb.read('tooloffset_prefocus_step')
+        pf = s['prefocus_session']
+        tool = s['tool']
+
+        record = s.get('prefocus_record') or {'steps': []}
+        s['prefocus_record'] = record
+        if res.get('step_entry') is not None:
+            record['steps'].append(res['step_entry'])
+        record.update({
+            'initial_xyz': list(pf.initial) if pf.initial is not None else None,
+            'initial_focus_ok': pf.initial_focus_ok,
+            'skipped_initial_xy': pf.skipped_initial_xy,
+            'z_centered': pf.z_centered,
+            'refocused_after_z': pf.refocused_after_z,
+            'lift_count': pf.lift_count,
+            'moves': pf.moves,
+        })
+
+        s['prefocus_state'] = {
+            'step': len(record['steps']),
+            'phase': res.get('phase', 'prefocus'),
+            'stage': res.get('stage_label', '预对焦'),
+            'substage': res.get('substage'),
+            'accepted': bool(res.get('accepted')),
+            'views': res.get('views', {}),
+            'gap_mm': res.get('gap_mm'),
+            'predicted_gap_mm': res.get('predicted_gap_mm'),
+            'target_xyz': res.get('target'),
+            'lifted': res.get('lift_info') is not None,
+            'overlay_paths': res.get('overlay_paths', {}),
+        }
+        ctx.events.emit(
+            'tooloffset_prefocus',
+            task_id=bb.read('task_id'),
+            tool=tool,
+            phase=res.get('phase', 'prefocus'),
+            stage=res.get('stage_label', '预对焦'),
+            substage=res.get('substage'),
+            actual_xyz=list(self.actual),
+            target_xyz=res.get('target'),
+            accepted=bool(res.get('accepted')),
+            views=res.get('views', {}),
+            gap_mm=res.get('gap_mm'),
+            predicted_gap_mm=res.get('predicted_gap_mm'),
+            lifted=res.get('lift_info') is not None,
+        )
+
+        if not res.get('ok'):
+            stage_label = res.get('stage_label') or '预对焦'
+            is_collision = res.get('guard_error_kind') == '间隙不足'
+            return self.fail(
+                res.get('reason') or f'{stage_label}失败',
+                code='TOOLOFFSET-COLLISION' if is_collision else 'TOOLOFFSET-PREFOCUS',
+                where=f'工具 {tool} {stage_label}',
+                hint='检查工具高度、标定尖间隙、对刀相机背光与镜头对焦。',
+            )
+
+        if res.get('done'):
+            s['prefocus_done'] = True
+            record['final_xyz'] = list(pf.best.xyz) if pf.best is not None else list(self.actual)
+            s['prefocus_state']['done'] = True
+            bb.write('tooloffset_align_step', res['align_result'], self.name)
+            return self._handle_tool_align()
+
+        s['shots'] += 1
+        target = tuple(float(v) for v in res['target'])
+        s['phase'] = res.get('phase') or 'prefocus'
+        stage_label = res.get('stage_label') or '预对焦'
+        lift_info = res.get('lift_info')
+        views = res.get('views') or {}
+        f_val = views.get('front', {}).get('focus')
+        s_val = views.get('side', {}).get('focus')
+        sharp_txt = f"清晰度 正={f_val:.1f}/侧={s_val:.1f}" if (f_val is not None and s_val is not None) else '清晰度测量中'
+        if lift_info is not None:
+            msg = (
+                f"工具 {tool} {lift_info['reason']}（Z {self.actual[2]:.3f}→{target[2]:.3f} mm，"
+                f"预测间隙 {lift_info['predicted_gap_before_lift_mm']:.3f}→{lift_info['predicted_gap_mm']:.3f} mm）"
+            )
+        else:
+            msg = (
+                f"工具 {tool} {stage_label} 第 {pf.moves} 步（{sharp_txt}，"
+                f"目标 {[round(v, 3) for v in target]}）"
+            )
+        self.publish(s['phase'], msg)
+        reply_func = 100 if tool == 1 else 110
+        return self.set_reply(reply_func, {f'calibration{tool}_xyz': target})
 
     def _handle_tool_align(self):
         bb, ctx = self._blackboard, self.ctx

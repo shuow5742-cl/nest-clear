@@ -255,6 +255,7 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
         record_directory=str(tmp_path / "runs"),
         tool_offset={
             **cfg.tool_offset,
+            "prefocus": {"enabled": False},
             "ref_tip_top": {**cfg.tool_offset["ref_tip_top"], "backend": "legacy"},
             "settle_window_s": 0.005,
             "triangulation": {

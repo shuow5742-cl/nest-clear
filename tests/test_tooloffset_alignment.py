@@ -492,6 +492,7 @@ def test_fake_plc_full_register_sequence_tool1_tool2_and_guards(tmp_path, monkey
         record_directory=str(tmp_path / "runs"),
         tool_offset={
             **cfg.tool_offset,
+            "prefocus": {"enabled": False},
             "ref_tip_top": {**cfg.tool_offset["ref_tip_top"], "backend": "legacy"},
             "settle_window_s": 0.005,
             "triangulation": {

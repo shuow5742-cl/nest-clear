@@ -2162,6 +2162,8 @@ class App:
             'triangulate': (f"三角定位 第 {view_index}/{view_total} 视角", '#dbeafe', '#1d4ed8'),
             'cone_focus': ('标定尖清晰度 Z 扫描', '#fef3c7', '#92400e'),
             'wait_tool_start': ('90 完成 · 等待 100/110', '#e0f2fe', '#0369a1'),
+            'prefocus': ('预对焦', '#fef3c7', '#92400e'),
+            'z_center': ('Z 居中', '#fef3c7', '#92400e'),
             'probing': (f"姿态测量 第 {max(1, probe_step)}/4 步", '#fef3c7', '#92400e'),
             'aligning': (f"对准 第 {max(1, align_iter)} 轮", '#fef3c7', '#92400e'),
             'approaching': ('工具尖 Z 逼近外推', '#fef3c7', '#92400e'),
@@ -2193,7 +2195,7 @@ class App:
             self.offset_failure_detail.grid_remove()
             self.offset_message.grid()
 
-        active = phase in ('triangulate', 'cone_focus', 'wait_tool_start', 'probing', 'aligning', 'approaching', 'wait_130') and not self.offset_pending and not data.get('abort_requested')
+        active = phase in ('triangulate', 'cone_focus', 'wait_tool_start', 'prefocus', 'z_center', 'probing', 'aligning', 'approaching', 'wait_130') and not self.offset_pending and not data.get('abort_requested')
         self.offset_abort.config(state='normal' if active else 'disabled')
 
         for idx, lbl in enumerate(self.offset_tri_labels, 1):
