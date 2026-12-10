@@ -1,0 +1,69 @@
+# 从图纸的 elements.json 提取，u 向右，v 向上，单位 mm。
+source: 燕窝二代_料盘反面框形标定片_20261201
+version: v3
+dictionary: DICT_5X5_1000
+cutout_uv_mm: [25.0, 25.0, 232.0, 112.0]
+groups:
+  - name: P1_ChArUco_A
+    id_range: [0, 123]
+    bbox_uv_mm: [2.5, 1.5, 22.5, 79.0]
+    cols: 8
+    rows: 31
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: P1_ChArUco_B
+    id_range: [124, 247]
+    bbox_uv_mm: [234.5, 1.5, 254.5, 79.0]
+    cols: 8
+    rows: 31
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: P3_ChArUco_L
+    id_range: [248, 275]
+    bbox_uv_mm: [43.08, 3.75, 63.08, 21.25]
+    cols: 8
+    rows: 7
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: P3_ChArUco_M
+    id_range: [276, 303]
+    bbox_uv_mm: [120.2, 3.75, 140.2, 21.25]
+    cols: 8
+    rows: 7
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: P3_ChArUco_R
+    id_range: [304, 331]
+    bbox_uv_mm: [193.92, 3.75, 213.92, 21.25]
+    cols: 8
+    rows: 7
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: XMinus_ChArUco_1
+    id_range: [332, 351]
+    bbox_uv_mm: [46.125, 115.5, 71.125, 125.5]
+    cols: 10
+    rows: 4
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: XMinus_ChArUco_2
+    id_range: [352, 371]
+    bbox_uv_mm: [90.975, 115.5, 115.975, 125.5]
+    cols: 10
+    rows: 4
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: XMinus_ChArUco_3
+    id_range: [372, 391]
+    bbox_uv_mm: [141.025, 115.5, 166.025, 125.5]
+    cols: 10
+    rows: 4
+    square_mm: 2.5
+    marker_mm: 1.875
+  - name: XMinus_ChArUco_4
+    id_range: [392, 411]
+    bbox_uv_mm: [185.875, 115.5, 210.875, 125.5]
+    cols: 10
+    rows: 4
+    square_mm: 2.5
+    marker_mm: 1.875

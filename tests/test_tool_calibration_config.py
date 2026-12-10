@@ -10,9 +10,15 @@ from nest_clear.guard import GuardError
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def production_config_data():
+    data = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    data["vision"]["film_window"]["layout"] = str(ROOT / "config/film_frame_layout.yaml")
+    return data
+
+
 def test_missing_tools_uses_placeholder_template(tmp_path: Path) -> None:
     """缺少补偿文件时引导复制占位模板。"""
-    data = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    data = production_config_data()
     data["tool_calibration"]["directory"] = str(tmp_path)
     path = tmp_path / "config.yaml"
     data["tool_calibration"].pop("max_moves")
@@ -30,7 +36,7 @@ def test_missing_tools_uses_placeholder_template(tmp_path: Path) -> None:
 @pytest.mark.parametrize("field,value", [("change_z_min_mm", 0), ("change_z_min_mm", float("nan")), ("max_moves", 0), ("max_moves", True), ("tip_tolerance_mm", -1), ("max_condition", 0.5), ("consistency_relative_ratio", -0.01)])
 def test_bad_calibration_config(tmp_path: Path, field: str, value: object) -> None:
     """非法迭代次数、容差及质量阈值均在启动前拒绝。"""
-    data = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    data = production_config_data()
     data["tool_calibration"][field] = value
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(data))
@@ -39,7 +45,7 @@ def test_bad_calibration_config(tmp_path: Path, field: str, value: object) -> No
 
 
 def test_tooloffset_align_clearance_default_and_minimum(tmp_path: Path) -> None:
-    data = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    data = production_config_data()
     align = data["tool_offset"]["align"]
     align.pop("align_clearance_mm")
     path = tmp_path / "config.yaml"
@@ -68,7 +74,7 @@ def test_ref_tip_side_backend_and_ref_cone_overrides(tmp_path: Path) -> None:
     assert cfg_default.tool_calibration.ref_cone == {}
     assert RefTipSideDetector(cfg_default.tool_offset["ref_tip_side"]).ref_cone_config == RefConeConfig()
 
-    data = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    data = production_config_data()
     data["tool_calibration"]["directory"] = str(tmp_path)
     data["tool_offset"]["ref_tip_side"]["backend"] = "legacy"
     data["tool_offset"]["ref_cone"] = {"min_contrast": 38.0, "max_platform_width_px": 42.0}
@@ -91,7 +97,7 @@ def test_ref_tip_side_backend_and_ref_cone_overrides(tmp_path: Path) -> None:
     assert det_cal.ref_cone_config.roi == (10, 20, 300, 400)
 
     # 非法 backend 与非法 ref_cone 参数均应拒绝
-    bad_backend = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    bad_backend = production_config_data()
     bad_backend["tool_calibration"]["directory"] = str(tmp_path)
     bad_backend["tool_offset"]["ref_tip_side"]["backend"] = "unknown"
     bad_path = tmp_path / "bad_backend.yaml"
@@ -99,7 +105,7 @@ def test_ref_tip_side_backend_and_ref_cone_overrides(tmp_path: Path) -> None:
     with pytest.raises(GuardError, match="ref_tip_side.backend"):
         load_config(bad_path)
 
-    bad_rc = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text())
+    bad_rc = production_config_data()
     bad_rc["tool_calibration"]["directory"] = str(tmp_path)
     bad_rc["tool_calibration"]["ref_cone"] = {"min_half_angle_deg": 60.0, "max_half_angle_deg": 30.0}
     bad_rc_path = tmp_path / "bad_rc.yaml"

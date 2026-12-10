@@ -362,12 +362,19 @@ def duration(value, now=None):
     days, seconds = divmod(seconds, 86400); hours, seconds = divmod(seconds, 3600); minutes, seconds = divmod(seconds, 60)
     return (f'{days}天 ' if days else '') + f'{hours:02d}:{minutes:02d}:{seconds:02d}'
 
+def locating_film_window(p):
+    """判断主页是否处于开盘标定框定位阶段。"""
+    return isinstance(p, dict) and p.get('state') == 'WAIT_LOCATE'
+
+
 def picking_text(p):
     if not isinstance(p, dict) or not p: return '无数据'
     def val(*keys, default='—'):
         return next((p[k] for k in keys if p.get(k) is not None), default)
     if p.get('film_mode'):
         return f"菲林测试 · 可去 {val('removable_count')} · 不可去 {val('non_pickable_count')} · 已下发 {val('sent_count')} · 失败 {val('failed_count')}"
+    if locating_film_window(p):
+        return f"第 {val('tray_id','tray')} 盘 · 定位标定框"
     tray = val('tray_id','tray'); view = val('view_index','view'); total = val('total_views','total')
     if isinstance(view, int) and 'view_index' in p: view += 1
     text = f"第 {tray} 盘 · 视野 {view}/{total} · 粗拍 {val('coarse_shots')} 次 · 可去 {val('removable_count', 'n0')} · 红框 {val('red_count')} · 已下发 {val('sent_count', 'attempts')}"
@@ -424,7 +431,10 @@ def status_indicators(s, m, now=None, supervisor_age=None):
     if s.get('heartbeat_interrupted'): hb_color = 'red'
     live = supervisor_live(s, supervisor_age)
     child = live and bool(s.get('child_pid')) and s.get('child_state') in ('启动中', '运行', '就绪')
-    main_indicator = (('yellow' if s.get('child_state') == '启动中' else 'green'), str(m.get('mode') or s.get('child_state'))) if child else ('gray', '主程序未运行')
+    mode = m.get('mode')
+    if mode == '挑毛中' and locating_film_window(m.get('picking')):
+        mode = '定位标定框'
+    main_indicator = (('yellow' if s.get('child_state') == '启动中' else 'green'), str(mode or s.get('child_state'))) if child else ('gray', '主程序未运行')
     ready_text = str(s.get('algorithm_ready') if s.get('algorithm_ready') is not None else '无数据')
     if live:
         parent = ('green', str(s['pid']))

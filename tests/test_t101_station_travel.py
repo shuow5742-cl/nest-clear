@@ -49,11 +49,12 @@ def test_station_travel_helper_and_config_defaults(tmp_path: Path) -> None:
     config_path = ROOT / "config/nest_clear.yaml"
     cfg = load_config(config_path, require_tools=False)
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw["vision"]["film_window"]["layout"] = str(config_path.with_name("film_frame_layout.yaml"))
     half = raw["tool_calibration"]["station_xy_half_mm"]
     z_max = raw["tool_calibration"].get("station_z_max_mm", 0.0)
     assert cfg.tool_calibration.station_xy_half_mm == half
     assert cfg.tool_calibration.station_z_max_mm == z_max
-    assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
+    assert cfg.travel == ((45.0, 170.0), (-42.0, 221.0), (-13.0, 0.0))
 
     x, y, z = STATION_ORIGIN
     bounds = station_travel(STATION_ORIGIN, xy_half=half, z_max=z_max)

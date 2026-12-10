@@ -114,6 +114,10 @@ class TraySummary:
             d["last_error"] = row.get("reason", "未知")
         elif event == "work_cycle" and row.get("type") == "coarse":
             d["coarse_shots"] = d.get("coarse_shots", 0) + 1
+        elif event == "film_locate":
+            d["locate_shots"] = d.get("locate_shots", 0) + 1
+        elif event == "film_window_plan":
+            d["planned_views"] = row["total_views"]
         elif event == "work_cycle" and row.get("type") == "fine":
             d["fine_shots"] = d.get("fine_shots", 0) + 1
             if row.get("reason") not in ("ok", "fine_covered", "fine_hard"):

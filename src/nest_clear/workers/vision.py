@@ -4,7 +4,7 @@ import logging
 import math
 import time
 import threading
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import cv2
@@ -12,9 +12,14 @@ import numpy as np
 from autoweaver.worker import AsyncRequestWorker
 
 from nest_clear.config import VisionConfig
+from nest_clear.plan.window_views import WindowViews, inset_polygon, plan_window_views
 from nest_clear.vision import exposure_gate
 from nest_clear.vision.exposure_shadow import ShadowJudge
 from nest_clear.vision.detector import Detector, ModuleTarget, PixelTarget, postprocess
+from nest_clear.vision.film_window import (
+    FilmPose, FilmWindow, WindowError, WindowShift, candidate_in_window, consistent_frames,
+    crop_window, fit_tray_pose, restore_candidate,
+)
 from nest_clear.vision.geometry import Calibration, pixel_to_module, scale_um_per_px
 from nest_clear.guard import GuardError
 from nest_clear.vision.hair.scaling import INVENTORY
@@ -23,6 +28,19 @@ from nest_clear.vision.hair import HairCandidate, HairDetectConfig, detect_candi
 from nest_clear.vision.hair_integration import Observation, measure
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class FilmPlan:
+    """保存本盘联合位姿、可挑范围、粗拍规划和拟合记录。"""
+
+    pose: FilmPose
+    scan: WindowViews
+    corners_xyz: tuple[tuple[float, float, float], ...]
+    pick_window: tuple[tuple[float, float], ...]
+    frame_indices: tuple[int, ...]
+    residual_px: float
+    calibration_token: object
 
 
 class HairDetector:
@@ -98,6 +116,14 @@ class VisionWorker(AsyncRequestWorker):
         self.config = config
         self.pick_accuracy = pick_accuracy if pick_accuracy is not None else {}
         self._shadow = ShadowJudge() if config is not None and config.exposure_gate.shadow_record else None
+        settings = config.film_window if config is not None else None
+        self._film_window = None
+        if settings is not None and settings.enabled:
+            if settings.layout_data is None:
+                raise ValueError("启用菲林内框需要已校验的布局")
+            self._film_window = FilmWindow(settings.layout_data, settings.margin_mm,
+                                           settings.min_markers, settings.max_residual_px)
+        self._film_calibration_token = object()
 
     def on_stop(self) -> None:
         """关停影子进程池，不等待在途判别。"""
@@ -108,6 +134,7 @@ class VisionWorker(AsyncRequestWorker):
     def update_calibration(self, calibration: Calibration) -> None:
         with self._calibration_lock:
             self.calibration = calibration
+            self._film_calibration_token = object()
             if isinstance(self.detector, HairDetector):
                 self.detector.calibration = calibration
                 self.detector.cache.clear()
@@ -128,9 +155,23 @@ class VisionWorker(AsyncRequestWorker):
         cycle = payload.get("cycle")
         if getattr(cycle, "film_mode", False) and payload.get("work_action") in ("coarse", "fine", "repeat_align"):
             return self._film_detect(payload, start)
+        if payload.get("work_action") == "locate":
+            return self._locate_tray(payload)
+        location = crop = window_event = None
+        if (self._film_window is not None and isinstance(self.detector, HairDetector)
+                and payload.get("work_action") in ("coarse", "fine")):
+            location, crop, window_event = self._prepare_film_window(payload["image"], pose, payload["cycle"])
         if isinstance(self.detector, HairDetector) and self.detector.calibration is not None:
             self.detector.config = self.detector.for_z(pose[2])
-        pixels = self.detector.detect(payload["image"])
+        if crop is None:
+            pixels = self.detector.detect(payload["image"])
+        elif crop.image is None:
+            pixels = []
+        else:
+            pixels = [
+                original for candidate in self.detector.detect(crop.image)
+                if candidate_in_window(original := restore_candidate(candidate, crop.offset), location)
+            ]
         if self.config is None:
             targets = [ModuleTarget(p, pixel_to_module(p.u, p.v, pose, self.calibration)) for p in pixels]
             return postprocess(targets, self.radius, self.maximum)
@@ -155,6 +196,8 @@ class VisionWorker(AsyncRequestWorker):
             enabled = getattr(cycle, "exposure_gate", False)
             gate_config = self.config.exposure_gate
             result = {"observations": observations}
+            if location is not None:
+                result.update(film_window=window_event, film_window_outline=location)
             scale = None
             path = payload.get("scan_path")
             scan = payload.get("scan")
@@ -166,12 +209,13 @@ class VisionWorker(AsyncRequestWorker):
                         observation.status = "other_view"
             if enabled:
                 scale = self._frame_scale(pose)
-                image = payload["image"]
+                image = crop.masked_image(payload["image"]) if crop is not None else payload["image"]
                 gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                 result["exposure_gate_event"] = exposure_gate.apply(observations, gray, scale, gate_config, enabled=True)
             elif self._shadow is not None:
                 scale = self._frame_scale(pose)
-                self._shadow.submit(observations, payload["image"], scale, gate_config, frame={
+                image = crop.masked_image(payload["image"]) if crop is not None and observations else payload["image"]
+                self._shadow.submit(observations, image, scale, gate_config, frame={
                     "capture_id": payload.get("capture_id"), "task_id": payload.get("task_id"),
                     "kind": payload["work_action"], "view": getattr(cycle, "view_index", 0) + 1,
                 })
@@ -193,12 +237,18 @@ class VisionWorker(AsyncRequestWorker):
                     is_attempted=lambda c: cycle.is_attempted(by_candidate[id(c)].identity),
                     passes_gate=passes_gate if enabled else lambda c: by_candidate[id(c)].reason is None,
                     cfg=self.detector.config if isinstance(self.detector, HairDetector) else self.config.hair_detector,
+                    **({"film_mask": crop.mask} if crop is not None else {}),
                 )
                 if fine.status == "fine_rejected":
                     if covered_in_box:
                         fine = replace(fine, status="fine_covered")
                     elif hard_in_box:
                         fine = replace(fine, status="fine_hard")
+                if location is not None and fine.status == "ok" and (
+                    fine.pick_uv is None or not location.contains(fine.pick_uv)
+                ):
+                    fine = FineResult("fine_rejected", fine.candidate, box_candidate_count=fine.box_candidate_count,
+                                      reason="精定位扎点位于菲林内框识别范围外")
                 result["fine_result"] = fine
             result["elapsed_ms"] = (time.perf_counter() - start) * 1000
             result["um_per_px"] = self._frame_scale(pose) if scale is None else scale
@@ -222,6 +272,87 @@ class VisionWorker(AsyncRequestWorker):
             "failed_count": sum(o.status == "failed" for o in observations),
             "elapsed_ms": (time.perf_counter() - start) * 1000,
         }
+
+    def _require_film_calibration(self, token):
+        """更新相机标定后拒绝继续使用本盘的定位帧或规划。"""
+        if token is not self._film_calibration_token:
+            raise GuardError("FILM-WINDOW", "相机标定已更新，本盘标定框位姿失效",
+                             "标定框定位", "请重新开盘定位标定框。")
+
+    def _locate_tray(self, payload):
+        """在视觉线程识别定位标记、联合求位姿并规划视野。"""
+        cycle, image, pose = payload["cycle"], payload["image"], payload["pose"]
+        if cycle.locate_frames:
+            self._require_film_calibration(cycle.locate_calibration_token)
+        settings = self.config.film_window
+        frame = self._film_window.fit_frame(image, pose, self.calibration)
+        frames = (*cycle.locate_frames, frame)
+        inner = self._film_window.inner
+        good, differences = consistent_frames(frames, inner, settings.frame_consistency_mm)
+        result = {"frame": frame, "calibration_token": self._film_calibration_token,
+                  "differences": differences, "corners_xyz": (
+                      frame.film_pose.corners_xyz(inner).tolist() if frame.film_pose is not None else None)}
+        problem = None
+        if len(good) >= settings.min_locate_frames:
+            try:
+                result["plan"] = self._plan_tray(payload, frames, good)
+                return result
+            except GuardError as exc:
+                result["error"] = exc
+                return result
+            except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+                problem = str(exc)
+        if len(frames) >= len(cycle.locate_positions):
+            result["error"] = self._locate_error(frames, differences, problem)
+        return result
+
+    def _plan_tray(self, payload, frames, good):
+        """联合入选帧并生成本盘的可挑多边形和粗拍位。"""
+        settings = self.config.film_window
+        film, residual = fit_tray_pose([frames[i] for i in good], self.calibration)
+        xyz = film.corners_xyz(self._film_window.inner)
+        xy = xyz[:, :2]
+        pick_window = inset_polygon(xy, settings.margin_mm)
+        scan = plan_window_views(xy, self.calibration, payload["scan_z"], payload["image"].shape,
+                                 payload["min_overlap_mm"], payload["travel"], payload["pose"][:2])
+        return FilmPlan(film, scan, tuple(map(tuple, xyz.tolist())), pick_window, tuple(i + 1 for i in good),
+                        residual, self._film_calibration_token)
+
+    @staticmethod
+    def _locate_error(frames, differences, problem):
+        """汇总耗尽定位位后每张照片和每对可用帧的诊断。"""
+        messages = []
+        for index, frame in enumerate(frames, 1):
+            residual = "不可用" if frame.residual_px is None else f"{frame.residual_px:.3f} px"
+            message = f"第 {index} 张检出标记 {len(frame.markers)} 个，残差 {residual}"
+            messages.append(f"{message}（{frame.reason}）" if frame.reason else message)
+        pairs = "、".join(f"{a+1} 与 {b+1} 张：{diff:.2f} mm" for (a, b), diff in differences.items())
+        messages.append(f"帧间四角最大差值：{pairs or '无可比较帧对'}")
+        if problem:
+            messages.append(problem)
+        reason = "标定框联合位姿解算失败" if problem else "可用且一致的定位帧不足"
+        return GuardError("FILM-WINDOW", reason + "；" + "；".join(messages), "标定框定位",
+                          "检查料盘是否放好、标定框是否大面积被盖住或反光、照明是否打开。")
+
+    def _prepare_film_window(self, image, pose, cycle):
+        """在标定锁内用本帧标记或开盘位姿生成图像掩膜。"""
+        start = time.perf_counter()
+        plan = getattr(cycle, "film_plan", None)
+        if plan is not None:
+            self._require_film_calibration(plan.calibration_token)
+        try:
+            location = self._film_window.locate(image, pose, self.calibration, plan.pose if plan else None,
+                                                self.config.film_window.tray_shift_mm)
+        except WindowShift as exc:
+            raise GuardError("FILM-WINDOW-SHIFT", f"料盘在挑取过程中移动：{exc}", "菲林内框定位",
+                             "检查料盘是否松动，重新开盘定位标定框。") from exc
+        except WindowError as exc:
+            raise GuardError("FILM-WINDOW", str(exc), "菲林内框定位",
+                             "检查料盘是否放好、菲林是否被遮挡或反光、照明是否打开。") from exc
+        crop = crop_window(image, location)
+        event = {"source": location.source, "markers": location.markers, "residual_px": location.residual_px,
+                 "area_ratio": crop.area_ratio, "elapsed_ms": (time.perf_counter() - start) * 1000}
+        return location, crop, event
 
     def _frame_scale(self, pose):
         if isinstance(self.detector, HairDetector):
