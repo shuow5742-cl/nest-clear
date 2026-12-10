@@ -26,7 +26,7 @@ from nest_clear.workers.vision import HairDetector, VisionWorker
 
 FIELD = Path.home() / "nest-clear-field"
 RUN = FIELD / "20261210_run2"
-REFERENCE = FIELD / "20261210_run3/foreign_ref_v6/reference.pkl"
+REFERENCE = FIELD / "20261210_run3/foreign_ref_v8/reference.pkl"
 UM_PER_PX = 26.25
 CONFIG_PATH = Path("config/nest_clear.yaml")
 
@@ -180,7 +180,8 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
         "objects": [{"kind": obj.kind, "bbox_px": obj.bbox, "xyz": obj.xyz, "length_mm": obj.length_mm,
                      "area_mm2": obj.area_mm2, "strength": obj.strength, "pick_px": obj.pick_uv,
                      "core_length_mm": obj.core_length_mm, "core_area_mm2": obj.core_area_mm2,
-                     "core_width_mm": obj.core_width_mm, "aspect": obj.aspect, "is_hair": obj.is_hair}],
+                     "core_width_mm": obj.core_width_mm, "aspect": obj.aspect, "is_hair": obj.is_hair,
+                     "red_strength": obj.red_strength, "thickness_mm": obj.thickness_mm}],
         "eligible_not_foreign": [old_row["candidates"][0]["target_id"]],
     }
     old_row.pop("elapsed_ms")
@@ -341,7 +342,7 @@ def test_fine_window_hides_rejected_and_other_view_and_marks_selected_green():
 
 def test_real_coarse_reference(vision):
     if not RUN.is_dir() or not REFERENCE.is_file() or not (FIELD / "film_window/camera.yaml").is_file():
-        pytest.skip("实拍数据或 v6 参考不存在")
+        pytest.skip("实拍数据或 v8 参考不存在")
     paths = sorted((RUN / "images").glob("*_coarse_*_raw.png"))
     assert len(paths) == 12
     with REFERENCE.open("rb") as stream:

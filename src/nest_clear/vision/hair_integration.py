@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -17,9 +16,6 @@ from .film_window import LocateFrame, WindowLocation
 from .foreign import ForeignObject
 from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
-
-if TYPE_CHECKING:
-    from nest_clear.config import ForeignPickConfig
 
 
 @dataclass
@@ -35,8 +31,16 @@ class Observation:
     status: str = "eligible"
 
 
+def gate_reason_text(reason: str | None, source: str) -> str | None:
+    """将粗精拍共用的物理门原因转换为中文。"""
+    if reason == "thin" and source == "foreign":
+        return "毛芯过厚"
+    return {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅",
+            "covered": "层下", "hard": "难挑", "not_hair": "不是毛"}.get(reason, reason)
+
+
 def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Calibration,
-            cfg: HairDetectConfig, *, foreign_pick: ForeignPickConfig | None = None) -> Observation:
+            cfg: HairDetectConfig, *, foreign_reason: str | None = None) -> Observation:
     """将像素几何换算成物理尺寸，按候选来源应用门槛。"""
     def project(point: tuple[float, float]) -> tuple[float, float, float]:
         """用拍照时实时模组坐标把一个像素投影到工作平面。"""
@@ -46,20 +50,19 @@ def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Cal
     x = project((c.identity_uv[0] + 1, c.identity_uv[1]))
     y = project((c.identity_uv[0], c.identity_uv[1] + 1))
     scale = (math.dist(center[:2], x[:2]) + math.dist(center[:2], y[:2])) / 2
-    if c.source == "foreign" and foreign_pick is not None:
+    length = c.length_px * scale
+    if c.source == "foreign":
         area = c.area_px * scale**2
-        thresholds = foreign_pick
+        reason = foreign_reason
     else:
         points = [project(p) for p in c.polygon]
         area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(points, points[1:] + points[:1]))) / 2
-        thresholds = cfg
-    length = c.length_px * scale
-    width = area / length if length > 0 else 0
-    reason = ("short" if length < thresholds.min_length_mm else
-              "small" if area < thresholds.min_area_mm2 else
-              "thin" if width < thresholds.min_width_mm else
-              "pale" if (c.gray_ratio is not None and c.dark_frac is not None and
-                         (c.gray_ratio > cfg.max_gray_ratio or c.dark_frac < cfg.min_dark_frac)) else None)
+        width = area / length if length > 0 else 0
+        reason = ("short" if length < cfg.min_length_mm else
+                  "small" if area < cfg.min_area_mm2 else
+                  "thin" if width < cfg.min_width_mm else
+                  "pale" if (c.gray_ratio is not None and c.dark_frac is not None and
+                             (c.gray_ratio > cfg.max_gray_ratio or c.dark_frac < cfg.min_dark_frac)) else None)
     pixel = PixelTarget(*c.pick_uv, 1.0, c)
     return Observation(ModuleTarget(pixel, project(c.pick_uv)), center, c, length, area, reason,
                        "rejected" if reason else "eligible")

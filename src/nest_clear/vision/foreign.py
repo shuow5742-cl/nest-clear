@@ -10,11 +10,11 @@ import cv2
 import numpy as np
 
 from .hair import HairDetectConfig, scaled
-from .hair.core import _hair_pick_point, _skeleton_geodesic_px
+from .hair.core import _skeleton_geodesic_px
 from .hair.steps import CoreMask
 
 if TYPE_CHECKING:
-    from nest_clear.config import ForeignDetectorConfig
+    from nest_clear.config import ForeignDetectorConfig, ForeignPickConfig
 
 ForeignKind = Literal["brown", "blue", "black"]
 BBox = tuple[int, int, int, int]
@@ -48,7 +48,13 @@ _BLACK_SEED = 0.35
 _BLACK_PERCENTILE = 95
 _BLACK_REPORT_MIN = 0.6
 _BLACK_CLUTTER_DARKNESS = 0.12
-_ANALYSIS_PADDING_PX = _CLUTTER_PADDING_PX + _COLOR_CLOSE_PX
+_CORE_PADDING_PX = 20
+_TOPHAT_PX = 25
+# 开运算包含一次腐蚀和一次膨胀，顶帽局部计算需要两层核半径。
+_TOPHAT_HALO_PX = _TOPHAT_PX - 1
+_ANALYSIS_PADDING_PX = _CORE_PADDING_PX + _TOPHAT_HALO_PX + _COLOR_CLOSE_PX
+_TOPHAT_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_TOPHAT_PX, _TOPHAT_PX))
+_CORE_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
 
 @dataclass(frozen=True)
@@ -68,8 +74,10 @@ class ForeignObject:
     core_area_mm2: float = 0.
     core_width_mm: float = 0.
     aspect: float = 0.
-    is_hair: bool = False
+    is_hair: bool = False  # v8 细深毛判定，粗拍的原尺寸大毛走独立门槛。
     core_mask: CoreMask | None = None
+    red_strength: float = 0.
+    thickness_mm: float = 0.
 
 
 @dataclass(frozen=True)
@@ -91,18 +99,6 @@ class _ColorFeatures:
     d90: float
     sharpness: float
     hue_ratio: float
-
-
-@dataclass(frozen=True)
-class _Core:
-    """保存毛芯实际掩膜、外轮廓及在掩膜上的扎点。"""
-
-    mask: CoreMask
-    contour: tuple[tuple[int, int], ...]
-    pick_uv: tuple[int, int] | None
-    length_mm: float
-    area_mm2: float
-    width_mm: float
 
 
 @dataclass(frozen=True)
@@ -304,8 +300,8 @@ def _keep_seed(seed: _Seed, features: _ColorFeatures, config: ForeignDetectorCon
     return not (features.sharpness < config.pale_max_sharpness and features.d90 < config.pale_soft_max_d90)
 
 
-def _extract_core(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray, mm_per_px: float) -> _Core | None:
-    """取最浓处的相对半高和局部对比，保留最大连通域并在实际掩膜上取点。"""
+def _pale_core_aspect(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray, mm_per_px: float) -> float:
+    """沿用 v6 半高毛芯的长宽比，仅用于淡黄异物复核。"""
     region = _region(obj.bbox, 4)
     signed_chroma = chroma[region] * (-1 if obj.kind == "blue" else 1)
     dark = darkness[region]
@@ -319,41 +315,133 @@ def _extract_core(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray, 
     closed = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, kernel)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
     if count < 2:
-        return None
+        return 0.
     index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     x, y, width, height, area_px = map(int, stats[index])
-    mask = (labels[y:y + height, x:x + width] == index).astype(np.uint8) * 255
+    mask = (labels[y:y + height, x:x + width] == index).astype(np.uint8)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     outline = max(contours, key=cv2.contourArea).reshape(-1, 2)
-    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
-    dist = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
-    px, py, _, _ = _hair_pick_point(padded, dist, cfg=_CORE_HAIR_CONFIG)
-    left, top = region[1].start + x, region[0].start + y
-    core_mask = CoreMask((left, top, left + width, top + height), mask.tobytes())
-    pick = (left + px - 1, top + py - 1)
-    contour = tuple((int(u), int(v)) for u, v in outline + [left, top])
-    # 与参考一致，长度按外轮廓骨架求取，面积和扎点按实际掩膜求取。
     length = _skeleton_geodesic_px(outline, cfg=_CORE_HAIR_CONFIG) * mm_per_px
     area = area_px * mm_per_px * mm_per_px
-    return _Core(core_mask, contour, pick if core_mask.contains(pick) else None,
-                 length, area, area / max(length, 1e-6))
+    return length / max(area / max(length, 1e-6), 0.03)
 
 
-def _classify(obj: ForeignObject, features: _ColorFeatures, core: _Core | None,
-              config: ForeignDetectorConfig) -> ForeignObject | None:
-    """去掉淡黄晕染，并按长宽比、浓度和清晰度标记棕毛。"""
-    aspect = core.length_mm / max(core.width_mm, 0.03) if core else 0.
-    if (obj.kind == "brown" and features.hue_ratio < config.pale_max_hue_ratio
-            and features.d90 < config.pale_max_d90
-            and not (aspect >= config.pale_keep_min_aspect and features.sharpness >= config.pale_keep_min_sharpness)):
-        return None
-    if core is None:
+def _keep_pigment(obj: ForeignObject, features: _ColorFeatures, chroma: np.ndarray,
+                  darkness: np.ndarray, mm_per_px: float, config: ForeignDetectorConfig) -> bool:
+    """用 v6 的色相、浓度和旧毛芯判据保留原异物集合。"""
+    if (obj.kind != "brown" or features.hue_ratio >= config.pale_max_hue_ratio
+            or features.d90 >= config.pale_max_d90):
+        return True
+    return (features.sharpness >= config.pale_keep_min_sharpness
+            and _pale_core_aspect(obj, chroma, darkness, mm_per_px) >= config.pale_keep_min_aspect)
+
+
+def _core_distance(mask: np.ndarray) -> np.ndarray:
+    """计算有零边界保护的毛芯像素内距。"""
+    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    return cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+
+
+def contrast_pick_point(mask: np.ndarray, contrast: np.ndarray,
+                        distance: np.ndarray | None = None) -> tuple[int, int]:
+    """沿主轴取中间 40%，选局部厚度乘反差最大的芯内像素。"""
+    ys, xs = np.nonzero(mask)
+    points = np.column_stack((xs, ys)).astype(np.float32)
+    centered = points - points.mean(axis=0)
+    axis = np.linalg.svd(centered[::max(1, len(points) // 2000)], full_matrices=False)[2][0]
+    projection = centered @ axis
+    position = (projection - projection.min()) / max(np.ptp(projection), 1)
+    if distance is None:
+        distance = _core_distance(mask)
+    score = cv2.blur(distance, (5, 5))[ys, xs] * contrast[ys, xs] * (np.abs(position - 0.5) <= 0.2)
+    best = int(score.argmax())
+    return int(xs[best]), int(ys[best])
+
+
+def _core_patch(bbox: BBox, chroma: np.ndarray, darkness: np.ndarray, red: np.ndarray,
+                inside: np.ndarray, sign: int) -> tuple[tuple[slice, slice], np.ndarray, np.ndarray]:
+    """仅对取芯所需邻域计算顶帽，保留与整图顶帽相同的边界像素。"""
+    region = _region(bbox, _CORE_PADDING_PX)
+    halo = _region(bbox, _CORE_PADDING_PX + _TOPHAT_HALO_PX)
+    top = region[0].start - halo[0].start
+    left = region[1].start - halo[1].start
+    height, width = inside[region].shape
+    local = np.s_[top:top + height, left:left + width]
+    signal = np.clip(darkness[halo] + 0.5 * np.clip(sign * chroma[halo], 0, None), 0, None)
+    contrast = cv2.morphologyEx(signal, cv2.MORPH_TOPHAT, _TOPHAT_KERNEL)[local]
+    red_hat = cv2.morphologyEx(np.clip(red[halo], 0, None), cv2.MORPH_TOPHAT, _TOPHAT_KERNEL)[local]
+    return region, contrast * inside[region], red_hat
+
+
+def _measure_core(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray, red: np.ndarray,
+                  inside: np.ndarray, mm_per_px: float) -> ForeignObject:
+    """按框内顶帽反差总量选连通段，记录 v7 毛芯及 v8 红吸收、厚度。"""
+    region, contrast, red_hat = _core_patch(obj.bbox, chroma, darkness, red, inside,
+                                          -1 if obj.kind == "blue" else 1)
+    x1, y1, x2, y2 = obj.bbox
+    left, top = region[1].start, region[0].start
+    inner = np.s_[max(0, y1 - top - 2):y2 - top + 2, max(0, x1 - left - 2):x2 - left + 2]
+    peak = float(np.percentile(contrast[inner], 98))
+    seeds = (contrast > max(0.09, 0.38 * peak)).astype(np.uint8)
+    closed = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, _CORE_CLOSE_KERNEL)
+    count, labels = cv2.connectedComponents(closed, connectivity=8)
+    if count < 2:
         return obj
-    hair = (obj.kind == "brown" and aspect >= config.hair_min_aspect
-            and features.d90 >= config.hair_min_d90 and features.sharpness >= config.hair_min_sharpness)
-    return replace(obj, contour=core.contour, pick_uv=core.pick_uv, core_length_mm=core.length_mm,
-                   core_area_mm2=core.area_mm2, core_width_mm=core.width_mm, aspect=aspect,
-                   is_hair=hair, core_mask=core.mask)
+    weights = np.bincount(labels[inner].ravel(), contrast[inner].ravel(), minlength=count)
+    weights[0] = 0
+    index = int(weights.argmax())
+    if weights[index] <= 0:
+        return obj
+    selected = labels == index
+    mask = selected.astype(np.uint8) * 255
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outline = max(contours, key=cv2.contourArea).reshape(-1, 2)
+    length_px = max(_skeleton_geodesic_px(outline, cfg=_CORE_HAIR_CONFIG),
+                    max(cv2.minAreaRect(outline.astype(np.float32))[1]))
+    length = length_px * mm_per_px
+    area = cv2.countNonZero(mask) * mm_per_px * mm_per_px
+    width = area / max(length, 1e-6)
+    distance = _core_distance(mask)
+    u, v = contrast_pick_point(mask, contrast, distance)
+    height_px, width_px = mask.shape
+    core_mask = CoreMask((left, top, left + width_px, top + height_px),
+                         mask.tobytes(), contrast.tobytes())
+    return replace(obj, contour=tuple((int(x), int(y)) for x, y in outline + [left, top]),
+                   pick_uv=(left + u, top + v), core_length_mm=length, core_area_mm2=area,
+                   core_width_mm=width, aspect=length / max(width, 1e-6),
+                   red_strength=float(np.percentile(red_hat[selected], 75)),
+                   thickness_mm=float(distance.max() * 2 * mm_per_px), core_mask=core_mask)
+
+
+def _slim_reason(obj: ForeignObject, pick: ForeignPickConfig, *, fine: bool = False) -> str | None:
+    """给出 v8 细深毛门槛结果，精拍复认时改用放宽参数。"""
+    if obj.kind == "blue" or obj.core_mask is None:
+        return "not_hair"
+    min_length = pick.fine_min_length_mm if fine else pick.min_length_mm
+    min_area = pick.fine_min_area_mm2 if fine else pick.min_area_mm2
+    if obj.core_length_mm < min_length:
+        return "short"
+    if obj.core_area_mm2 < min_area:
+        return "small"
+    gates = ((pick.fine_min_red, pick.fine_min_aspect, pick.fine_max_thickness_mm),) if fine else (
+        (pick.min_red, pick.min_aspect, pick.max_thickness_mm),
+        (pick.dark_min_red, pick.dark_min_aspect, pick.dark_max_thickness_mm),
+    )
+    thickness_limits = [thickness for red, aspect, thickness in gates
+                        if obj.red_strength >= red and obj.aspect >= aspect]
+    if not thickness_limits:
+        return "not_hair"
+    return "thin" if obj.thickness_mm > max(thickness_limits) else None
+
+
+def foreign_pick_reason(obj: ForeignObject, pick: ForeignPickConfig, legacy: HairDetectConfig,
+                        *, fine: bool = False) -> str | None:
+    """细深毛之外，粗拍另保留符合旧尺寸且有足够红吸收的长毛。"""
+    if not fine and (obj.is_hair or (obj.core_mask is not None and obj.kind != "blue"
+            and obj.core_length_mm >= legacy.min_length_mm and obj.core_area_mm2 >= legacy.min_area_mm2
+            and obj.core_width_mm >= legacy.min_width_mm and obj.aspect >= 4.5 and obj.red_strength >= 0.18)):
+        return None
+    return _slim_reason(obj, pick, fine=fine)
 
 
 def _restore_coordinates(obj: ForeignObject, left: int, top: int) -> ForeignObject:
@@ -402,8 +490,9 @@ def detect_foreign(image: np.ndarray, mask: np.ndarray, um_per_px: float,
         features = _color_features(seed.obj, chroma, darkness, gradient, hue, inside)
         if features is None or not _keep_seed(seed, features, config):
             continue
-        core = _extract_core(seed.obj, chroma, darkness, mm_per_px)
-        obj = _classify(seed.obj, features, core, config)
-        if obj is not None:
-            objects.append(_restore_coordinates(obj, left, top))
+        if not _keep_pigment(seed.obj, features, chroma, darkness, mm_per_px, config):
+            continue
+        core = _measure_core(seed.obj, chroma, darkness, red, inside, mm_per_px)
+        obj = replace(core, is_hair=_slim_reason(core, config.pick) is None)
+        objects.append(_restore_coordinates(obj, left, top))
     return tuple(objects)

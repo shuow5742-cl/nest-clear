@@ -87,17 +87,29 @@ class FilmWindowConfig:
 
 @dataclass(frozen=True)
 class ForeignPickConfig:
-    """按毛芯物理尺寸筛选颜色法候选。"""
+    """保存颜色法粗拍、精拍和跨视野去重门槛。"""
 
     enabled: bool = False
-    min_length_mm: float = 2.0
-    min_area_mm2: float = 1.2
-    min_width_mm: float = 0.35
+    min_length_mm: float = 0.9
+    min_area_mm2: float = 0.08
+    min_red: float = 0.18
+    min_aspect: float = 8.0
+    max_thickness_mm: float = 0.305
+    dark_min_red: float = 0.40
+    dark_min_aspect: float = 4.5
+    dark_max_thickness_mm: float = 0.40
+    skip_radius_mm: float = 2.0
+    fine_radius_mm: float = 2.0
+    fine_min_length_mm: float = 0.6
+    fine_min_area_mm2: float = 0.05
+    fine_min_red: float = 0.12
+    fine_min_aspect: float = 4.5
+    fine_max_thickness_mm: float = 0.40
 
 
 @dataclass(frozen=True)
 class ForeignDetectorConfig:
-    """保存异物识别与棕毛挑取的判据。"""
+    """保存异物识别和颜色法挑取的判据。"""
 
     enabled: bool = False
     min_length_mm: float = 0.2
@@ -117,9 +129,6 @@ class ForeignDetectorConfig:
     pale_max_d90: float = 0.20
     pale_keep_min_aspect: float = 7.0
     pale_keep_min_sharpness: float = 0.068
-    hair_min_aspect: float = 4.5
-    hair_min_d90: float = 0.22
-    hair_min_sharpness: float = 0.035
     pick: ForeignPickConfig = field(default_factory=ForeignPickConfig)
 
 

@@ -17,7 +17,7 @@ from nest_clear.tooltip.store import current_tools_offsets
 from nest_clear import calibration_chain, exposure_gate_mode
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.hair_integration import (
-    COLORS, boxes_intersect, draw_fine_view, render, render_film_locate, render_fine, select_coarse_boxes,
+    COLORS, boxes_intersect, draw_fine_view, gate_reason_text, render, render_film_locate, render_fine, select_coarse_boxes,
 )
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
@@ -27,8 +27,6 @@ from .work_cycle import ProtocolViolation, State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
 
-REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅", "covered": "层下",
-           "hard": "难挑", "not_hair": "不是毛"}
 FILM_COLOR_OVERRIDES = {"rejected": COLORS["fine_failed"]}
 
 
@@ -61,6 +59,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
         candidates = []
         for obs in observations:
             candidate = obs.candidate
+            reason = gate_reason_text(obs.reason, candidate.source)
             candidates.append({"target_id": getattr(obs, "target_id", None), "bbox_px": candidate.bbox,
                 "source": candidate.source,
                 "identity_px": candidate.identity_uv, "identity_xyz": obs.identity,
@@ -68,7 +67,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                 "length_mm": obs.length, "area_mm2": obs.area,
                 "width_mm": obs.area / obs.length if obs.length else 0,
                 "gray_ratio": candidate.gray_ratio, "dark_frac": candidate.dark_frac,
-                "gate_passed": obs.reason is None, "reject_reason": "超出可挑范围" if obs.status == "out_of_range" else REASONS.get(obs.reason, obs.reason),
+                "gate_passed": obs.reason is None, "reject_reason": "超出可挑范围" if obs.status == "out_of_range" else reason,
                 "responsibility": "OTHER" if obs.status == "other_view" else "本视野",
                 "status": obs.status, "rank": ranked.get(id(obs))})
         counts = Counter(c["status"] for c in candidates)
@@ -93,7 +92,8 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                          "length_mm": obj.length_mm, "area_mm2": obj.area_mm2, "strength": obj.strength,
                          "core_length_mm": obj.core_length_mm, "core_area_mm2": obj.core_area_mm2,
                          "core_width_mm": obj.core_width_mm, "aspect": obj.aspect,
-                         "is_hair": obj.is_hair, "pick_px": obj.pick_uv}
+                         "is_hair": obj.is_hair, "pick_px": obj.pick_uv,
+                         "red_strength": obj.red_strength, "thickness_mm": obj.thickness_mm}
                         for obj in foreign
                     ],
                     "eligible_not_foreign": [
@@ -122,6 +122,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                                 selected_target_id=getattr(selected, "target_id", None), reason="精定位选中目标与粗拍身份不一致")
             fields.update(fine_box_half_mm=ctx.config.vision.fine_box_half_mm,
                           selected_target_id=getattr(selected, "target_id", None),
+                          selected_source=getattr(result.candidate, "source", None),
                           requested_target_id=getattr(coarse_target, "target_id", None),
                           box_candidate_count=result.box_candidate_count,
                           coarse_xyz=coarse_target.target.xyz if coarse_target else None,

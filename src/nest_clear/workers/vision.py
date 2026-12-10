@@ -20,13 +20,13 @@ from nest_clear.vision.film_window import (
     FilmPose, FilmWindow, WindowError, WindowLocation, WindowShift, candidate_in_window, consistent_frames,
     crop_window, fit_tray_pose, restore_candidate,
 )
-from nest_clear.vision.foreign import INSET_EROSION_PX, ForeignObject, detect_foreign
+from nest_clear.vision.foreign import INSET_EROSION_PX, ForeignObject, detect_foreign, foreign_pick_reason
 from nest_clear.vision.geometry import Calibration, pixel_to_module, scale_um_per_px
 from nest_clear.guard import GuardError
 from nest_clear.vision.hair.scaling import INVENTORY
 from nest_clear.vision.fine import FineResult, select_fine_target
 from nest_clear.vision.hair import HairCandidate, HairDetectConfig, detect_candidates, effective_pixel_values, scaled
-from nest_clear.vision.hair_integration import Observation, boxes_intersect, measure
+from nest_clear.vision.hair_integration import Observation, boxes_intersect, gate_reason_text, measure
 from nest_clear.vision.hair.steps import CoreMask
 
 logger = logging.getLogger(__name__)
@@ -104,14 +104,15 @@ def stub_observation(pixel: PixelTarget, pose: tuple[float, float, float], calib
 def _foreign_candidate(obj: ForeignObject, um_per_px: float) -> HairCandidate | None:
     """将确认为毛且扎点在毛芯上的对象转为正常挑取候选。"""
     mask, pick = obj.core_mask, obj.pick_uv
-    if not obj.is_hair or mask is None or pick is None or len(obj.contour) < 3 or not mask.contains(pick):
+    if obj.kind == "blue" or mask is None or pick is None or len(obj.contour) < 3 or not mask.contains(pick):
         return None
     contour = np.asarray(obj.contour, dtype=np.int32)
     if cv2.pointPolygonTest(contour, pick, False) < 0:
         return None
-    x1, y1, x2, y2 = mask.bbox
+    x, y, width, height = cv2.boundingRect(contour)
+    bbox = (x, y, x + width, y + height)
     mm_per_px = um_per_px / 1000
-    return HairCandidate(pick, None, obj.contour, mask.bbox, ((x1 + x2) / 2, (y1 + y2) / 2),
+    return HairCandidate(pick, None, obj.contour, bbox, (x + width / 2, y + height / 2),
                          obj.core_length_mm / mm_per_px, round(obj.core_area_mm2 / mm_per_px**2),
                          None, None, None, "foreign", mask)
 
@@ -137,33 +138,36 @@ def _overlap_pixels(first: CoreMask, second: CoreMask) -> int:
     return cv2.countNonZero(cv2.bitwise_and(a, b))
 
 
-def _merge_foreign(legacy: list[Observation], colored: list[Observation],
-                   objects: tuple[ForeignObject, ...]) -> list[Observation]:
-    """保留过门的旧候选，补入颜色法毛芯，并拒绝被棕块覆盖的旧候选。"""
+def _reject_brown_debris(legacy: list[Observation], objects: tuple[ForeignObject, ...]) -> list[Observation]:
+    """拒绝过原门槛但外轮廓至少一半被低长宽比棕块覆盖的候选。"""
     debris = [obj.core_mask for obj in objects if obj.kind == "brown" and not obj.is_hair
               and obj.aspect < 3 and obj.core_mask is not None]
-    suppressed = set()
-    replaceable = {}
-    rejected = {}
-    for index, obs in enumerate(legacy):
+    result = []
+    for obs in legacy:
         candidate = obs.candidate
-        nearby = [(j, other) for j, other in enumerate(colored)
-                  if boxes_intersect(candidate.bbox, other.candidate.bbox)]
-        blocks = [mask for mask in debris if boxes_intersect(candidate.bbox, mask.bbox)] if obs.reason is None else []
-        if not (nearby or blocks) or len(candidate.polygon) < 3:
-            continue
-        outline, area = _legacy_outline(candidate)
-        matches = {j for j, other in nearby if math.dist(obs.identity[:2], other.identity[:2]) < 1
-                   or _overlap_pixels(outline, other.candidate.core_mask)}
-        if obs.reason is not None:
-            replaceable[index] = matches
-            continue
-        suppressed.update(matches)
-        if any(2 * _overlap_pixels(outline, mask) >= area for mask in blocks):
-            rejected[index] = replace(obs, reason="not_hair", status="rejected")
-    retained = [rejected.get(index, obs) for index, obs in enumerate(legacy)
-                if not (replaceable.get(index, set()) - suppressed)]
-    return retained + [obs for index, obs in enumerate(colored) if index not in suppressed]
+        if obs.reason is None and len(candidate.polygon) >= 3:
+            nearby = [mask for mask in debris if boxes_intersect(candidate.bbox, mask.bbox)]
+            if nearby:
+                outline, area = _legacy_outline(candidate)
+                if any(2 * _overlap_pixels(outline, mask) >= area for mask in nearby):
+                    obs = replace(obs, reason="not_hair", status="rejected")
+        result.append(obs)
+    return result
+
+
+def _merge_foreign(legacy: list[Observation], colored: list[Observation]) -> list[Observation]:
+    """同视野内优先保留过门的旧候选，颜色法候选之间保留面积大的。"""
+    def close(first: Observation, second: Observation) -> bool:
+        return math.dist(first.target.xyz[:2], second.target.xyz[:2]) < 1
+
+    accepted_legacy = [obs for obs in legacy if obs.status == "eligible"]
+    retained = []
+    for obs in sorted((obs for obs in colored if obs.status == "eligible"), key=lambda obs: -obs.area):
+        if not any(close(obs, other) for other in accepted_legacy) and not any(close(obs, other) for other in retained):
+            retained.append(obs)
+    legacy = [obs for obs in legacy if obs.status == "eligible" or obs.reason == "not_hair"
+              or not any(close(obs, other) for other in retained)]
+    return legacy + retained + [obs for obs in colored if obs.reason is not None]
 
 
 class VisionWorker(AsyncRequestWorker):
@@ -266,16 +270,32 @@ class VisionWorker(AsyncRequestWorker):
             if isinstance(p, HairCandidate) else stub_observation(p, pose, self.calibration)
             for p in pixels
         ]
+        path = payload.get("scan_path")
+        scan = payload.get("scan")
+        if stage == "coarse" and self.config.responsibility_zone and path and scan is not None:
+            center = pixel_to_module(self.calibration.K[0, 2], self.calibration.K[1, 2], pose, self.calibration)
+            centers = [(center[0] + p[0] - scan[0], center[1] + p[1] - scan[1]) for p in path]
+            for observation in observations:
+                if observation.status == "eligible" and not owns_target(observation.target.xyz[:2], center[:2], centers):
+                    observation.status = "other_view"
+
+        near = None
+        if stage == "fine":
+            target = getattr(cycle, "current_target", lambda: None)()
+            if getattr(getattr(target, "candidate", None), "source", None) == "foreign":
+                near = (target.target.xyz, foreign_config.pick.fine_radius_mm)
         if result.get("foreign") and foreign_config.pick.enabled:
             try:
                 colored = [
                     measure(candidate, pose, self.calibration, self.config.hair_detector,
-                            foreign_pick=foreign_config.pick)
+                            foreign_reason=foreign_pick_reason(obj, foreign_config.pick, self.config.hair_detector,
+                                                               fine=near is not None))
                     for obj in result["foreign"]
                     if (candidate := _foreign_candidate(obj, foreign_scale)) is not None
-                    and not ignored(candidate) and candidate_in_window(candidate, location)
+                    and not ignored(candidate) and (stage == "fine" or candidate_in_window(candidate, location))
                 ]
-                observations = _merge_foreign(observations, colored, result["foreign"])
+                legacy = _reject_brown_debris(observations, result["foreign"])
+                observations = _merge_foreign(legacy, colored) if near is None else legacy + colored
             except Exception as exc:
                 self._foreign_failure(result, exc)
         if stage in ("coarse", "fine"):
@@ -286,14 +306,6 @@ class VisionWorker(AsyncRequestWorker):
             if location is not None:
                 result.update(film_window=window_event, film_window_outline=location)
             scale = None
-            path = payload.get("scan_path")
-            scan = payload.get("scan")
-            if stage == "coarse" and self.config.responsibility_zone and path and scan is not None:
-                center = pixel_to_module(self.calibration.K[0, 2], self.calibration.K[1, 2], pose, self.calibration)
-                centers = [(center[0] + p[0] - scan[0], center[1] + p[1] - scan[1]) for p in path]
-                for observation in observations:
-                    if observation.status == "eligible" and not owns_target(observation.target.xyz[:2], center[:2], centers):
-                        observation.status = "other_view"
             if enabled:
                 scale = self._frame_scale(pose)
                 image = crop.masked_image(payload["image"]) if crop is not None else payload["image"]
@@ -310,27 +322,46 @@ class VisionWorker(AsyncRequestWorker):
                 by_candidate = {id(o.candidate): o for o in observations}
                 covered_in_box = False
                 hard_in_box = False
+                rejected_in_box = set()
 
                 def passes_gate(candidate):
                     nonlocal covered_in_box, hard_in_box
                     reason = by_candidate[id(candidate)].reason
                     covered_in_box |= reason == "covered"
                     hard_in_box |= reason == "hard"
+                    if near is not None and reason is not None:
+                        rejected_in_box.add(gate_reason_text(reason, candidate.source))
                     return reason is None
+
+                def foreign_attempted(xyz):
+                    if not cycle.is_attempted(xyz, foreign=True):
+                        return False
+                    if near is not None:
+                        rejected_in_box.add("已尝试")
+                    return True
+
+                def attempted(candidate):
+                    obs = by_candidate[id(candidate)]
+                    if candidate.source == "foreign":
+                        return foreign_attempted(obs.target.xyz)
+                    return cycle.is_attempted(obs.identity)
 
                 fine = select_fine_target(
                     payload["image"], [o.candidate for o in observations], pose, self.calibration,
                     box_half_mm=self.config.fine_box_half_mm,
-                    is_attempted=lambda c: cycle.is_attempted(by_candidate[id(c)].identity),
-                    passes_gate=passes_gate if enabled else lambda c: by_candidate[id(c)].reason is None,
+                    is_attempted=attempted,
+                    passes_gate=passes_gate,
                     cfg=self.detector.config if isinstance(self.detector, HairDetector) else self.config.hair_detector,
                     core_area=lambda c: by_candidate[id(c)].area,
+                    near=near, foreign_attempted=foreign_attempted,
                     **({"film_mask": crop.mask} if crop is not None else {}),
                 )
                 if fine.status == "fine_rejected":
-                    if covered_in_box:
+                    if near is not None and rejected_in_box:
+                        fine = replace(fine, reason=f"{fine.reason}（{'、'.join(sorted(rejected_in_box))}）")
+                    if enabled and covered_in_box:
                         fine = replace(fine, status="fine_covered")
-                    elif hard_in_box:
+                    elif enabled and hard_in_box:
                         fine = replace(fine, status="fine_hard")
                 if location is not None and fine.status == "ok" and (
                     fine.pick_uv is None or not location.contains(fine.pick_uv)

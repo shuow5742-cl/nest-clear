@@ -15,6 +15,7 @@ class CoreMask:
 
     bbox: tuple[int, int, int, int]
     pixels: bytes = field(repr=False)
+    contrast: bytes | None = field(default=None, repr=False)
 
     def array(self) -> np.ndarray:
         """用外接框还原只读的局部掩膜视图。"""
@@ -26,6 +27,10 @@ class CoreMask:
         x, y = map(round, point)
         x1, y1, x2, y2 = self.bbox
         return x1 <= x < x2 and y1 <= y < y2 and bool(self.array()[y - y1, x - x1])
+
+    def contrast_array(self) -> np.ndarray:
+        """还原重算扎点所需的同坐标顶帽反差。"""
+        return np.frombuffer(self.contrast, np.float32).reshape(self.array().shape)
 
 
 @dataclass(frozen=True)

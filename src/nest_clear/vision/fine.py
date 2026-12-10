@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from .geometry import Calibration, pixel_to_module
+from .foreign import contrast_pick_point
 from .hair import HairCandidate, HairDetectConfig
 from .hair.core import _hair_pick_point
 
@@ -36,8 +37,10 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        box_half_mm: float, is_attempted: Callable[[HairCandidate], bool],
                        passes_gate: Callable[[HairCandidate], bool],
                        cfg: HairDetectConfig, film_mask: np.ndarray | None = None,
-                       core_area: Callable[[HairCandidate], float] | None = None) -> FineResult:
-    """按工作面方框裁剪候选，重新取点并按原轮廓物理面积排序。"""
+                       core_area: Callable[[HairCandidate], float] | None = None,
+                       near: tuple[tuple[float, float, float], float] | None = None,
+                       foreign_attempted: Callable[[tuple[float, float, float]], bool] | None = None) -> FineResult:
+    """按工作面方框裁剪候选，按面积或离粗拍扎点的距离排序。"""
     if not math.isfinite(box_half_mm) or box_half_mm < 0:
         raise ValueError("box_half_mm must be finite and nonnegative")
     center = pixel_to_module(calibration.K[0, 2], calibration.K[1, 2], pose, calibration)
@@ -49,6 +52,11 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
     for c in candidates:
         if len(c.polygon) < 3:
             continue
+        original = None
+        if near is not None:
+            original = pixel_to_module(*c.pick_uv, pose, calibration)
+            if math.dist(original[:2], near[0][:2]) > near[1]:
+                continue
         polygon = np.asarray(c.polygon, dtype=np.int32)
         if c.core_mask is None:
             x, y, width, height = cv2.boundingRect(polygon)
@@ -75,10 +83,15 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         rays = np.column_stack((rays_xy, np.ones(len(uv)))) @ calibration.rotation.T
         origin = np.asarray(pose, dtype=float) + calibration.translation
         with np.errstate(divide="ignore", invalid="ignore"):
-            distance = (calibration.plane_z - origin[2]) / rays[:, 2]
+            if c.core_mask is None:
+                denom = rays[:, 2]
+                distance = (calibration.plane_z - origin[2]) / denom
+            else:
+                denom = rays @ calibration.plane_normal
+                distance = (calibration.plane_normal @ (calibration.plane_point - origin)) / denom
             xy = origin[:2] + distance[:, None] * rays[:, :2]
         inside = (np.isfinite(xy).all(axis=1) & (distance > 0) &
-                  (np.abs(rays[:, 2]) >= 1e-12) &
+                  (np.abs(denom) >= 1e-12) &
                   (np.abs(xy[:, 0] - center[0]) <= box_half_mm) &
                   (np.abs(xy[:, 1] - center[1]) <= box_half_mm))
         if not inside.any():
@@ -89,27 +102,45 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
             continue
         eligible = True
         mask[ys[~inside], xs[~inside]] = 0
-        # 加零边界，避免实心裁剪区域的距离变换没有背景。
-        padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
-        dist = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
-        px, py, _, _ = _hair_pick_point(padded, dist, cfg=cfg)
-        if c.core_mask is not None and not padded[py, px]:
-            continue
-        uv_pick = (float(px + x0 - 1), float(py + y0 - 1))
+        if c.core_mask is not None:
+            px, py = map(round, c.pick_uv)
+            if not (x0 <= px < x1 and y0 <= py < y1 and mask[py - y0, px - x0]):
+                if c.core_mask.contrast is None:
+                    continue
+                contrast = c.core_mask.contrast_array()[y0 - y:y1 - y, x0 - x:x1 - x]
+                u, v = contrast_pick_point(mask, contrast)
+                px, py = u + x0, v + y0
+            uv_pick = (float(px), float(py))
+        else:
+            # 加零边界，避免实心裁剪区域的距离变换没有背景。
+            padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+            dist = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
+            px, py, _, _ = _hair_pick_point(padded, dist, cfg=cfg)
+            uv_pick = (float(px + x0 - 1), float(py + y0 - 1))
         xyz = pixel_to_module(*uv_pick, pose, calibration)
         if abs(xyz[0] - center[0]) > box_half_mm or abs(xyz[1] - center[1]) > box_half_mm:
             continue
-        if c.core_mask is not None and core_area is not None:
-            area = core_area(c)
+        if c.core_mask is not None and uv_pick != c.pick_uv and foreign_attempted is not None and foreign_attempted(xyz):
+            continue
+        if near is not None:
+            distance_to_coarse = math.dist(xyz[:2], near[0][:2])
+            if distance_to_coarse > near[1]:
+                continue
+            rank = -distance_to_coarse
+        elif c.core_mask is not None and core_area is not None:
+            rank = core_area(c)
         else:
             points = [pixel_to_module(*p, pose, calibration) for p in c.polygon]
-            area = abs(sum(a[0] * b[1] - b[0] * a[1]
+            rank = abs(sum(a[0] * b[1] - b[0] * a[1]
                            for a, b in zip(points, points[1:] + points[:1]))) / 2
-        original = pixel_to_module(*c.pick_uv, pose, calibration)
+        original = original if original is not None else pixel_to_module(*c.pick_uv, pose, calibration)
         result = FineResult("ok", c, uv_pick, xyz, math.dist(xyz[:2], original[:2]), pixel_to_module(*c.identity_uv, pose, calibration))
-        if best is None or area > best[0]:
-            best = (area, result)
+        if best is None or rank > best[0]:
+            best = (rank, result)
     if best is not None:
         return replace(best[1], box_candidate_count=box_candidate_count)
+    if near is not None:
+        return FineResult("fine_rejected", box_candidate_count=box_candidate_count,
+                          reason=f"粗拍扎点 {near[1]:g} mm 内没有通过精定位检查的候选")
     return FineResult("fine_point_outside" if eligible else
                       "fine_rejected" if intersected else "fine_empty", box_candidate_count=box_candidate_count)

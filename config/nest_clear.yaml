@@ -98,14 +98,23 @@ vision:
     pale_max_d90: 0.20
     pale_keep_min_aspect: 7.0
     pale_keep_min_sharpness: 0.068
-    hair_min_aspect: 4.5
-    hair_min_d90: 0.22
-    hair_min_sharpness: 0.035
     pick:
-      enabled: true  # 粗拍和精拍都可挑颜色法识别到的棕毛。
-      min_length_mm: 2.0
-      min_area_mm2: 1.2
-      min_width_mm: 0.35
+      enabled: true  # 粗拍和精拍都可挑颜色法识别到的深色毛。
+      min_length_mm: 0.9
+      min_area_mm2: 0.08
+      min_red: 0.18
+      min_aspect: 8.0
+      max_thickness_mm: 0.305
+      dark_min_red: 0.40
+      dark_min_aspect: 4.5
+      dark_max_thickness_mm: 0.40
+      skip_radius_mm: 2.0
+      fine_radius_mm: 2.0
+      fine_min_length_mm: 0.6
+      fine_min_area_mm2: 0.05
+      fine_min_red: 0.12
+      fine_min_aspect: 4.5
+      fine_max_thickness_mm: 0.40
   film_window:
     enabled: true  # 正常粗拍和精拍只识别菲林内框。
     layout: null  # null 用程序自带图纸；换图纸时填相对本配置目录的路径
