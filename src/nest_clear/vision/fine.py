@@ -35,7 +35,8 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        pose: tuple[float, float, float], calibration: Calibration, *,
                        box_half_mm: float, is_attempted: Callable[[HairCandidate], bool],
                        passes_gate: Callable[[HairCandidate], bool],
-                       cfg: HairDetectConfig, film_mask: np.ndarray | None = None) -> FineResult:
+                       cfg: HairDetectConfig, film_mask: np.ndarray | None = None,
+                       core_area: Callable[[HairCandidate], float] | None = None) -> FineResult:
     """按工作面方框裁剪候选，重新取点并按原轮廓物理面积排序。"""
     if not math.isfinite(box_half_mm) or box_half_mm < 0:
         raise ValueError("box_half_mm must be finite and nonnegative")
@@ -49,13 +50,20 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         if len(c.polygon) < 3:
             continue
         polygon = np.asarray(c.polygon, dtype=np.int32)
-        x, y, width, height = cv2.boundingRect(polygon)
+        if c.core_mask is None:
+            x, y, width, height = cv2.boundingRect(polygon)
+        else:
+            x, y, right, bottom = c.core_mask.bbox
+            width, height = right - x, bottom - y
         x0, y0 = max(0, x), max(0, y)
         x1, y1 = min(w, x + width), min(h, y + height)
         if x0 >= x1 or y0 >= y1:
             continue
-        mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
-        cv2.fillPoly(mask, [polygon - [x0, y0]], 255)
+        if c.core_mask is None:
+            mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+            cv2.fillPoly(mask, [polygon - [x0, y0]], 255)
+        else:
+            mask = c.core_mask.array()[y0 - y:y1 - y, x0 - x:x1 - x].copy()
         if film_mask is not None:
             mask = cv2.bitwise_and(mask, film_mask[y0:y1, x0:x1])
         ys, xs = np.nonzero(mask)
@@ -85,13 +93,18 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
         dist = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
         px, py, _, _ = _hair_pick_point(padded, dist, cfg=cfg)
+        if c.core_mask is not None and not padded[py, px]:
+            continue
         uv_pick = (float(px + x0 - 1), float(py + y0 - 1))
         xyz = pixel_to_module(*uv_pick, pose, calibration)
         if abs(xyz[0] - center[0]) > box_half_mm or abs(xyz[1] - center[1]) > box_half_mm:
             continue
-        points = [pixel_to_module(*p, pose, calibration) for p in c.polygon]
-        area = abs(sum(a[0] * b[1] - b[0] * a[1]
-                       for a, b in zip(points, points[1:] + points[:1]))) / 2
+        if c.core_mask is not None and core_area is not None:
+            area = core_area(c)
+        else:
+            points = [pixel_to_module(*p, pose, calibration) for p in c.polygon]
+            area = abs(sum(a[0] * b[1] - b[0] * a[1]
+                           for a, b in zip(points, points[1:] + points[:1]))) / 2
         original = pixel_to_module(*c.pick_uv, pose, calibration)
         result = FineResult("ok", c, uv_pick, xyz, math.dist(xyz[:2], original[:2]), pixel_to_module(*c.identity_uv, pose, calibration))
         if best is None or area > best[0]:

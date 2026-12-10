@@ -86,8 +86,18 @@ class FilmWindowConfig:
 
 
 @dataclass(frozen=True)
+class ForeignPickConfig:
+    """按毛芯物理尺寸筛选颜色法候选。"""
+
+    enabled: bool = False
+    min_length_mm: float = 2.0
+    min_area_mm2: float = 1.2
+    min_width_mm: float = 0.35
+
+
+@dataclass(frozen=True)
 class ForeignDetectorConfig:
-    """保存粗拍异物识别的物理尺寸和吸光判据。"""
+    """保存异物识别与棕毛挑取的判据。"""
 
     enabled: bool = False
     min_length_mm: float = 0.2
@@ -101,6 +111,16 @@ class ForeignDetectorConfig:
     black_strength: float = 0.9
     black_max_clutter: float = 0.08
     black_max_length_mm: float = 3.0
+    pale_max_sharpness: float = 0.030
+    pale_soft_max_d90: float = 0.32
+    pale_max_hue_ratio: float = 0.32
+    pale_max_d90: float = 0.20
+    pale_keep_min_aspect: float = 7.0
+    pale_keep_min_sharpness: float = 0.068
+    hair_min_aspect: float = 4.5
+    hair_min_d90: float = 0.22
+    hair_min_sharpness: float = 0.035
+    pick: ForeignPickConfig = field(default_factory=ForeignPickConfig)
 
 
 @dataclass(frozen=True)
@@ -656,7 +676,7 @@ def _foreign_detector_config(value: Any) -> ForeignDetectorConfig:
     if type(data["enabled"]) is not bool:
         _fail(f"{path}.enabled", "应为布尔值")
     ratios = {"max_color_edge_ratio", "max_transmission_ratio", "black_max_clutter"}
-    for key in (key for key in keys if key != "enabled"):
+    for key in (key for key in keys if key not in ("enabled", "pick")):
         data[key] = _number(data[key], f"{path}.{key}", positive=True)
         if key in ratios and data[key] > 1:
             _fail(f"{path}.{key}", "须不超过 1")
@@ -664,6 +684,22 @@ def _foreign_detector_config(value: Any) -> ForeignDetectorConfig:
         _fail(path, "棕色强度门限须按干净、一般、杂乱递增")
     if data["black_max_length_mm"] <= data["min_length_mm"]:
         _fail(f"{path}.black_max_length_mm", "须大于 min_length_mm")
+    if "pick" in value:
+        pick_path = f"{path}.pick"
+        pick = data["pick"]
+        if not isinstance(pick, dict):
+            _fail(pick_path, "应为映射")
+        if any(not isinstance(key, str) for key in pick):
+            _fail(pick_path, "字段名应为字符串")
+        pick_defaults = defaults.pick
+        pick_keys = [item.name for item in fields(pick_defaults)]
+        pick = _mapping({**{key: getattr(pick_defaults, key) for key in pick_keys}, **pick},
+                        pick_path, pick_keys)
+        if type(pick["enabled"]) is not bool:
+            _fail(f"{pick_path}.enabled", "应为布尔值")
+        for key in pick_keys[1:]:
+            pick[key] = _number(pick[key], f"{pick_path}.{key}", positive=True)
+        data["pick"] = ForeignPickConfig(**pick)
     return ForeignDetectorConfig(**data)
 
 

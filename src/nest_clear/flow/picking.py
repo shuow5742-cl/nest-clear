@@ -27,7 +27,8 @@ from .work_cycle import ProtocolViolation, State, WorkCycle
 
 logger = logging.getLogger("nest_clear.flow.picking")
 
-REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅", "covered": "层下", "hard": "难挑"}
+REASONS = {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅", "covered": "层下",
+           "hard": "难挑", "not_hair": "不是毛"}
 FILM_COLOR_OVERRIDES = {"rejected": COLORS["fine_failed"]}
 
 
@@ -61,6 +62,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
         for obs in observations:
             candidate = obs.candidate
             candidates.append({"target_id": getattr(obs, "target_id", None), "bbox_px": candidate.bbox,
+                "source": candidate.source,
                 "identity_px": candidate.identity_uv, "identity_xyz": obs.identity,
                 "pick_px": candidate.pick_uv, "pick_xyz": obs.target.xyz,
                 "length_mm": obs.length, "area_mm2": obs.area,
@@ -80,23 +82,28 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                   "candidates": candidates}
         if "film_window" in detection:
             fields["film_window"] = detection["film_window"]
-        if stage == "coarse" and "foreign" in detection:
+        if "foreign" in detection:
             foreign = detection["foreign"]
-            fields["foreign"] = {
-                "count": len(foreign),
-                "by_kind": dict(Counter(obj.kind for obj in foreign)),
-                "elapsed_ms": detection["foreign_elapsed_ms"],
-                "objects": [{"kind": obj.kind, "bbox_px": obj.bbox, "xyz": obj.xyz,
-                             "length_mm": obj.length_mm, "area_mm2": obj.area_mm2,
-                             "strength": obj.strength} for obj in foreign],
-                "eligible_not_foreign": [
-                    candidate["target_id"] for candidate in candidates
-                    if candidate["status"] == "eligible" and candidate["target_id"] is not None
-                    and not any(boxes_intersect(candidate["bbox_px"], obj.bbox) for obj in foreign)
-                ],
-            }
-            if "foreign_error" in detection:
-                fields["foreign"]["error"] = detection["foreign_error"]
+            summary = fields["foreign"] = {"count": len(foreign), "elapsed_ms": detection["foreign_elapsed_ms"]}
+            if stage == "coarse":
+                summary.update({
+                    "by_kind": dict(Counter(obj.kind for obj in foreign)),
+                    "objects": [
+                        {"kind": obj.kind, "bbox_px": obj.bbox, "xyz": obj.xyz,
+                         "length_mm": obj.length_mm, "area_mm2": obj.area_mm2, "strength": obj.strength,
+                         "core_length_mm": obj.core_length_mm, "core_area_mm2": obj.core_area_mm2,
+                         "core_width_mm": obj.core_width_mm, "aspect": obj.aspect,
+                         "is_hair": obj.is_hair, "pick_px": obj.pick_uv}
+                        for obj in foreign
+                    ],
+                    "eligible_not_foreign": [
+                        candidate["target_id"] for candidate in candidates
+                        if candidate["status"] == "eligible" and candidate["target_id"] is not None
+                        and not any(boxes_intersect(candidate["bbox_px"], obj.bbox) for obj in foreign)
+                    ],
+                })
+                if "foreign_error" in detection:
+                    summary["error"] = detection["foreign_error"]
         gate_event = detection.get("exposure_gate_event")
         if gate_event is not None:
             event, decisions = gate_event
@@ -572,7 +579,7 @@ class FinishCapture(Instant):
                     "shot": bb.read("capture_shot"), "task_id": bb.read("task_id"),
                     "eligible": reply.removable_count if stage == "coarse" else None,
                     "failed": None, "um_per_px": None}
-            foreign = detection.get("foreign") if stage == "coarse" and "foreign_error" not in detection else None
+            foreign = detection.get("foreign") if "foreign_error" not in detection else None
             film_window = detection.get("film_window_outline")
             exposure_gate_enabled = getattr(cycle, "exposure_gate", False)
             coarse_boxes = None
@@ -630,19 +637,23 @@ class FinishCapture(Instant):
                                 tool1=None, tool2=None, not_sent_reason=detection["fine_result"].status)
                     result = detection["fine_result"]
                     foreign_display = film_window is not None and self.ctx.config.vision.foreign_detector.enabled
+                    foreign_boxes = None
+                    if foreign is not None:
+                        rejected = [o for o in detection["observations"] if o.reason == "not_hair"]
+                        foreign_boxes = select_coarse_boxes(rejected, foreign, cycle.in_pick_region)
                     if run_directory is not None or pushing:
                         bb.write("fine_render_data", {"image": bb.read("image"), "observations": detection.get("observations", []),
                                  "result": result, "pose": bb.read("actual"), "calibration": self.ctx.calibration,
                                  "half_mm": self.ctx.config.vision.fine_box_half_mm, "info": info,
                                  "coarse_uv": coarse_uv, "capture_id": bb.read("capture_id"),
-                                 "film_window": film_window, "foreign_display": foreign_display,
+                                 "film_window": film_window, "foreign_display": foreign_display, "foreign_boxes": foreign_boxes,
                                  "raw_path": bb.read("raw_path"), "scan": bb.read("next_index"),
                                  "preview": self.ctx.config.vision.preview_window}, self.name)
                     if archive and run_directory is None:
                         overlay = render_fine(bb.read("image"), detection.get("observations", []), result,
                                               bb.read("actual"), self.ctx.calibration, self.ctx.config.vision.fine_box_half_mm,
                                               info=info, coarse_uv=coarse_uv, film_window=film_window,
-                                              foreign_display=foreign_display)
+                                              foreign_display=foreign_display, foreign_boxes=foreign_boxes)
                 if pushing and (film or stage == "coarse"):
                     tray = str(info["tray"] or cycle.tray)
                     if stage == "coarse":
