@@ -141,6 +141,7 @@ class WindowLocation:
     source: str
     markers: int
     residual_px: float | None
+    shift_mm: float | None = None
 
     def contains(self, point) -> bool:
         """检查亚像素坐标是否位于缩边轮廓内。"""
@@ -407,13 +408,16 @@ class FilmWindow:
                 matrix, predicted = self._predict(reference, image.shape, pose, calibration, diagnostics)
                 if frame.location is None:
                     return predicted
-                if tray_shift_mm is not None:
-                    shift = visible_edge_shift(self.inner, (frame.matrix, matrix), (frame.location, predicted),
-                                               image.shape, pose, calibration)
+                shift = visible_edge_shift(self.inner, (frame.matrix, matrix), (frame.location, predicted),
+                                           image.shape, pose, calibration)
             except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+                if tray_shift_mm is None and frame.location is not None:
+                    return frame.location
                 reason = f"{reason or '开盘位姿无法复核'}；同盘位姿推算失败：{exc}"
             else:
-                if tray_shift_mm is not None and shift > tray_shift_mm:
+                if tray_shift_mm is None:
+                    return replace(frame.location, shift_mm=shift)
+                if shift > tray_shift_mm:
                     raise WindowShift(f"内框可见边最大偏差 {shift:.2f} mm，超过 {tray_shift_mm:.2f} mm")
                 return frame.location
         elif frame.location is not None:

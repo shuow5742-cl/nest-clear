@@ -499,6 +499,7 @@ class VisionWorker(AsyncRequestWorker):
                              "检查料盘是否放好、菲林是否被遮挡或反光、照明是否打开。") from exc
         crop = crop_window(image, location)
         event = {"source": location.source, "markers": location.markers, "residual_px": location.residual_px,
+                 "shift_mm": location.shift_mm,
                  "area_ratio": crop.area_ratio, "elapsed_ms": (time.perf_counter() - start) * 1000}
         return location, crop, event
 

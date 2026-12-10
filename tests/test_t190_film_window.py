@@ -13,7 +13,8 @@ import yaml
 from nest_clear.config import _film_window_config, load_config
 from nest_clear.flow.picking import record_detection
 from nest_clear.guard import GuardError
-from nest_clear.vision.film_window import WindowLocation, crop_window, rectangle, restore_candidate
+from nest_clear.vision import film_window
+from nest_clear.vision.film_window import WindowError, WindowLocation, WindowShift, crop_window, rectangle, restore_candidate
 from nest_clear.vision.fine import FineResult, select_fine_target
 from nest_clear.vision.geometry import Calibration, load_calibration, scale_um_per_px
 from nest_clear.vision.hair import HairCandidate
@@ -99,6 +100,7 @@ def test_distorted_corners_and_tray_pose(vision_config, synthetic, monkeypatch):
     tray.film_plan = SimpleNamespace(pose=reference, calibration_token=worker._film_calibration_token)
     assert first["film_window"]["source"] == "markers"
     assert first["film_window"]["markers"] >= 140
+    assert first["film_window"]["shift_mm"] is None
     assert_corners(first["film_window_outline"].inner, project(frame.cutout, frame.rvec, frame.tvec, frame.cal), 1)
 
     # 本帧标记较少时仍直接定位，开盘参考位姿保持固定。
@@ -114,6 +116,7 @@ def test_distorted_corners_and_tray_pose(vision_config, synthetic, monkeypatch):
     inferred = execute(worker, tray, blank, pose, "fine")
     assert inferred["film_window"]["source"] == "tray_pose"
     assert inferred["film_window"]["markers"] == 0
+    assert inferred["film_window"]["shift_mm"] is None
     expected = project(frame.cutout, frame.rvec, frame.tvec - frame.cal.rotation.T @ pose, frame.cal)
     assert_corners(inferred["film_window_outline"].inner, expected, 1)
 
@@ -131,6 +134,45 @@ def test_distorted_corners_and_tray_pose(vision_config, synthetic, monkeypatch):
     worker.update_calibration(frame.cal)
     with pytest.raises(GuardError, match="FILM-WINDOW"):
         execute(worker, tray, blank)
+
+
+def test_large_shift_uses_frame_window_without_limit(vision_config, synthetic, monkeypatch):
+    frame = synthetic
+    worker = make_worker(vision_config, frame.cal)
+    window = worker._film_window
+    monkeypatch.setattr(worker.detector, "detect", Mock(return_value=[]))
+    fitted = window.fit_frame(frame.image, ORIGIN, frame.cal)
+    reference = replace(fitted.film_pose, translation=fitted.film_pose.translation + [5., 0., 0.])
+    tray = new_tray(film_plan=SimpleNamespace(pose=reference, calibration_token=worker._film_calibration_token))
+
+    result = execute(worker, tray, frame.image)
+    location = result["film_window_outline"]
+    assert location.source == "markers"
+    np.testing.assert_array_equal(location.inner, fitted.location.inner)
+    np.testing.assert_array_equal(location.inset, fitted.location.inset)
+    assert location.shift_mm > 1.5
+    assert result["film_window"]["shift_mm"] == location.shift_mm
+
+    with pytest.raises(WindowShift, match=rf"^内框可见边最大偏差 {location.shift_mm:.2f} mm，超过 1\.50 mm$"):
+        window.locate(frame.image, ORIGIN, frame.cal, reference, tray_shift_mm=1.5)
+
+
+@pytest.mark.parametrize("failed_step", ["prediction", "shift"])
+def test_failed_shift_diagnostic_keeps_frame_window(vision_config, synthetic, monkeypatch, failed_step):
+    frame = synthetic
+    window = make_worker(vision_config, frame.cal)._film_window
+    fitted = window.fit_frame(frame.image, ORIGIN, frame.cal)
+    monkeypatch.setattr(window, "fit_frame", Mock(return_value=fitted))
+    failure = Mock(side_effect=ValueError("测试用复核失败"))
+    if failed_step == "prediction":
+        monkeypatch.setattr(window, "_predict", failure)
+    else:
+        monkeypatch.setattr(film_window, "visible_edge_shift", failure)
+
+    assert window.locate(frame.image, ORIGIN, frame.cal, fitted.film_pose) is fitted.location
+    failure.assert_called_once()
+    with pytest.raises(WindowError, match="同盘位姿推算失败：测试用复核失败"):
+        window.locate(frame.image, ORIGIN, frame.cal, fitted.film_pose, tray_shift_mm=1.5)
 
 
 def test_bad_residual_and_scale_fail_closed(vision_config, synthetic, monkeypatch):
@@ -274,6 +316,18 @@ def test_invalid_configuration(tmp_path, settings):
         _film_window_config(settings, tmp_path / "nest_clear.yaml")
 
 
+@pytest.mark.parametrize("settings, expected", [({}, None), ({"tray_shift_mm": None}, None),
+                                                 ({"tray_shift_mm": 1.5}, 1.5)])
+def test_tray_shift_configuration(tmp_path, settings, expected):
+    assert _film_window_config(settings, tmp_path / "nest_clear.yaml").tray_shift_mm == expected
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "1.5", float("inf"), float("nan")])
+def test_invalid_tray_shift_configuration(tmp_path, value):
+    with pytest.raises(GuardError, match=r"vision\.film_window\.tray_shift_mm"):
+        _film_window_config({"tray_shift_mm": value}, tmp_path / "nest_clear.yaml")
+
+
 @pytest.mark.parametrize("include_null", [False, True])
 def test_relocated_config_uses_packaged_layout(tmp_path, include_null):
     """复制生产配置后，省略布局字段或填 null 都可以从包内加载图纸。"""
@@ -285,6 +339,7 @@ def test_relocated_config_uses_packaged_layout(tmp_path, include_null):
 
     settings = load_config(path, require_tools=False).vision.film_window
     assert settings.enabled and settings.layout is None
+    assert settings.tray_shift_mm is None
     assert settings.layout_data.cutout == (25., 25., 232., 112.)
     assert len(settings.layout_data.marker_corners) == 412
 
@@ -307,7 +362,8 @@ def test_detection_event_only_includes_active_window():
     events = Mock()
     cycle = SimpleNamespace(targets=[])
     ctx = SimpleNamespace(events=events)
-    fields = {"source": "tray_pose", "markers": 0, "residual_px": None, "area_ratio": .5, "elapsed_ms": 120.}
+    fields = {"source": "tray_pose", "markers": 0, "residual_px": None, "shift_mm": None,
+              "area_ratio": .5, "elapsed_ms": 120.}
     record_detection(ctx, bb, cycle, {"film_window": fields}, "coarse", 0)
     assert events.emit.call_args.args == ("detection",)
     assert events.emit.call_args.kwargs["film_window"] == fields
