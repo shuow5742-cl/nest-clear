@@ -223,6 +223,8 @@ def normal_frame(worker, cycle, image, pose):
 
 
 def test_shift_guard_fallback_and_fresh_tray(config, calibration, nominal, monkeypatch):
+    window = replace(config.vision.film_window, tray_shift_mm=1.5)
+    config = replace(config, vision=replace(config.vision, film_window=window))
     worker, tray, _, _ = acquire(config, calibration, [nominal] * 2, [0.] * 2)
     detector = Mock(return_value=[])
     monkeypatch.setattr(worker.detector, "detect", detector)

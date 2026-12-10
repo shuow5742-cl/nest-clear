@@ -82,7 +82,7 @@ class FilmWindowConfig:
     locate_xy: tuple[tuple[float, float], ...] = ((130., 0.), (130., 170.), (60., 75.))
     min_locate_frames: int = 2
     frame_consistency_mm: float = 1.0
-    tray_shift_mm: float = 1.5
+    tray_shift_mm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -717,7 +717,7 @@ def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig
     path = "vision.film_window"
     defaults = dict(enabled=False, layout=None, margin_mm=1.0,
                     min_markers=8, max_residual_px=1.5, locate_xy=[[130., 0.], [130., 170.], [60., 75.]],
-                    min_locate_frames=2, frame_consistency_mm=1.0, tray_shift_mm=1.5)
+                    min_locate_frames=2, frame_consistency_mm=1.0, tray_shift_mm=None)
     data = _mapping({**defaults, **value} if isinstance(value, dict) else value, path, list(defaults))
     if type(data["enabled"]) is not bool:
         _fail(f"{path}.enabled", "应为布尔值")
@@ -741,7 +741,9 @@ def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig
     if type(min_frames) is not int or not 2 <= min_frames <= len(locate_xy):
         _fail(f"{path}.min_locate_frames", "须为 2 到定位位总数之间的整数")
     consistency = _number(data["frame_consistency_mm"], f"{path}.frame_consistency_mm", positive=True)
-    tray_shift = _number(data["tray_shift_mm"], f"{path}.tray_shift_mm", positive=True)
+    tray_shift = data["tray_shift_mm"]
+    if tray_shift is not None:
+        tray_shift = _number(tray_shift, f"{path}.tray_shift_mm", positive=True)
     layout_data = None
     if data["enabled"]:
         try:
