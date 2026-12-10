@@ -17,9 +17,10 @@ from nest_clear.vision import exposure_gate
 from nest_clear.vision.exposure_shadow import ShadowJudge
 from nest_clear.vision.detector import Detector, ModuleTarget, PixelTarget, postprocess
 from nest_clear.vision.film_window import (
-    FilmPose, FilmWindow, WindowError, WindowShift, candidate_in_window, consistent_frames,
+    FilmPose, FilmWindow, WindowError, WindowLocation, WindowShift, candidate_in_window, consistent_frames,
     crop_window, fit_tray_pose, restore_candidate,
 )
+from nest_clear.vision.foreign import INSET_EROSION_PX, detect_foreign
 from nest_clear.vision.geometry import Calibration, pixel_to_module, scale_um_per_px
 from nest_clear.guard import GuardError
 from nest_clear.vision.hair.scaling import INVENTORY
@@ -252,6 +253,8 @@ class VisionWorker(AsyncRequestWorker):
                 result["fine_result"] = fine
             result["elapsed_ms"] = (time.perf_counter() - start) * 1000
             result["um_per_px"] = self._frame_scale(pose) if scale is None else scale
+            if payload["work_action"] == "coarse" and location is not None and self.config.foreign_detector.enabled:
+                self._add_foreign(result, payload["image"], location, pose)
             return result
         result = None
         warnings = []
@@ -272,6 +275,28 @@ class VisionWorker(AsyncRequestWorker):
             "failed_count": sum(o.status == "failed" for o in observations),
             "elapsed_ms": (time.perf_counter() - start) * 1000,
         }
+
+    def _add_foreign(self, result: dict[str, Any], image: np.ndarray, location: WindowLocation,
+                     pose: tuple[float, float, float]) -> None:
+        """独立识别原图中的异物，并把整图框中心投影到工作平面。"""
+        start = time.perf_counter()
+        try:
+            mask = np.zeros(image.shape[:2], np.uint8)
+            if len(location.inset) >= 3:
+                polygon = np.rint(location.inset).astype(np.int32).reshape(-1, 1, 2)
+                cv2.fillPoly(mask, [polygon], 1)
+                mask = cv2.erode(mask, np.ones((INSET_EROSION_PX, INSET_EROSION_PX), np.uint8))
+            projected = []
+            for obj in detect_foreign(image, mask, result["um_per_px"], self.config.foreign_detector):
+                x1, y1, x2, y2 = obj.bbox
+                xyz = pixel_to_module((x1 + x2) / 2, (y1 + y2) / 2, pose, self.calibration)
+                projected.append(replace(obj, xyz=xyz))
+            result["foreign"] = tuple(projected)
+        except Exception as exc:
+            logger.warning("粗拍异物识别失败：%s", exc, exc_info=True)
+            result["foreign"] = ()
+            result["foreign_error"] = str(exc) or type(exc).__name__
+        result["foreign_elapsed_ms"] = (time.perf_counter() - start) * 1000
 
     def _require_film_calibration(self, token):
         """更新相机标定后拒绝继续使用本盘的定位帧或规划。"""

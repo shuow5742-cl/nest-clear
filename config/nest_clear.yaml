@@ -79,6 +79,19 @@ supervisor:  # 父程序轮询和主程序活性监控
   startup_grace_s: 60.0  # 启动后等待首个活性点的最长时间，秒，留出设备预检时间
   child_command: [.venv/bin/python, -m, nest_clear.main, --config, config/nest_clear.yaml]  # 主程序命令及参数
 vision:
+  foreign_detector:  # 粗拍时识别并显示异物，挑取仍用原门槛。
+    enabled: true  # 只用于正常生产中已定位内框的粗拍。
+    min_length_mm: 0.2  # 最小外接旋转矩形的最长边，单位 mm。
+    brown_strength_clean: 0.14  # 周围干净时的棕色吸光差门限。
+    brown_strength_normal: 0.18  # 周围一般时的棕色吸光差门限。
+    brown_strength_cluttered: 0.22  # 周围杂乱时的棕色吸光差门限。
+    blue_strength: 0.18  # 蓝色吸光差门限。
+    min_darkness: 0.08  # 彩色异物的平均通道暗度门限。
+    max_color_edge_ratio: 0.25  # 邻域反向色差与正向色差之比上限。
+    max_transmission_ratio: 0.75  # 棕色的红／蓝吸光比上限，蓝色用蓝／红。
+    black_strength: 0.9  # 黑色异物最透光通道的吸光门限。
+    black_max_clutter: 0.08  # 黑色异物周围暗纹占比上限。
+    black_max_length_mm: 3.0  # 黑色异物最长边上限，单位 mm。
   film_window:
     enabled: true  # 正常粗拍和精拍只识别菲林内框。
     layout: null  # null 用程序自带图纸；换图纸时填相对本配置目录的路径

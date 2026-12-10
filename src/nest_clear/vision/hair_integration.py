@@ -9,6 +9,7 @@ import numpy as np
 from nest_clear.guard import GuardError
 from .detector import ModuleTarget, PixelTarget
 from .film_window import LocateFrame, WindowLocation
+from .foreign import ForeignObject
 from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
 
@@ -104,6 +105,7 @@ COARSE_LEGEND = (("PICK", COLORS["eligible"]), ("GATE", COLORS["rejected"]),
                  ("PENDING", COLORS["attempted"]), ("OTHER", COLORS["other_view"]), ("OUT", COLORS["out_of_range"]),
                  (LABELS["covered"], COLORS["covered"]))
 _COARSE_BASE_LEGEND = COARSE_LEGEND[:-1]
+FOREIGN_COLORS = {"brown": (0, 140, 255), "blue": (255, 120, 0), "black": (200, 0, 200)}
 
 
 def draw_film_window(image: np.ndarray, window: WindowLocation) -> None:
@@ -127,7 +129,11 @@ def render_film_locate(image: np.ndarray, frame: LocateFrame) -> np.ndarray:
     return output
 
 
-def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None, ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *, info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None, pose=None, calibration=None, film_window: WindowLocation | None = None) -> np.ndarray:
+def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None,
+           ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *,
+           info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None,
+           pose=None, calibration=None, film_window: WindowLocation | None = None,
+           foreign: tuple[ForeignObject, ...] | None = None) -> np.ndarray:
     """按画面尺寸缩放标注，显示每个候选和本次选中目标的扎点。"""
     image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     factor = max(0.5, image.shape[1] / 1280.0)
@@ -171,11 +177,17 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
                                 cv2.line(image, tuple(np.rint(p1).astype(int)), tuple(np.rint(p2).astype(int)), (255, 0, 0), line_width)
     if film_window is not None:
         draw_film_window(image, film_window)
+    if foreign is not None:
+        for obj in foreign:
+            x1, y1, x2, y2 = obj.bbox
+            cv2.rectangle(image, (x1 - 10, y1 - 10), (x2 + 10, y2 + 10), FOREIGN_COLORS[obj.kind], 3)
     for observation in observations:
         candidate = getattr(observation, "candidate", None)
         if candidate is None:
             continue
         status = getattr(observation, "status", "other_view")
+        if foreign is not None and status == "rejected":
+            continue
         if status == "covered":
             legend_entries = COARSE_LEGEND
         elif status == "hard":
@@ -228,11 +240,17 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
         lines = [f"CAPTURE {display('capture_id')}", f"TIME {display('wall')}",
                  f"TRAY {display('tray')}  VIEW {display('view')}  SHOT {display('shot')}  TASK {display('task_id')}",
                  f"ELIGIBLE {display('eligible')}  RED {display('failed')}  SCALE {display('um_per_px')} um/px"]
+        if foreign is not None:
+            lines.append(f"FOREIGN {len(foreign)}")
         width = min(image.shape[1], max(cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, font, thickness)[0][0] for line in lines) + round(20*factor))
-        cv2.rectangle(image, (0, 0), (width, min(image.shape[0]-1, round(95*factor))), (32, 32, 32), -1)
+        height = round((22 * len(lines) + 7) * factor)
+        cv2.rectangle(image, (0, 0), (width, min(image.shape[0]-1, height)), (32, 32, 32), -1)
         for i, text in enumerate(lines, 1):
             cv2.putText(image, text, (round(10*factor), round((22*i)*factor)), cv2.FONT_HERSHEY_SIMPLEX, font, (255,255,255), thickness, cv2.LINE_AA)
     if legend:
+        if foreign is not None:
+            legend_entries = tuple(entry for entry in legend_entries if entry[0] != "GATE")
+            legend_entries += (("FOREIGN", FOREIGN_COLORS["brown"]),)
         if has_hard:
             legend_entries += ((LABELS["hard"], COLORS["hard"]),)
         _legend(image, legend_entries, factor)
