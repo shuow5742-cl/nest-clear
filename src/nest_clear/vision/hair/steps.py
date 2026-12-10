@@ -1,5 +1,5 @@
 """The twelve gen1 detection stages and final pick gates."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 
 import cv2
@@ -7,6 +7,30 @@ import numpy as np
 
 from . import core
 from .config import HairDetectConfig
+
+
+@dataclass(frozen=True)
+class CoreMask:
+    """保存整图坐标下毛芯外接框及原始像素，保留轮廓内的孔洞。"""
+
+    bbox: tuple[int, int, int, int]
+    pixels: bytes = field(repr=False)
+    contrast: bytes | None = field(default=None, repr=False)
+
+    def array(self) -> np.ndarray:
+        """用外接框还原只读的局部掩膜视图。"""
+        x1, y1, x2, y2 = self.bbox
+        return np.frombuffer(self.pixels, np.uint8).reshape(y2 - y1, x2 - x1)
+
+    def contains(self, point: tuple[float, float]) -> bool:
+        """检查整图坐标是否落在毛芯的实心像素上。"""
+        x, y = map(round, point)
+        x1, y1, x2, y2 = self.bbox
+        return x1 <= x < x2 and y1 <= y < y2 and bool(self.array()[y - y1, x - x1])
+
+    def contrast_array(self) -> np.ndarray:
+        """还原重算扎点所需的同坐标顶帽反差。"""
+        return np.frombuffer(self.contrast, np.float32).reshape(self.array().shape)
 
 
 @dataclass(frozen=True)
@@ -22,6 +46,7 @@ class HairCandidate:
     dark_frac: float | None
     paleness_unmeasurable_reason: str | None
     source: str
+    core_mask: CoreMask | None = None
 
 
 def gen1_pixel_gates(c: HairCandidate, cfg: HairDetectConfig) -> tuple[bool, str | None]:

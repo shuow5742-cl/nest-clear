@@ -1,4 +1,6 @@
 """将毛候选投影到工作平面、应用物理门并绘制操作画面。"""
+from __future__ import annotations
+
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -29,9 +31,17 @@ class Observation:
     status: str = "eligible"
 
 
+def gate_reason_text(reason: str | None, source: str) -> str | None:
+    """将粗精拍共用的物理门原因转换为中文。"""
+    if reason == "thin" and source == "foreign":
+        return "毛芯过厚"
+    return {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅",
+            "covered": "层下", "hard": "难挑", "not_hair": "不是毛"}.get(reason, reason)
+
+
 def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Calibration,
-            cfg: HairDetectConfig) -> Observation:
-    """投影轮廓求面积；长度用中心水平、垂直局部尺度均值近似。"""
+            cfg: HairDetectConfig, *, foreign_reason: str | None = None) -> Observation:
+    """将像素几何换算成物理尺寸，按候选来源应用门槛。"""
     def project(point: tuple[float, float]) -> tuple[float, float, float]:
         """用拍照时实时模组坐标把一个像素投影到工作平面。"""
         return pixel_to_module(*point, pose, calibration)
@@ -40,15 +50,19 @@ def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Cal
     x = project((c.identity_uv[0] + 1, c.identity_uv[1]))
     y = project((c.identity_uv[0], c.identity_uv[1] + 1))
     scale = (math.dist(center[:2], x[:2]) + math.dist(center[:2], y[:2])) / 2
-    points = [project(p) for p in c.polygon]
-    area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(points, points[1:] + points[:1]))) / 2
     length = c.length_px * scale
-    width = area / length if length > 0 else 0
-    reason = ("short" if length < cfg.min_length_mm else
-              "small" if area < cfg.min_area_mm2 else
-              "thin" if width < cfg.min_width_mm else
-              "pale" if (c.gray_ratio is not None and c.dark_frac is not None and
-                         (c.gray_ratio > cfg.max_gray_ratio or c.dark_frac < cfg.min_dark_frac)) else None)
+    if c.source == "foreign":
+        area = c.area_px * scale**2
+        reason = foreign_reason
+    else:
+        points = [project(p) for p in c.polygon]
+        area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(points, points[1:] + points[:1]))) / 2
+        width = area / length if length > 0 else 0
+        reason = ("short" if length < cfg.min_length_mm else
+                  "small" if area < cfg.min_area_mm2 else
+                  "thin" if width < cfg.min_width_mm else
+                  "pale" if (c.gray_ratio is not None and c.dark_frac is not None and
+                             (c.gray_ratio > cfg.max_gray_ratio or c.dark_frac < cfg.min_dark_frac)) else None)
     pixel = PixelTarget(*c.pick_uv, 1.0, c)
     return Observation(ModuleTarget(pixel, project(c.pick_uv)), center, c, length, area, reason,
                        "rejected" if reason else "eligible")
@@ -134,7 +148,7 @@ def select_coarse_boxes(observations: Sequence[Observation], foreign: Sequence[F
         bbox = obs.candidate.bbox
         if obs.status == "other_view":
             other_view.append(bbox)
-        category = _CANDIDATE_BOXES.get(obs.status)
+        category = "foreign" if obs.reason == "not_hair" else _CANDIDATE_BOXES.get(obs.status)
         if category is not None and (exposure_gate or category not in ("covered", "hard")):
             candidates.append((bbox, category))
     for obj in foreign:
@@ -231,12 +245,12 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
     if coarse_boxes is not None:
         if film_window is not None:
             _draw_window_line(image, film_window.inset, (255, 255, 0), max(1, round(image.shape[1] / 1920)))
+        _draw_coarse_boxes(image, coarse_boxes, targets, selected, factor)
         if show_header:
             _coarse_header(image, info, factor, Counter(category for _, category in coarse_boxes))
         if legend:
             categories = ("pick", "foreign", "out", "covered", "hard") if exposure_gate else ("pick", "foreign", "out")
             _legend(image, tuple((category.upper(), BOX_COLORS[category]) for category in categories), factor)
-        _draw_coarse_boxes(image, coarse_boxes, targets, selected, factor)
         return image
     font_scale = 0.38 * factor
     thickness = max(1, round(factor))
@@ -381,12 +395,17 @@ def draw_fine_view(image: np.ndarray, pose: tuple[float, float, float],
 def render_fine(image: np.ndarray, observations: list[Observation], result: object,
                 pose: tuple[float, float, float], calibration: Calibration, half_mm: float,
                 *, info: dict | None = None, coarse_uv: tuple[float, float] | None = None,
-                film_window: WindowLocation | None = None, foreign_display: bool = False) -> np.ndarray:
+                film_window: WindowLocation | None = None, foreign_display: bool = False,
+                foreign_boxes: Sequence[OverlayBox] | None = None) -> np.ndarray:
     """投影工作面精定位框，标出选中轮廓与裁剪后的新扎点。"""
     selected = next((o for o in observations if o.candidate is result.candidate), None)
     simplified = foreign_display and film_window is not None
     if simplified:
-        visible = [o for o in observations if o is not selected and o.status not in ("rejected", "other_view")]
+        hidden = {"rejected", "other_view"}
+        if foreign_boxes is not None:
+            hidden.add("eligible")
+        visible = [o for o in observations if o.status not in hidden
+                   and (o is not selected or result.status != "ok")]
         output = render(image, visible, legend=False, header=False)
     else:
         output = render(image, observations, selected, legend=False, header=False)
@@ -395,6 +414,13 @@ def render_fine(image: np.ndarray, observations: list[Observation], result: obje
         draw_film_window(output, film_window)
     factor = max(.5, image.shape[1] / 1280)
     line_width = max(1, round(2*factor))
+    if simplified:
+        target_bbox = result.candidate.bbox if result.status == "ok" and result.candidate is not None else None
+        boxes = [(bbox, category) for bbox, category in foreign_boxes or ()
+                 if target_bbox is None or not boxes_intersect(target_bbox, bbox)]
+        if target_bbox is not None:
+            boxes.append((target_bbox, "pick"))
+        _draw_coarse_boxes(output, boxes, (), None, factor)
     cv2.drawMarker(output, (round(calibration.K[0, 2]), round(calibration.K[1, 2])), (255,255,255), cv2.MARKER_CROSS, max(7, round(18*factor)), max(1, round(2*factor)))
     if coarse_uv is not None:
         cv2.circle(output, tuple(map(round, coarse_uv)), max(4, round(10*factor)), (0, 255, 255), max(1, round(2*factor)))
@@ -420,9 +446,11 @@ def render_fine(image: np.ndarray, observations: list[Observation], result: obje
             reasons = {"fine_empty": "空框", "fine_rejected": "门拒", "fine_point_outside": "点在框外", "fine_out_of_range": "超出可挑范围",
                        "fine_covered": "层下", "fine_hard": "难挑", "ok": "等待下发", "reply_failed": "应答未提交"}
             _chinese(output, f"未下发：{reasons.get(reason, reason)}", (round(10*factor), round(80*factor)), (255,255,255), max(12,round(18*factor)))
-    _legend(output, ((f"FINE VIEW {2*half_mm:g}x{2*half_mm:g}mm", FINE_VIEW_COLOR), ("PRINCIPAL", (255,255,255)),
-                     ("COARSE PICK", (0,255,255)), ("SENT PICK", (255,255,0))), factor)
-    if simplified and result.candidate is not None:
-        x1, y1, x2, y2 = map(round, result.candidate.bbox)
-        cv2.rectangle(output, (x1, y1), (x2, y2), COLORS["eligible"], max(1, round(factor)))
+    entries = ((f"FINE VIEW {2*half_mm:g}x{2*half_mm:g}mm", FINE_VIEW_COLOR), ("PRINCIPAL", (255,255,255)),
+               ("COARSE PICK", (0,255,255)), ("SENT PICK", (255,255,0)))
+    if simplified and foreign_boxes is not None:
+        entries += (("PICK", BOX_COLORS["pick"]), ("FOREIGN", BOX_COLORS["foreign"]))
+        if any(category == "out" for _, category in foreign_boxes):
+            entries += (("OUT", BOX_COLORS["out"]),)
+    _legend(output, entries, factor)
     return output

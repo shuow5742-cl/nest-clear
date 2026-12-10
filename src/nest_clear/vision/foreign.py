@@ -1,22 +1,28 @@
-"""用背景归一后的通道吸光差识别粗拍原图中的异物。"""
+"""用背景归一后的通道吸光差识别异物和棕色毛芯。"""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 import cv2
 import numpy as np
 
+from .hair import HairDetectConfig, scaled
+from .hair.core import _skeleton_geodesic_px
+from .hair.steps import CoreMask
+
 if TYPE_CHECKING:
-    from nest_clear.config import ForeignDetectorConfig
+    from nest_clear.config import ForeignDetectorConfig, ForeignPickConfig
 
 ForeignKind = Literal["brown", "blue", "black"]
 BBox = tuple[int, int, int, int]
 
 # 像素参数按参考图的 26.25 µm/px 固定，物理尺寸用调用方的尺度换算。
 INSET_EROSION_PX = 15
+REFERENCE_MM_PER_PX = 0.02625
+_CORE_HAIR_CONFIG = scaled(HairDetectConfig(um_per_px=REFERENCE_MM_PER_PX * 1000))
 _BACKGROUND_SCALE = 0.125
 _BACKGROUND_MEDIAN_PX = 21
 _BLUR_SIGMA_PX = 1.0
@@ -42,6 +48,13 @@ _BLACK_SEED = 0.35
 _BLACK_PERCENTILE = 95
 _BLACK_REPORT_MIN = 0.6
 _BLACK_CLUTTER_DARKNESS = 0.12
+_CORE_PADDING_PX = 20
+_TOPHAT_PX = 25
+# 开运算包含一次腐蚀和一次膨胀，顶帽局部计算需要两层核半径。
+_TOPHAT_HALO_PX = _TOPHAT_PX - 1
+_ANALYSIS_PADDING_PX = _CORE_PADDING_PX + _TOPHAT_HALO_PX + _COLOR_CLOSE_PX
+_TOPHAT_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_TOPHAT_PX, _TOPHAT_PX))
+_CORE_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
 
 @dataclass(frozen=True)
@@ -55,6 +68,37 @@ class ForeignObject:
     strength: float
     darkness: float
     xyz: tuple[float, float, float] | None = None
+    contour: tuple[tuple[int, int], ...] = ()
+    pick_uv: tuple[int, int] | None = None
+    core_length_mm: float = 0.
+    core_area_mm2: float = 0.
+    core_width_mm: float = 0.
+    aspect: float = 0.
+    is_hair: bool = False  # v8 细深毛判定，粗拍的原尺寸大毛走独立门槛。
+    core_mask: CoreMask | None = None
+    red_strength: float = 0.
+    thickness_mm: float = 0.
+
+
+@dataclass(frozen=True)
+class _Seed:
+    """记录初选框及后续判断色边和弱色时使用的特征。"""
+
+    obj: ForeignObject
+    opposing_ratio: float
+    clutter: float
+    rejection: Literal["edge", "weak", "pale", "fold"] | None
+
+
+@dataclass(frozen=True)
+class _ColorFeatures:
+    """描述色素连通域、浓度和清晰度。"""
+
+    saturation: float
+    colored_fraction: float
+    d90: float
+    sharpness: float
+    hue_ratio: float
 
 
 @dataclass(frozen=True)
@@ -79,7 +123,8 @@ class _Component:
         return (slice(top, bottom), slice(left, right)), patch
 
 
-def _absorbance(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def _absorbance(image: np.ndarray, mask: np.ndarray,
+                region: tuple[slice, slice]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """用内框各通道的低分辨率中值背景归一，得到负对数透光率。"""
     blurred = cv2.GaussianBlur(image, (0, 0), _BLUR_SIGMA_PX)
     small = cv2.resize(blurred, None, fx=_BACKGROUND_SCALE, fy=_BACKGROUND_SCALE, interpolation=cv2.INTER_AREA)
@@ -89,9 +134,15 @@ def _absorbance(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
         channel[~inside] = int(np.median(channel[inside]))
         backgrounds.append(cv2.medianBlur(channel, _BACKGROUND_MEDIAN_PX))
     background = cv2.resize(cv2.merge(backgrounds), (image.shape[1], image.shape[0]), interpolation=cv2.INTER_LINEAR)
-    foreground = blurred.astype(np.float32) + _INTENSITY_OFFSET
-    background = background.astype(np.float32) + _INTENSITY_OFFSET
-    return -np.log(foreground / background)
+    channels = []
+    # 按通道原地运算，避免分离已转成浮点的整张三通道图。
+    for channel in range(3):
+        foreground = cv2.add(cv2.extractChannel(blurred[region], channel), _INTENSITY_OFFSET, dtype=cv2.CV_32F)
+        baseline = cv2.add(cv2.extractChannel(background[region], channel), _INTENSITY_OFFSET, dtype=cv2.CV_32F)
+        cv2.divide(foreground, baseline, dst=foreground)
+        np.log(foreground, out=foreground)
+        channels.append(np.negative(foreground, out=foreground))
+    return channels[0], channels[1], channels[2]
 
 
 def _components(seeds: np.ndarray, mm_per_px: float, min_length_mm: float) -> Iterator[_Component]:
@@ -132,8 +183,8 @@ def _color_edge_ratio(component: _Component, chroma: np.ndarray) -> float:
 
 def _colored(chroma: np.ndarray, absorbed: np.ndarray, transmitted: np.ndarray,
              darkness: np.ndarray, inside: np.ndarray, mm_per_px: float,
-             kind: ForeignKind, config: ForeignDetectorConfig) -> Iterator[ForeignObject]:
-    """色素优先吸收某一通道，灰色燕丝和气泡在各通道近似同比变暗。"""
+             kind: ForeignKind, config: ForeignDetectorConfig) -> Iterator[_Seed]:
+    """初选优先吸收某一通道的区域，保留待复核的棕色弱信号。"""
     seeds = ((chroma > _COLOR_SEED) & (absorbed > _COLOR_SEED_LIGHT) & inside).astype(np.uint8)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_COLOR_CLOSE_PX, _COLOR_CLOSE_PX))
     closed = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, kernel)
@@ -155,12 +206,22 @@ def _colored(chroma: np.ndarray, absorbed: np.ndarray, transmitted: np.ndarray,
                 threshold = config.brown_strength_normal
             else:
                 threshold = config.brown_strength_cluttered
+        if strength < _COLOR_REPORT_MIN:
+            continue
         if (strength >= threshold and median_darkness >= config.min_darkness
                 and opposing_ratio < config.max_color_edge_ratio
-                and transmission_ratio < config.max_transmission_ratio
-                and strength >= _COLOR_REPORT_MIN):
-            yield ForeignObject(kind, component.bbox, component.length_mm, component.area_mm2,
+                and transmission_ratio < config.max_transmission_ratio):
+            rejection = None
+        elif median_darkness < config.min_darkness and opposing_ratio < config.max_color_edge_ratio:
+            rejection = "pale"
+        elif strength < threshold:
+            rejection = "weak"
+        else:
+            rejection = "edge"
+        if kind == "brown" or rejection is None:
+            obj = ForeignObject(kind, component.bbox, component.length_mm, component.area_mm2,
                                 strength, median_darkness)
+            yield _Seed(obj, opposing_ratio, clutter, rejection)
 
 
 def _boxes_overlap(first: BBox, second: BBox) -> bool:
@@ -171,36 +232,267 @@ def _boxes_overlap(first: BBox, second: BBox) -> bool:
 
 
 def _black(minimum: np.ndarray, darkness: np.ndarray, inside: np.ndarray, mm_per_px: float,
-           colored: tuple[ForeignObject, ...], config: ForeignDetectorConfig) -> Iterator[ForeignObject]:
+           colored: tuple[_Seed, ...], config: ForeignDetectorConfig) -> Iterator[_Seed]:
     """黑异物连最透光通道也有强吸收，孤立时周围暗纹少。"""
     seeds = ((minimum > _BLACK_SEED) & inside).astype(np.uint8)
     clutter_pixels = np.abs(darkness) > _BLACK_CLUTTER_DARKNESS
-    retained_boxes = [obj.bbox for obj in colored]
+    retained_boxes = [seed.obj.bbox for seed in colored if seed.rejection is None]
     for component in _components(seeds, mm_per_px, config.min_length_mm):
         strength = float(np.percentile(minimum[component.slices][component.pixels], _BLACK_PERCENTILE))
         if strength < _BLACK_REPORT_MIN:
             continue
         clutter = _clutter(component, clutter_pixels, _BLACK_CLUTTER_INNER_PX)
-        if (strength > config.black_strength and clutter < config.black_max_clutter
-                and component.length_mm < config.black_max_length_mm
-                and not any(_boxes_overlap(bbox, component.bbox) for bbox in retained_boxes)):
-            retained_boxes.append(component.bbox)
-            yield ForeignObject("black", component.bbox, component.length_mm, component.area_mm2, strength, strength)
+        if any(_boxes_overlap(bbox, component.bbox) for bbox in retained_boxes):
+            continue
+        accepted = (strength > config.black_strength and clutter < config.black_max_clutter
+                    and component.length_mm < config.black_max_length_mm)
+        obj = ForeignObject("black", component.bbox, component.length_mm, component.area_mm2, strength, strength)
+        yield _Seed(obj, clutter, clutter, None if accepted else "fold")
+
+
+def _region(bbox: BBox, padding: int = 0) -> tuple[slice, slice]:
+    """返回整图坐标下带边距的切片，靠图像边界时自动截断。"""
+    x1, y1, x2, y2 = bbox
+    return (slice(max(0, y1 - padding), y2 + padding),
+            slice(max(0, x1 - padding), x2 + padding))
+
+
+def _color_features(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray,
+                    gradient: np.ndarray, hue: np.ndarray, inside: np.ndarray) -> _ColorFeatures | None:
+    """由初选框中的色素像素找到所属暗域，再测浓度、清晰度和色相。"""
+    x1, y1, x2, y2 = obj.bbox
+    region = _region(obj.bbox, 10)
+    signed_chroma = -chroma[region] if obj.kind == "blue" else chroma[region]
+    dark = darkness[region] * inside[region]
+    box = np.s_[y1 - region[0].start:y2 - region[0].start, x1 - region[1].start:x2 - region[1].start]
+    colored = np.zeros(dark.shape, bool)
+    colored[box] = (signed_chroma[box] > 0.07) & (dark[box] > 0.05)
+    if not colored.any():
+        return None
+    _, labels = cv2.connectedComponents(((dark > 0.12) | colored).astype(np.uint8))
+    ids = np.unique(labels[colored])
+    connected = np.isin(labels, ids[ids > 0])
+    bounds = _region(obj.bbox)
+    return _ColorFeatures(
+        saturation=float(signed_chroma[connected].sum() / max(dark[connected].sum(), 1e-3)),
+        colored_fraction=float(colored.sum() / connected.sum()),
+        d90=float(np.percentile(dark[colored], 90)),
+        sharpness=float(np.percentile(gradient[bounds], 90)),
+        hue_ratio=float(np.percentile(hue[bounds], 90) / max(obj.strength, 0.05)),
+    )
+
+
+def _keep_seed(seed: _Seed, features: _ColorFeatures, config: ForeignDetectorConfig) -> bool:
+    """过滤气泡色边和淡色区域，恢复满足条件的深色弱信号。"""
+    obj, rejection = seed.obj, seed.rejection
+    if obj.kind == "black":
+        return rejection is None
+    if obj.kind == "blue":
+        return rejection is None and features.colored_fraction >= 0.7
+    if rejection == "edge" and seed.opposing_ratio < 0.4 and features.saturation > 0.17 and seed.clutter < 0.04:
+        rejection = None
+    if rejection == "weak" and seed.opposing_ratio < 0.06 and features.saturation > 0.2 and obj.length_mm >= 0.5:
+        rejection = None
+    if rejection is not None:
+        return False
+    if obj.length_mm < 0.5 and features.colored_fraction < 0.7 and seed.opposing_ratio > 0.12:
+        return False
+    return not (features.sharpness < config.pale_max_sharpness and features.d90 < config.pale_soft_max_d90)
+
+
+def _pale_core_aspect(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray, mm_per_px: float) -> float:
+    """沿用 v6 半高毛芯的长宽比，仅用于淡黄异物复核。"""
+    region = _region(obj.bbox, 4)
+    signed_chroma = chroma[region] * (-1 if obj.kind == "blue" else 1)
+    dark = darkness[region]
+    signal = dark + signed_chroma * 0.5
+    strong = dark > 0.05
+    peak = np.percentile(signal[strong] if strong.any() else signal, 97)
+    local = cv2.blur(signal, (31, 31))
+    seeds = ((signal > max(0.12, 0.45 * peak)) & (signal > local + 0.03)
+             & ((signed_chroma > 0.05) | (dark > 0.3))).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    closed = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+    if count < 2:
+        return 0.
+    index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, width, height, area_px = map(int, stats[index])
+    mask = (labels[y:y + height, x:x + width] == index).astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outline = max(contours, key=cv2.contourArea).reshape(-1, 2)
+    length = _skeleton_geodesic_px(outline, cfg=_CORE_HAIR_CONFIG) * mm_per_px
+    area = area_px * mm_per_px * mm_per_px
+    return length / max(area / max(length, 1e-6), 0.03)
+
+
+def _keep_pigment(obj: ForeignObject, features: _ColorFeatures, chroma: np.ndarray,
+                  darkness: np.ndarray, mm_per_px: float, config: ForeignDetectorConfig) -> bool:
+    """用 v6 的色相、浓度和旧毛芯判据保留原异物集合。"""
+    if (obj.kind != "brown" or features.hue_ratio >= config.pale_max_hue_ratio
+            or features.d90 >= config.pale_max_d90):
+        return True
+    return (features.sharpness >= config.pale_keep_min_sharpness
+            and _pale_core_aspect(obj, chroma, darkness, mm_per_px) >= config.pale_keep_min_aspect)
+
+
+def _core_distance(mask: np.ndarray) -> np.ndarray:
+    """计算有零边界保护的毛芯像素内距。"""
+    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    return cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+
+
+def contrast_pick_point(mask: np.ndarray, contrast: np.ndarray,
+                        distance: np.ndarray | None = None) -> tuple[int, int]:
+    """沿主轴取中间 40%，选局部厚度乘反差最大的芯内像素。"""
+    ys, xs = np.nonzero(mask)
+    points = np.column_stack((xs, ys)).astype(np.float32)
+    centered = points - points.mean(axis=0)
+    axis = np.linalg.svd(centered[::max(1, len(points) // 2000)], full_matrices=False)[2][0]
+    projection = centered @ axis
+    position = (projection - projection.min()) / max(np.ptp(projection), 1)
+    if distance is None:
+        distance = _core_distance(mask)
+    score = cv2.blur(distance, (5, 5))[ys, xs] * contrast[ys, xs] * (np.abs(position - 0.5) <= 0.2)
+    best = int(score.argmax())
+    return int(xs[best]), int(ys[best])
+
+
+def _core_patch(bbox: BBox, chroma: np.ndarray, darkness: np.ndarray, red: np.ndarray,
+                inside: np.ndarray, sign: int) -> tuple[tuple[slice, slice], np.ndarray, np.ndarray]:
+    """仅对取芯所需邻域计算顶帽，保留与整图顶帽相同的边界像素。"""
+    region = _region(bbox, _CORE_PADDING_PX)
+    halo = _region(bbox, _CORE_PADDING_PX + _TOPHAT_HALO_PX)
+    top = region[0].start - halo[0].start
+    left = region[1].start - halo[1].start
+    height, width = inside[region].shape
+    local = np.s_[top:top + height, left:left + width]
+    signal = np.clip(darkness[halo] + 0.5 * np.clip(sign * chroma[halo], 0, None), 0, None)
+    contrast = cv2.morphologyEx(signal, cv2.MORPH_TOPHAT, _TOPHAT_KERNEL)[local]
+    red_hat = cv2.morphologyEx(np.clip(red[halo], 0, None), cv2.MORPH_TOPHAT, _TOPHAT_KERNEL)[local]
+    return region, contrast * inside[region], red_hat
+
+
+def _measure_core(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray, red: np.ndarray,
+                  inside: np.ndarray, mm_per_px: float) -> ForeignObject:
+    """按框内顶帽反差总量选连通段，记录 v7 毛芯及 v8 红吸收、厚度。"""
+    region, contrast, red_hat = _core_patch(obj.bbox, chroma, darkness, red, inside,
+                                          -1 if obj.kind == "blue" else 1)
+    x1, y1, x2, y2 = obj.bbox
+    left, top = region[1].start, region[0].start
+    inner = np.s_[max(0, y1 - top - 2):y2 - top + 2, max(0, x1 - left - 2):x2 - left + 2]
+    peak = float(np.percentile(contrast[inner], 98))
+    seeds = (contrast > max(0.09, 0.38 * peak)).astype(np.uint8)
+    closed = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, _CORE_CLOSE_KERNEL)
+    count, labels = cv2.connectedComponents(closed, connectivity=8)
+    if count < 2:
+        return obj
+    weights = np.bincount(labels[inner].ravel(), contrast[inner].ravel(), minlength=count)
+    weights[0] = 0
+    index = int(weights.argmax())
+    if weights[index] <= 0:
+        return obj
+    selected = labels == index
+    mask = selected.astype(np.uint8) * 255
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outline = max(contours, key=cv2.contourArea).reshape(-1, 2)
+    length_px = max(_skeleton_geodesic_px(outline, cfg=_CORE_HAIR_CONFIG),
+                    max(cv2.minAreaRect(outline.astype(np.float32))[1]))
+    length = length_px * mm_per_px
+    area = cv2.countNonZero(mask) * mm_per_px * mm_per_px
+    width = area / max(length, 1e-6)
+    distance = _core_distance(mask)
+    u, v = contrast_pick_point(mask, contrast, distance)
+    height_px, width_px = mask.shape
+    core_mask = CoreMask((left, top, left + width_px, top + height_px),
+                         mask.tobytes(), contrast.tobytes())
+    return replace(obj, contour=tuple((int(x), int(y)) for x, y in outline + [left, top]),
+                   pick_uv=(left + u, top + v), core_length_mm=length, core_area_mm2=area,
+                   core_width_mm=width, aspect=length / max(width, 1e-6),
+                   red_strength=float(np.percentile(red_hat[selected], 75)),
+                   thickness_mm=float(distance.max() * 2 * mm_per_px), core_mask=core_mask)
+
+
+def _slim_reason(obj: ForeignObject, pick: ForeignPickConfig, *, fine: bool = False) -> str | None:
+    """给出 v8 细深毛门槛结果，精拍复认时改用放宽参数。"""
+    if obj.kind == "blue" or obj.core_mask is None:
+        return "not_hair"
+    min_length = pick.fine_min_length_mm if fine else pick.min_length_mm
+    min_area = pick.fine_min_area_mm2 if fine else pick.min_area_mm2
+    if obj.core_length_mm < min_length:
+        return "short"
+    if obj.core_area_mm2 < min_area:
+        return "small"
+    gates = ((pick.fine_min_red, pick.fine_min_aspect, pick.fine_max_thickness_mm),) if fine else (
+        (pick.min_red, pick.min_aspect, pick.max_thickness_mm),
+        (pick.dark_min_red, pick.dark_min_aspect, pick.dark_max_thickness_mm),
+    )
+    thickness_limits = [thickness for red, aspect, thickness in gates
+                        if obj.red_strength >= red and obj.aspect >= aspect]
+    if not thickness_limits:
+        return "not_hair"
+    return "thin" if obj.thickness_mm > max(thickness_limits) else None
+
+
+def foreign_pick_reason(obj: ForeignObject, pick: ForeignPickConfig, legacy: HairDetectConfig,
+                        *, fine: bool = False) -> str | None:
+    """细深毛之外，粗拍另保留符合旧尺寸且有足够红吸收的长毛。"""
+    if not fine and (obj.is_hair or (obj.core_mask is not None and obj.kind != "blue"
+            and obj.core_length_mm >= legacy.min_length_mm and obj.core_area_mm2 >= legacy.min_area_mm2
+            and obj.core_width_mm >= legacy.min_width_mm and obj.aspect >= 4.5 and obj.red_strength >= 0.18)):
+        return None
+    return _slim_reason(obj, pick, fine=fine)
+
+
+def _restore_coordinates(obj: ForeignObject, left: int, top: int) -> ForeignObject:
+    """将内框工作区的结果平移回原图像素坐标。"""
+    def shift_bbox(bbox: BBox) -> BBox:
+        x1, y1, x2, y2 = bbox
+        return x1 + left, y1 + top, x2 + left, y2 + top
+
+    pick = obj.pick_uv
+    mask = obj.core_mask
+    return replace(obj, bbox=shift_bbox(obj.bbox), contour=tuple((x + left, y + top) for x, y in obj.contour),
+                   pick_uv=(pick[0] + left, pick[1] + top) if pick is not None else None,
+                   core_mask=replace(mask, bbox=shift_bbox(mask.bbox)) if mask is not None else None)
 
 
 def detect_foreign(image: np.ndarray, mask: np.ndarray, um_per_px: float,
                    config: ForeignDetectorConfig) -> tuple[ForeignObject, ...]:
     """在原图内框掩膜中识别彩色及孤立黑色异物，保留整图像素坐标。"""
-    if image.ndim != 3 or image.shape[2] != 3 or not np.any(mask):
+    if image.ndim != 3 or image.shape[2] != 3:
+        return ()
+    x, y, width, height = cv2.boundingRect(mask)
+    if not width or not height:
         return ()
     mm_per_px = um_per_px / 1000
-    blue, green, red = cv2.split(_absorbance(image, mask))
+    # 保留全部形态学和外环邻域，按两像素对齐以保持连通域标号顺序。
+    left = max(0, (x - _ANALYSIS_PADDING_PX) // 2 * 2)
+    top = max(0, (y - _ANALYSIS_PADDING_PX) // 2 * 2)
+    region = np.s_[top:y + height + _ANALYSIS_PADDING_PX, left:x + width + _ANALYSIS_PADDING_PX]
+    blue, green, red = _absorbance(image, mask, region)
     chroma = blue - red
     darkness = (blue + green + red) / 3
-    inside = mask > 0
+    inside = mask[region] > 0
     colored = (
         *_colored(chroma, blue, red, darkness, inside, mm_per_px, "brown", config),
         *_colored(-chroma, red, blue, darkness, inside, mm_per_px, "blue", config),
     )
-    minimum = cv2.min(cv2.min(blue, green), red)
-    return (*colored, *_black(minimum, darkness, inside, mm_per_px, colored, config))
+    seeds = (*colored, *_black(cv2.min(cv2.min(blue, green), red), darkness, inside, mm_per_px, colored, config))
+    if not seeds:
+        return ()
+    gx = cv2.Sobel(blue, cv2.CV_32F, 1, 0, ksize=3, scale=1/8)
+    gy = cv2.Sobel(blue, cv2.CV_32F, 0, 1, ksize=3, scale=1/8)
+    gradient = cv2.magnitude(gx, gy, gx)
+    hue = green - red
+    objects = []
+    for seed in seeds:
+        features = _color_features(seed.obj, chroma, darkness, gradient, hue, inside)
+        if features is None or not _keep_seed(seed, features, config):
+            continue
+        if not _keep_pigment(seed.obj, features, chroma, darkness, mm_per_px, config):
+            continue
+        core = _measure_core(seed.obj, chroma, darkness, red, inside, mm_per_px)
+        obj = replace(core, is_hair=_slim_reason(core, config.pick) is None)
+        objects.append(_restore_coordinates(obj, left, top))
+    return tuple(objects)

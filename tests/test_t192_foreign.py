@@ -1,6 +1,5 @@
 """粗拍异物的合成场景、生产接线和实拍参考回归。"""
 
-from collections import defaultdict
 from dataclasses import FrozenInstanceError, asdict, replace
 import json
 from pathlib import Path
@@ -13,7 +12,7 @@ import numpy as np
 import pytest
 import yaml
 
-from nest_clear.config import ForeignDetectorConfig, _foreign_detector_config, load_config
+from nest_clear.config import ForeignDetectorConfig, ForeignPickConfig, _foreign_detector_config, load_config
 from nest_clear.flow.picking import FinishCapture
 from nest_clear.flow.work_cycle import WorkCycle
 from nest_clear.guard import GuardError
@@ -27,6 +26,7 @@ from nest_clear.workers.vision import HairDetector, VisionWorker
 
 FIELD = Path.home() / "nest-clear-field"
 RUN = FIELD / "20261210_run2"
+REFERENCE = FIELD / "20261210_run3/foreign_ref_v8/reference.pkl"
 UM_PER_PX = 26.25
 CONFIG_PATH = Path("config/nest_clear.yaml")
 
@@ -56,7 +56,7 @@ def test_gray_fibers_and_bubble_have_no_pigment(scene):
     assert detect_foreign(image, np.zeros_like(mask), UM_PER_PX, cfg) == ()
 
 
-def test_detect_brown_dots_lines_blue_and_black(scene):
+def test_detect_brown_dots_lines_and_blue(scene):
     image, mask = scene
     brown = (62, 120, 166)
     cv2.circle(image, (45, 55), 5, brown, -1)
@@ -64,8 +64,9 @@ def test_detect_brown_dots_lines_blue_and_black(scene):
     cv2.circle(image, (190, 75), 5, brown[::-1], -1)
     image[150:160, 175:185] = 0
     objects = detect_foreign(image, mask, UM_PER_PX, ForeignDetectorConfig())
-    expected = {"brown": [(45, 55), (110, 75)], "blue": [(190, 75)], "black": [(180, 155)]}
-    assert len(objects) == 4
+    # v6 复核要求框内存在色差，纯灰度黑块在这一阶段被排除。
+    expected = {"brown": [(45, 55), (110, 75)], "blue": [(190, 75)]}
+    assert len(objects) == 3
     for obj in objects:
         x1, y1, x2, y2 = obj.bbox
         (point,) = [point for point in expected[obj.kind] if x1 <= point[0] < x2 and y1 <= point[1] < y2]
@@ -104,7 +105,7 @@ def test_config_validation(value):
 
 
 def test_config_default_and_production(tmp_path, calibration_dir, vision):
-    assert vision.foreign_detector == replace(ForeignDetectorConfig(), enabled=True)
+    assert vision.foreign_detector == ForeignDetectorConfig(enabled=True, pick=ForeignPickConfig(enabled=True))
     data = yaml.safe_load(CONFIG_PATH.read_text())
     del data["vision"]["foreign_detector"]
     data["tool_calibration"]["directory"] = str(calibration_dir)
@@ -133,7 +134,7 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
 
     def execute(config, *, matches_foreign=False, expect_out=False):
         detector = HairDetector(config.hair_detector)
-        large = _hair(55, 110, 100, 22) if matches_foreign else _hair(25, 25, 100, 22)
+        large = _hair(55, 110, 100, 22) if matches_foreign else _hair(25, 65, 100, 22)
         monkeypatch.setattr(detector, "detect", Mock(return_value=[large, _hair(145, 70, 10, 7)]))
         worker = VisionWorker(detector, cal, 0., 30, config)
         monkeypatch.setattr(worker._film_window, "locate", Mock(return_value=location))
@@ -163,6 +164,7 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
                 assert tuple(overlay[y, x]) == BOX_COLORS["out"]
         return result, reply, row
 
+    vision = replace(vision, foreign_detector=replace(vision.foreign_detector, pick=ForeignPickConfig()))
     disabled = replace(vision, foreign_detector=replace(vision.foreign_detector, enabled=False))
     off, old_reply, old_row = execute(disabled)
     on, reply, row = execute(vision)
@@ -176,7 +178,10 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
     assert row.pop("foreign") == {
         "count": 1, "by_kind": {"brown": 1}, "elapsed_ms": on["foreign_elapsed_ms"],
         "objects": [{"kind": obj.kind, "bbox_px": obj.bbox, "xyz": obj.xyz, "length_mm": obj.length_mm,
-                     "area_mm2": obj.area_mm2, "strength": obj.strength}],
+                     "area_mm2": obj.area_mm2, "strength": obj.strength, "pick_px": obj.pick_uv,
+                     "core_length_mm": obj.core_length_mm, "core_area_mm2": obj.core_area_mm2,
+                     "core_width_mm": obj.core_width_mm, "aspect": obj.aspect, "is_hair": obj.is_hair,
+                     "red_strength": obj.red_strength, "thickness_mm": obj.thickness_mm}],
         "eligible_not_foreign": [old_row["candidates"][0]["target_id"]],
     }
     old_row.pop("elapsed_ms")
@@ -297,7 +302,8 @@ def test_render_coarse_boxes_and_legacy_pixels(monkeypatch):
     np.testing.assert_array_equal(overlay[120, 190], image[120, 190])
     x, y = map(round, selected.candidate.pick_uv)
     assert tuple(overlay[y, x]) == BOX_COLORS["pick"]
-    assert labels[3:] == ["PICK 1  FOREIGN 2  OUT 2", "PICK", "FOREIGN", "OUT", "COVERED", "HARD", "1"]
+    assert labels[0] == "1"
+    assert labels[4:] == ["PICK 1  FOREIGN 2  OUT 2", "PICK", "FOREIGN", "OUT", "COVERED", "HARD"]
     labels.clear()
     render(image, obs, coarse_boxes=[])
     assert labels[3:] == ["PICK 0  FOREIGN 0  OUT 0", "PICK", "FOREIGN", "OUT"]
@@ -335,17 +341,13 @@ def test_fine_window_hides_rejected_and_other_view_and_marks_selected_green():
 
 
 def test_real_coarse_reference(vision):
-    if not RUN.is_dir():
-        pytest.skip("T192 实拍数据目录不存在")
+    if not RUN.is_dir() or not REFERENCE.is_file() or not (FIELD / "film_window/camera.yaml").is_file():
+        pytest.skip("实拍数据或 v8 参考不存在")
     paths = sorted((RUN / "images").glob("*_coarse_*_raw.png"))
     assert len(paths) == 12
-    with (RUN / "foreign_ref/reference.pkl").open("rb") as stream:
+    with REFERENCE.open("rb") as stream:
         reference = pickle.load(stream)
     kinds = {"棕": "brown", "蓝": "blue", "黑": "black"}
-    expected = defaultdict(list)
-    for item in reference:
-        if item["why"] is None:
-            expected[item["f"]].append((kinds[item["kind"]], tuple(item["b"])))
     events = [json.loads(line) for line in (RUN / "events.jsonl").read_text().splitlines()]
     poses = {Path(event["raw_path"]).name: tuple(event["actual_xyz"]) for event in events
              if event["event"] == "capture" and event["kind"] == "coarse"}
@@ -360,4 +362,5 @@ def test_real_coarse_reference(vision):
         cv2.fillPoly(mask, [np.rint(location.inset).astype(np.int32).reshape(-1, 1, 2)], 1)
         mask = cv2.erode(mask, np.ones((15, 15), np.uint8))
         objects = detect_foreign(image, mask, UM_PER_PX, vision.foreign_detector)
-        assert [(obj.kind, obj.bbox) for obj in objects] == expected[path.name], path.name
+        expected = [(kinds[item["kind"]], tuple(item["b"])) for item in reference[RUN.name, path.name]]
+        assert [(obj.kind, obj.bbox) for obj in objects] == expected, path.name

@@ -46,6 +46,8 @@ class Attempt:
     fine_xyz: XYZ | None
     reason: str
     target_id: str | None = None
+    coarse_pick_xyz: XYZ | None = None
+    fine_pick_xyz: XYZ | None = None
 
 
 class WorkCycle:
@@ -184,10 +186,27 @@ class WorkCycle:
         event.update(view_index=0, reason="film_window_plan")
         return Reply(1, scan_xyz=self._views[0], removable_count=0, event=event)
 
-    def is_attempted(self, xyz: XYZ) -> bool:
-        return any(math.dist(xyz[:2], point[:2]) <= self._params.skip_radius_mm
-                   for attempt in self._attempted
-                   for point in (attempt.coarse_xyz, attempt.fine_xyz) if point is not None)
+    def is_attempted(self, xyz: XYZ, *, foreign: bool = False) -> bool:
+        """只检查已完成精定位决策的记录，当前正在精拍的目标尚未入表。"""
+        return any(self._near_attempt(xyz, attempt, foreign) for attempt in self._attempted)
+
+    def _near_attempt(self, xyz: XYZ, attempt: Attempt, foreign: bool) -> bool:
+        if foreign:
+            radius = self._params.foreign_detector.pick.skip_radius_mm
+            points = (attempt.coarse_pick_xyz, attempt.fine_pick_xyz)
+        else:
+            radius = self._params.skip_radius_mm
+            points = (attempt.coarse_xyz, attempt.fine_xyz)
+        return any(math.dist(xyz[:2], point[:2]) <= radius for point in points if point is not None)
+
+    @staticmethod
+    def _is_foreign(obs: Any) -> bool:
+        return getattr(getattr(obs, "candidate", None), "source", None) == "foreign"
+
+    def _observation_attempted(self, obs: Any) -> bool:
+        if self._is_foreign(obs):
+            return self.is_attempted(obs.target.xyz, foreign=True)
+        return self.is_attempted(getattr(obs, "identity", obs.target.xyz))
 
     def current_target(self) -> Any:
         if self._state not in (State.WAIT_FINE, State.WAIT_PICK):
@@ -345,17 +364,22 @@ class WorkCycle:
         guard_red_count = 0
         for obs in observations:
             obs.capture_id = capture_id
-            if obs.status in ("eligible", "rejected", "failed", "attempted") and self.is_attempted(getattr(obs, "identity", obs.target.xyz)):
-                guard_red_count += 1
+            foreign = self._is_foreign(obs)
+            if foreign and obs.status == "rejected":
+                continue
+            if obs.status in ("eligible", "rejected", "failed", "attempted") and self._observation_attempted(obs):
                 attempts = [a for a in self.attempts_ledger if a["target_id"] == getattr(obs, "target_id", None)]
                 if not attempts and self.film_mode:
                     attempts = [a for a in self.attempts_ledger
                                 if math.dist(a["identity"][:2], getattr(obs, "identity", obs.target.xyz)[:2]) <= self._params.skip_radius_mm]
                 outcome = attempts[-1]["outcome"] if attempts else None
+                # 跨视野看见已挑的棕毛时只跳过，失败计数仍归原视野。
+                guard_red_count += not foreign or bool(attempts)
                 obs.status = ("failed" if outcome == "failed" else
                               "out_of_range" if outcome == "not_sent" and attempts[-1].get("fine_result") == "fine_out_of_range" else
                               "fine_failed" if outcome == "not_sent" else "attempted")
-        self._red_count = guard_red_count + sum(o.status in ("failed", "attempted") for o in observations if not self.is_attempted(getattr(o, "identity", o.target.xyz)))
+        self._red_count = guard_red_count + sum(o.status in ("failed", "attempted") for o in observations
+                                                if not self._observation_attempted(o))
         eligible = sorted((o for o in observations if o.status == "eligible" and o.reason is None),
                           key=lambda o: o.area, reverse=True)
         count = len(eligible)
@@ -410,15 +434,18 @@ class WorkCycle:
         if attempt is None or attempt["outcome"] is not None or attempt.get("fine_result") is not None:
             attempt = self.begin_fine(None)
         attempt["fine_result"] = result.status
+        fine_distance = math.dist(coarse[:2], result.target_xyz[:2]) if result.target_xyz is not None else None
+        source = getattr(getattr(result, "candidate", None), "source", None)
         self.record("fine_result", attempt_id=attempt["attempt_id"], target_id=attempt["target_id"],
                     capture_id=attempt["capture_id"], task_id=attempt["task_id"], request_func=attempt["request_func"],
-                    xid=attempt["xid"], result=result.status)
+                    xid=attempt["xid"], result=result.status, selected_source=source, offset_mm=fine_distance)
         if fine is None:
             self._result(attempt, "not_sent", reason=getattr(result, "reason", None) or result.status)
         identity = tuple(getattr(self.current_target(), "identity", coarse))
         fine_identity = tuple(result.identity) if result.identity is not None else None
         if result.status not in ("fine_covered", "fine_hard"):
-            self._attempted.append(Attempt(identity, fine_identity, result.status, attempt["target_id"]))
+            self._attempted.append(Attempt(identity, fine_identity, result.status, attempt["target_id"],
+                                           coarse, result.target_xyz))
             self._attempts += 1
         event = {"type": "fine", "view_index": self._view_index, "reason": result.status,
                  "coarse_xyz": coarse, "fine_xyz": fine, "pose": pose,
@@ -442,11 +469,14 @@ class WorkCycle:
         if self._attempts >= self._allowed:
             self._final_check = True
             reason = "cap"
-        elif self._target_index + 1 < len(self._targets):
-            self._target_index += 1
-            self._state = State.WAIT_FINE
-            return self._fine_reply({"type": "picked", "reason": "next_target", "view_index": self._view_index})
         else:
+            for index in range(self._target_index + 1, len(self._targets)):
+                target = self._targets[index]
+                if self._is_foreign(target) and self._observation_attempted(target):
+                    continue
+                self._target_index = index
+                self._state = State.WAIT_FINE
+                return self._fine_reply({"type": "picked", "reason": "next_target", "view_index": self._view_index})
             reason = "list_exhausted"
         self._state = State.WAIT_COARSE
         return Reply(1, scan_xyz=self._views[self._view_index],

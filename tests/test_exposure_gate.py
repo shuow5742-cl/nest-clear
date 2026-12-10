@@ -137,6 +137,9 @@ def test_default_gate_keeps_baseline_bytes_and_never_judges(frame, monkeypatch):
     result["elapsed_ms"] = 0
     rows, published = finish_coarse(frame, cycle, result)
     assert sha256(published).hexdigest() == "f79122ee832a59fb7f59884d2f84455e07d33ab9f205c80f9566cc2c32b90f67"
+    for _, fields in rows:  # T193 新增候选来源字段，其余字节须与旧基准一致
+        for candidate in fields.get("candidates", []):
+            candidate.pop("source", None)
     event_bytes = json.dumps(rows, ensure_ascii=False).encode()
     assert sha256(event_bytes).hexdigest() == "7ce256ce2a94d6e991e8f1a5c08566176324fcdb8d7fb0c0bc6d7589e1985ec8"
     assert not any(event.startswith("exposure_gate_") for event, _ in rows)
