@@ -57,7 +57,7 @@ record:  # 运行记录参数
   image_format: png  # png 或 jpg
   image_quality: 3  # PNG 压缩级别 0–9；JPEG 质量 0–100
   image_queue_size: 32  # 后台最多容纳的图片张数（含正在写入），满时丢弃并记录
-  image_retention_days: 30  # 图片保留天数，日志与事件不删除
+  image_retention_days: 36500  # 12-10 用户定：永久保留，由人工清理。注意填 0 会删除今天以前的全部图片
 
 image_push:  # 电气上位机关键帧展示（只推识别结果渲染后的关键帧；发送在后台线程，不影响算法）
   enabled: true
