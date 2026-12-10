@@ -11,6 +11,7 @@ from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker.clock import BTClock
 from autoweaver.worker import AsyncRequestWorker
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.workers.camcal import CamcalWorker
 from nest_clear.workers.plc import PlcWorker
 from nest_clear.comm import load_contract
@@ -65,7 +66,7 @@ class FakeSession:
 
 @pytest.fixture
 def rig(tmp_path, request):
-    cfg = load_config('config/nest_clear.yaml')
+    cfg = legacy_picking_config(load_config('config/nest_clear.yaml'))
     cfg = replace(cfg, travel=((-100., 100.),)*3, camera_calibration={**cfg.camera_calibration, 'start_xyz': [0., 0., 0.], 'travel': ((-100., 100.),)*3})
     events = EventRecorder(tmp_path, run=True)
     board, plc = WorldBoard(), PLC()

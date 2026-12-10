@@ -1,6 +1,7 @@
 from dataclasses import replace
 import numpy as np
 import pytest
+from flow_fixtures import legacy_picking_config
 from nest_clear.vision.geometry import Calibration
 from nest_clear.vision.hair import HairDetectConfig, HairCandidate
 from nest_clear.vision.hair_integration import measure, render
@@ -135,7 +136,7 @@ def test_fine_pick_uses_scaled_detector_config(monkeypatch):
     from nest_clear.workers.vision import HairDetector
     import nest_clear.vision.fine as fine
     calibration = load_calibration('config/calibration/examples/camera.yaml')
-    cfg = replace(load_config('config/nest_clear.yaml').vision, fine_box_half_mm=100.)
+    cfg = replace(legacy_picking_config(load_config('config/nest_clear.yaml')).vision, fine_box_half_mm=100.)
     detector = HairDetector(cfg.hair_detector, calibration, 0.)
     monkeypatch.setattr(detector, 'detect', lambda image: [candidate(w=130, h=30, length=130)])
     observed = []

@@ -5,12 +5,14 @@ import math
 from typing import Any, Callable
 
 from nest_clear.guard import GuardError
+from nest_clear.plan.window_views import in_polygon
 
 XYZ = tuple[float, float, float]
 
 
 class State(str, Enum):
     IDLE = "IDLE"
+    WAIT_LOCATE = "WAIT_LOCATE"
     WAIT_COARSE = "WAIT_COARSE"
     WAIT_FINE = "WAIT_FINE"
     WAIT_PICK = "WAIT_PICK"
@@ -57,10 +59,15 @@ class WorkCycle:
     def __init__(self, views: list[XYZ], fine_coord: Callable[[XYZ, XYZ], XYZ],
                  pick_coords: Callable[[XYZ], tuple[XYZ, XYZ]], params: Any,
                  record: Callable[..., None] | None = None, tray: str = "0000", film_mode: bool = False,
-                 reachable: Callable[[XYZ], bool] | None = None, exposure_gate: bool = False) -> None:
-        if not views:
-            raise ValueError("视野列表不能为空")
-        self._views = tuple(tuple(v) for v in views)
+                 reachable: Callable[[XYZ], bool] | None = None, exposure_gate: bool = False,
+                 locate_positions: tuple[XYZ, ...] = ()) -> None:
+        self.locate_positions = locate_positions if not film_mode else ()
+        if not views and not self.locate_positions:
+            raise ValueError("缺少粗拍位或定位位")
+        self._views = () if self.locate_positions else tuple(tuple(v) for v in views)
+        self.locate_frames = ()
+        self.locate_calibration_token = None
+        self.film_plan = None
         self._fine_coord, self._pick_coords, self._params = fine_coord, pick_coords, params
         self._reachable = reachable
         self._state = State.IDLE
@@ -96,6 +103,11 @@ class WorkCycle:
         return self._view_index
 
     @property
+    def views(self) -> tuple[XYZ, ...]:
+        """返回本盘粗拍位列表，定位阶段为空。"""
+        return self._views
+
+    @property
     def n0(self) -> int | None:
         return self._n0
 
@@ -129,7 +141,7 @@ class WorkCycle:
 
     def expect(self, func_code: int) -> str:
         expected, action = {
-            State.IDLE: (1, "start"), State.WAIT_COARSE: (20, "coarse"),
+            State.IDLE: (1, "start"), State.WAIT_LOCATE: (20, "locate"), State.WAIT_COARSE: (20, "coarse"),
             State.WAIT_FINE: (20, "fine"), State.WAIT_PICK: (60, "picked"),
             State.WAIT_NEXT: (1, "next"),
         }.get(self._state, (None, ""))
@@ -141,14 +153,36 @@ class WorkCycle:
 
     def _require(self, state: State, code: int) -> None:
         if self._state != state:
-            expected = {State.IDLE: 1, State.WAIT_COARSE: 20, State.WAIT_FINE: 20, State.WAIT_PICK: 60, State.WAIT_NEXT: 1}.get(self._state)
+            expected = {State.IDLE: 1, State.WAIT_LOCATE: 20, State.WAIT_COARSE: 20, State.WAIT_FINE: 20,
+                        State.WAIT_PICK: 60, State.WAIT_NEXT: 1}.get(self._state)
             raise ProtocolViolation(self._state, expected, code, self._view_index)
 
     def start(self) -> Reply:
         self._require(State.IDLE, 1)
+        if self.locate_positions:
+            self._state = State.WAIT_LOCATE
+            return Reply(1, scan_xyz=self.locate_positions[0],
+                         event={"reason": "start", "view_index": -1, "locate_index": 0})
         self._view_index = 0
         self._state = State.WAIT_COARSE
         return Reply(1, scan_xyz=self._views[0], event={"reason": "start", "view_index": 0})
+
+    def on_locate(self, frame, calibration_token, plan=None) -> Reply:
+        """登记定位帧，转入备用定位位或规划出的第一个粗拍位。"""
+        self._require(State.WAIT_LOCATE, 20)
+        index = len(self.locate_frames) + 1
+        if plan is None and index >= len(self.locate_positions):
+            raise ValueError("定位位已耗尽且缺少粗拍规划")
+        self.locate_frames += (frame,)
+        self.locate_calibration_token = calibration_token
+        event = {"type": "locate", "locate_index": index, "view_index": -1}
+        if plan is None:
+            return Reply(1, scan_xyz=self.locate_positions[index], removable_count=0, event=event)
+        self.film_plan = plan
+        self._views = plan.scan.views
+        self._view_index, self._state = 0, State.WAIT_COARSE
+        event.update(view_index=0, reason="film_window_plan")
+        return Reply(1, scan_xyz=self._views[0], removable_count=0, event=event)
 
     def is_attempted(self, xyz: XYZ) -> bool:
         return any(math.dist(xyz[:2], point[:2]) <= self._params.skip_radius_mm
@@ -255,9 +289,16 @@ class WorkCycle:
         if attempt and not attempt["sent"] and attempt["outcome"] is None:
             self._result(attempt, "not_sent", reason=reason)
 
-    def in_pick_region(self, xyz: XYZ) -> bool:
+    def _in_config_pick_region(self, xyz: XYZ) -> bool:
+        """判断旧配置中的全局可挑矩形。"""
         region = getattr(self._params, "pick_region_mm", None)
         return region is None or all(low <= value <= high for value, (low, high) in zip(xyz[:2], region))
+
+    def in_pick_region(self, xyz: XYZ) -> bool:
+        """检查配置可挑矩形及本盘可挑四边形。"""
+        return self._in_config_pick_region(xyz) and (
+            self.film_plan is None or in_polygon(xyz, self.film_plan.pick_window)
+        )
 
     def can_reach(self, xyz: XYZ) -> bool:
         if self.repeat_position is not None:
@@ -284,7 +325,12 @@ class WorkCycle:
             self._state = State.WAIT_FINE
             return self.repeat_position.start_view(self, pose, observations, capture_id)
         for obs in observations:
-            if obs.status not in ("other_view", "covered", "hard") and (not self.in_pick_region(getattr(obs, "identity", obs.target.xyz)) or not self.can_reach(obs.target.xyz)):
+            if self.film_plan is not None and not self.in_pick_region(obs.target.xyz):
+                obs.status = "out_of_range"
+                continue
+            if obs.status not in ("other_view", "covered", "hard") and (
+                not self._in_config_pick_region(getattr(obs, "identity", obs.target.xyz)) or not self.can_reach(obs.target.xyz)
+            ):
                 obs.status = "out_of_range"
         self.match_observations(observations, capture_id)
         matched = {getattr(o, "target_id", None): o for o in observations if o.status != "other_view"}

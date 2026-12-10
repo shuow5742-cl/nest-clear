@@ -49,9 +49,12 @@ class MainStatus:
             if e == 'tray_start':
                 d['tray_id'] = row.get('tray_id')
                 d['tray_start_at'] = row.get('tray_start_at')
-                keep = {k: v for k, v in d['picking'].items() if k in ('total_views', 'total', 'views', 'grid', 'overlap')}
+                keep = {k: v for k, v in d['picking'].items()
+                        if k in ('total_views', 'total', 'views', 'grid', 'overlap') and row.get('state') != 'WAIT_LOCATE'}
                 d['picking'] = {**keep, **{k: v for k, v in row.items() if k not in ('event', 'pid', 'mono')}}
             if e in ('work_cycle','detection','capture','scan_plan','tray_end'): d['picking'].update({k:v for k,v in row.items() if k not in ('event','pid','mono')})
+            if e == 'film_window_plan':
+                d['picking'].update({k: row[k] for k in ('total_views', 'fov_mm', 'overlap_mm')})
             if e == 'camcal_start': d['camcal'] = {}
             if e == 'camcal_glare_warning':
                 d['camcal']['glare_warning'] = {k: row[k] for k in ('image_index', 'bboxes', 'excluded_corners') if k in row}

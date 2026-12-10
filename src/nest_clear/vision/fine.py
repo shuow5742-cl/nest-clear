@@ -35,7 +35,7 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        pose: tuple[float, float, float], calibration: Calibration, *,
                        box_half_mm: float, is_attempted: Callable[[HairCandidate], bool],
                        passes_gate: Callable[[HairCandidate], bool],
-                       cfg: HairDetectConfig) -> FineResult:
+                       cfg: HairDetectConfig, film_mask: np.ndarray | None = None) -> FineResult:
     """按工作面方框裁剪候选，重新取点并按原轮廓物理面积排序。"""
     if not math.isfinite(box_half_mm) or box_half_mm < 0:
         raise ValueError("box_half_mm must be finite and nonnegative")
@@ -56,7 +56,11 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
             continue
         mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
         cv2.fillPoly(mask, [polygon - [x0, y0]], 255)
+        if film_mask is not None:
+            mask = cv2.bitwise_and(mask, film_mask[y0:y1, x0:x1])
         ys, xs = np.nonzero(mask)
+        if film_mask is not None and not len(xs):
+            continue
         # 批量去畸变和求交，与 pixel_to_module 使用相同的射线公式。
         uv = np.column_stack((xs + x0, ys + y0)).astype(np.float64).reshape(-1, 1, 2)
         rays_xy = cv2.undistortPoints(uv, calibration.K, calibration.distortion).reshape(-1, 2)

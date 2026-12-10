@@ -64,8 +64,8 @@ def make_v5_session(travel=V5_GLOBAL_TRAVEL, offsets=FIELD_OFFSETS, tool=1, **co
 def test_tray_sheet_config_and_travel_y_lower_bound(tmp_path):
     cfg = load_config('config/nest_clear.yaml', require_tools=False)
     assert cfg.pick_accuracy['sheet'] == 'v6'
-    assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
-    assert cfg.travel == V5_GLOBAL_TRAVEL
+    assert cfg.travel == ((45.0, 170.0), (-42.0, 221.0), (-13.0, 0.0))
+    assert V5_GLOBAL_TRAVEL == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
     # 其它独立行程保持不变
     assert cfg.camera_calibration['travel'] == ((80.0, 180.0), (-10.0, 150.0), (-15.0, 0.0))
     assert cfg.depth_calibration['travel'] == ((32.0, 158.6), (-15.0, 201.0), (-12.0, 0.0))

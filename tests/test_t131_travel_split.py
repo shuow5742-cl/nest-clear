@@ -18,7 +18,7 @@ from test_tooloffset_flow import pick_accuracy_rig as pickacc_rig  # noqa: F401
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NEW_GLOBAL_TRAVEL = ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
+NEW_GLOBAL_TRAVEL = ((45.0, 170.0), (-42.0, 221.0), (-13.0, 0.0))
 OLD_CAMCAL_TRAVEL = ((80.0, 180.0), (-10.0, 150.0), (-15.0, 0.0))
 DEPTH_TRAVEL = ((32.0, 158.6), (-15.0, 201.0), (-12.0, 0.0))
 
@@ -110,7 +110,7 @@ def test_production_and_picking_enforce_new_global_travel(tmp_path: Path) -> Non
     with pytest.raises(GuardError, match="POSITION-TRAVEL"):
         calculate_pick_coords((172.0, 50.0, 0.0), offsets, cfg.pick_depth_z, cfg.travel, task_id=1)
 
-    # 工具坐标 X=169 可达（在新全局 X [75.65, 170] 内）
+    # 工具坐标 X=169 可达（在新全局 X [45, 170] 内）
     p1, p2 = calculate_pick_coords((169.0, 50.0, 0.0), offsets, cfg.pick_depth_z, cfg.travel, task_id=2)
     assert p1 == (169.0, 50.0, cfg.pick_depth_z)
     assert p2 == (169.0, 50.0, cfg.pick_depth_z)

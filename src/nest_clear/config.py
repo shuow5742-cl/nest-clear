@@ -16,6 +16,7 @@ from .camcal.config import CameraCalibConfig
 from .depth_config import DEFAULTS as DEPTH_DEFAULTS, METRICS
 from .guard import GuardError
 from .vision.exposure_gate import ExposureGateConfig
+from .vision.film_window import FilmLayout, load_layout
 from .vision.hair.config import HairDetectConfig
 from .tooltip.store import load_tools
 
@@ -69,6 +70,22 @@ class UIConfig:
 
 
 @dataclass(frozen=True)
+class FilmWindowConfig:
+    """保存正常挑毛的菲林内框配置和已校验布局。"""
+
+    enabled: bool = False
+    layout: Path | None = None
+    margin_mm: float = 1.0
+    min_markers: int = 8
+    max_residual_px: float = 1.5
+    layout_data: FilmLayout | None = field(default=None, repr=False, compare=False)
+    locate_xy: tuple[tuple[float, float], ...] = ((130., 0.), (130., 170.), (60., 75.))
+    min_locate_frames: int = 2
+    frame_consistency_mm: float = 1.0
+    tray_shift_mm: float = 1.5
+
+
+@dataclass(frozen=True)
 class VisionConfig:
     """保存相机模式、标定文件和占位检测器参数。"""
 
@@ -95,6 +112,7 @@ class VisionConfig:
     scale_z_bin_mm: float = 0.1
     pick_region_mm: tuple[tuple[float, float], tuple[float, float]] | None = None
     exposure_gate: ExposureGateConfig = field(default_factory=ExposureGateConfig)
+    film_window: FilmWindowConfig = field(default_factory=FilmWindowConfig)
 
 
 @dataclass(frozen=True)
@@ -606,6 +624,51 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     return parsed
 
 
+def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig:
+    """校验内框参数，启用时在配置加载阶段读取布局。"""
+    path = "vision.film_window"
+    defaults = dict(enabled=False, layout=None, margin_mm=1.0,
+                    min_markers=8, max_residual_px=1.5, locate_xy=[[130., 0.], [130., 170.], [60., 75.]],
+                    min_locate_frames=2, frame_consistency_mm=1.0, tray_shift_mm=1.5)
+    data = _mapping({**defaults, **value} if isinstance(value, dict) else value, path, list(defaults))
+    if type(data["enabled"]) is not bool:
+        _fail(f"{path}.enabled", "应为布尔值")
+    layout = None
+    if data["layout"] is not None:
+        layout = Path(config_path).resolve().parent / _string(data["layout"], f"{path}.layout")
+    margin = _number(data["margin_mm"], f"{path}.margin_mm")
+    if margin < 0:
+        _fail(f"{path}.margin_mm", "须为非负数")
+    minimum = data["min_markers"]
+    if type(minimum) is not int or not 1 <= minimum <= 1000:
+        _fail(f"{path}.min_markers", "须为 1 到 1000 的整数")
+    residual = _number(data["max_residual_px"], f"{path}.max_residual_px", positive=True)
+    positions = data["locate_xy"]
+    if not isinstance(positions, list) or not 2 <= len(positions) <= 3:
+        _fail(f"{path}.locate_xy", "须为两个首选定位位和至多一个备用位")
+    locate_xy = tuple(_vector(xy, f"{path}.locate_xy[{i}]", 2) for i, xy in enumerate(positions))
+    if len(set(locate_xy)) != len(locate_xy):
+        _fail(f"{path}.locate_xy", "定位位不能重复")
+    min_frames = data["min_locate_frames"]
+    if type(min_frames) is not int or not 2 <= min_frames <= len(locate_xy):
+        _fail(f"{path}.min_locate_frames", "须为 2 到定位位总数之间的整数")
+    consistency = _number(data["frame_consistency_mm"], f"{path}.frame_consistency_mm", positive=True)
+    tray_shift = _number(data["tray_shift_mm"], f"{path}.tray_shift_mm", positive=True)
+    layout_data = None
+    if data["enabled"]:
+        try:
+            layout_data = load_layout(layout)
+        except (OSError, ValueError, OverflowError, yaml.YAMLError) as exc:
+            _fail(f"{path}.layout", f"无法加载布局 {layout or '程序内置图纸'}：{exc}")
+        u0, v0, u1, v1 = layout_data.cutout
+        if 2 * margin >= min(u1 - u0, v1 - v0):
+            _fail(f"{path}.margin_mm", "须小于内框短边的一半")
+        if minimum > len(layout_data.marker_corners):
+            _fail(f"{path}.min_markers", "不能超过布局的标记总数")
+    return FilmWindowConfig(data["enabled"], layout, margin, minimum, residual, layout_data,
+                            locate_xy, min_frames, consistency, tray_shift)
+
+
 def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     """读取 YAML 并校验所有字段和行程，供启动预检调用。"""
     try:
@@ -1034,11 +1097,17 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if isinstance(vision_data, dict):
         vision_data = {"pick_region_mm": None, "scale_z_bin_mm": 0.1, "responsibility_zone": True, "ignore_regions_px": [], "hair_detector": {}, "detector": "hair", "allow_placeholder_calibration": False, "review_radius_mm": 0.3, "skip_radius_mm": 0.6, "max_picks_per_view": 30, "preview": {"window": False}, **vision_data}
         vision_data.setdefault("exposure_gate", {})
+        vision_data.setdefault("film_window", {})
     v = _mapping(
         vision_data,
         "vision",
-        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate"],
+        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window"],
     )
+    film_window = _film_window_config(v["film_window"], path)
+    if film_window.enabled and v["detector"] == "hair":
+        for index, xy in enumerate(film_window.locate_xy):
+            if any(not limits[0] <= value <= limits[1] for value, limits in zip(xy, travel)):
+                _fail(f"vision.film_window.locate_xy[{index}]", "定位位超出全局 XY 行程")
     if v["camera_backend"] not in ("mock", "daheng"):
         _fail("vision.camera_backend", "应为 mock 或 daheng")
     exposure_path = Path(v['calibration'])
@@ -1142,6 +1211,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         v["max_fine_targets"], fine_half, cap_ratio, v["tool_check_min_attempts"], tool_ratio,
         v["max_coarse_shots_per_view"], _number(v["scale_z_bin_mm"], "vision.scale_z_bin_mm", True), region,
         exposure_gate=_exposure_gate_config(v["exposure_gate"]),
+        film_window=film_window,
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))

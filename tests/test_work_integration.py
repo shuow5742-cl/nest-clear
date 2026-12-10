@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.comm import Handshake, load_contract
 from nest_clear.config import load_config
 from nest_clear.flow.context import FlowContext, RequestTracker
@@ -15,9 +16,15 @@ from calibration_fixtures import seed_chain
 from test_hair_integration import Board, Events, candidate
 
 
+def legacy_work_config():
+    """使用固定扫描位的离线工作流测试配置。"""
+    config = legacy_picking_config(load_config("config/nest_clear.yaml"))
+    return replace(config, travel=((-100., 100.),) * 3)
+
+
 def test_work_adapter_both_tools_and_terminal(calibrated_default_chain):
     """粗拍、精拍与挑完通过同一状态机传递，终态继续拒绝请求。"""
-    config = replace(load_config("config/nest_clear.yaml"), travel=((-100., 100.),)*3)
+    config = legacy_work_config()
     config = replace(config, tools=((1, 2, 3), (4, 5, 6)), travel=((-100, 100),) * 3)
     seed_chain(calibrated_default_chain, calibrated_default_chain / 'camera.yaml', config.tools)
     calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
@@ -108,7 +115,7 @@ def test_fine_finish_capture_archives_without_observations(tmp_path, calibrated_
     from nest_clear.record.events import EventRecorder
     from nest_clear.record.images import ImageArchive
 
-    config = replace(load_config("config/nest_clear.yaml"), travel=((-100., 100.),)*3)
+    config = legacy_work_config()
     config = replace(config, travel=((-100, 100),) * 3)
     calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
     events = EventRecorder(tmp_path)
@@ -140,7 +147,7 @@ def test_finish_capture_image_exception_keeps_reply(stage, monkeypatch, caplog, 
     import logging
     import nest_clear.flow.picking as picking
 
-    config = replace(load_config("config/nest_clear.yaml"), travel=((-100., 100.),)*3)
+    config = legacy_work_config()
     config = replace(config, travel=((-100, 100),) * 3)
     calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
     events = Events()
@@ -182,7 +189,7 @@ def test_prepare_error_distinguishes_protocol_from_business_exception():
         def perform(self):
             raise KeyError("observations")
 
-    config = replace(load_config("config/nest_clear.yaml"), travel=((-100., 100.),)*3)
+    config = legacy_work_config()
     cycle = WorkCycle([(0, 0, 0)], lambda target, pose: pose, lambda target: (target, target), config.vision)
     cycle.start()
     bb = Board(work_cycle=cycle, request_func=20, task_id=3, next_index=1, raw_path=None)

@@ -175,7 +175,7 @@ class CameraWorker(AsyncRequestWorker):
             return self._execute(payload)
 
     def _execute(self, payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        stage = {"coarse": "粗拍", "fine": "精定位"}.get(payload.get("stage"), payload.get("stage", "未知阶段"))
+        stage = {"coarse": "粗拍", "fine": "精定位", "locate": "定位标定框"}.get(payload.get("stage"), payload.get("stage", "未知阶段"))
         where = f"相机角色={self.role}，SN={self.sn}，阶段={stage}，Task_ID={payload.get('task_id')}"
         result: queue.Queue = queue.Queue(maxsize=1)
         def capture() -> None:

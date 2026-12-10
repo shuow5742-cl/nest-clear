@@ -16,7 +16,7 @@ from nest_clear.record.images import record_image_error
 from nest_clear.tooltip.store import current_tools_offsets
 from nest_clear import calibration_chain, exposure_gate_mode
 from nest_clear.vision.fine import fine_camera_xy
-from nest_clear.vision.hair_integration import COLORS, draw_fine_view, render, render_fine
+from nest_clear.vision.hair_integration import COLORS, draw_fine_view, render, render_film_locate, render_fine
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
 from .modes import Mode
@@ -76,6 +76,8 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                   "other_view_count": counts["other_view"], "rejections": dict(rejections),
                   "um_per_px": detection.get("um_per_px"), "z_mm": bb.read("actual")[2],
                   "candidates": candidates}
+        if "film_window" in detection:
+            fields["film_window"] = detection["film_window"]
         gate_event = detection.get("exposure_gate_event")
         if gate_event is not None:
             event, decisions = gate_event
@@ -193,6 +195,13 @@ class WorkRequest(Instant):
             raise
         if restarted:
             _reset_tray_blackboard(bb, self.name)
+        config = self.ctx.config
+        window = getattr(config.vision, "film_window", None)
+        locate_positions = ()
+        if not (film_mode or repeat_position) and window and window.enabled and config.vision.detector == "hair":
+            locate_positions = tuple((*xy, config.scan.z) for xy in window.locate_xy)
+            for index, xyz in enumerate(locate_positions, 1):
+                guard_position(xyz, config.travel, f"标定框定位位 {index}")
         tray_start_at = time.time()
         start_fields: dict[str, Any] = {
             "task_id": bb.read("task_id"),
@@ -203,6 +212,8 @@ class WorkRequest(Instant):
         }
         if restarted:
             start_fields["previous_tray_id"] = previous_tray_id
+        if locate_positions:
+            start_fields.update(total_views=0, state=State.WAIT_LOCATE.value)
         self.ctx.events.emit("tray_start", **start_fields)
         tray_id = getattr(self.ctx.events, "tray_id", None)
         if restarted:
@@ -324,6 +335,7 @@ class WorkRequest(Instant):
             film_mode=film_mode,
             reachable=reachable,
             exposure_gate=exposure_gate,
+            locate_positions=locate_positions,
         )
         if film_mode:
             from nest_clear.tooloffset.session import film_calibration
@@ -392,7 +404,7 @@ def apply_reply(bb: Any, reply: Any, ctx: FlowContext) -> None:
     cycle = bb.read("work_cycle")
     progress = {"film_mode": getattr(cycle, "film_mode", False), "non_pickable_count": getattr(cycle, "film_non_pickable_count", 0),
                 "failed_count": sum(a["outcome"] == "failed" for a in cycle.attempts_ledger),
-                "sent_count": sum(bool(a["sent"]) for a in cycle.attempts_ledger), "state": cycle.state.value, "total_views": len(ctx.path), "tray_id": cycle.tray, "removable_count": cycle.n0, "red_count": cycle.red_count, **reply.event}
+                "sent_count": sum(bool(a["sent"]) for a in cycle.attempts_ledger), "state": cycle.state.value, "total_views": len(cycle.views), "tray_id": cycle.tray, "removable_count": cycle.n0, "red_count": cycle.red_count, **reply.event}
     ctx.events.emit("work_cycle", task_id=bb.read("task_id"), reply_func=reply.func_code, **progress)
 
 
@@ -410,7 +422,9 @@ class UnpackCapture(Instant):
         bb.write("image", image, self.name)
         bb.write("capture_meta", meta, self.name)
         if self.ctx.events.run_directory is None:
-            self.ctx.events.emit("capture", task_id=bb.read("task_id"), stage=bb.read("work_action"), **meta)
+            stage = bb.read("work_action")
+            kind = {"kind": stage} if stage == "locate" else {}
+            self.ctx.events.emit("capture", task_id=bb.read("task_id"), stage=stage, **kind, **meta)
 
 
 class BeginCapture(Instant):
@@ -443,6 +457,52 @@ class PlaceholderWarning(Instant):
             self.ctx.events.emit("placeholder_calibration", task_id=bb.read("task_id"), reason="占位标定放行中，请完成相机标定。")
 
 
+class FinishLocateCapture(Instant):
+    """记录定位证据，再下发下一定位位或第一个粗拍位。"""
+
+    def __init__(self, ctx: FlowContext) -> None:
+        super().__init__(name="处理标定框定位")
+        self.ctx = ctx
+
+    def perform(self) -> None:
+        bb = self._blackboard
+        cycle, result = bb.read("work_cycle"), bb.read("detection")
+        frame = result["frame"]
+        index = len(cycle.locate_frames) + 1
+        pairs = [{"frames": (a + 1, b + 1), "max_corner_delta_mm": diff}
+                 for (a, b), diff in result["differences"].items()]
+        cycle.record("film_locate", capture_id=bb.read("capture_id"), index=index, pose=frame.camera_pose,
+                     markers=len(frame.markers), inlier_markers=frame.inlier_markers, residual_px=frame.residual_px,
+                     corners_xyz=result["corners_xyz"], differences=pairs, reason=frame.reason)
+        self._render(bb, frame, cycle.tray, index)
+        if "error" in result:
+            raise result["error"]
+        plan = result.get("plan")
+        reply = cycle.on_locate(frame, result["calibration_token"], plan)
+        if plan is not None:
+            cycle.record("film_window_plan", corners_xyz=plan.corners_xyz, pick_window_xy=plan.pick_window,
+                         views=cycle.views, total_views=len(cycle.views), fov_mm=plan.scan.fov_mm,
+                         overlap_mm=plan.scan.overlap_mm, frame_indices=plan.frame_indices,
+                         residual_px=plan.residual_px)
+        apply_reply(bb, reply, self.ctx)
+
+    def _render(self, bb, frame, tray, index):
+        """按统一的归档和上位机接口保存定位叠加图。"""
+        archive = getattr(self.ctx.events, "archive", None)
+        pushing = getattr(self.ctx.publisher, "enabled", True)
+        if not (archive or pushing):
+            return
+        try:
+            overlay = render_film_locate(bb.read("image"), frame)
+            if archive:
+                archive.rendered(overlay, 0, bb.read("task_id"), bb.read("raw_path"),
+                                 self.ctx.config.vision.preview_window, capture_id=bb.read("capture_id"))
+            if pushing:
+                self.ctx.publisher.publish("main", overlay, title=f"盘{tray} 定位标定框 第{index}拍", batch_id=tray)
+        except Exception as exc:
+            record_image_error(self.ctx.events, "标定框定位叠加图", exc, bb.read("task_id"))
+
+
 class FinishCapture(Instant):
     """把视觉结果送入相应状态转移。"""
     def __init__(self, ctx: FlowContext) -> None:
@@ -466,7 +526,7 @@ class FinishCapture(Instant):
                 review = any(a["view_index"] == view and a["done"] and a["outcome"] is None
                              for a in cycle.attempts_ledger)
             reply = cycle.on_coarse(bb.read("actual"), detection["observations"], bb.read("capture_id"))
-        else:
+        elif stage == "fine":
             from dataclasses import replace
             result = detection["fine_result"]
             if result.status == "ok" and result.target_xyz is not None and not cycle.can_reach(result.target_xyz):
@@ -477,6 +537,8 @@ class FinishCapture(Instant):
                     if observation.candidate is result.candidate and result.candidate is not None:
                         observation.status = "out_of_range"
             reply = cycle.on_fine(bb.read("actual"), result)
+        else:
+            raise ValueError(f"工作拍照处理收到未知阶段：{stage}")
         record_detection(self.ctx, bb, cycle, detection, stage, view, coarse_target)
         terminal = reply.func_code in (9, 10)
         conclusion_queued = False
@@ -524,7 +586,8 @@ class FinishCapture(Instant):
                 elif stage == "coarse":
                     overlay = render(bb.read("image"), detection["observations"], None,
                                      self.ctx.config.vision.ignore_regions_px, cycle.targets, info=info,
-                                     pick_region=self.ctx.config.vision.pick_region_mm, pose=bb.read("actual"), calibration=self.ctx.calibration)
+                                     pick_region=self.ctx.config.vision.pick_region_mm, pose=bb.read("actual"),
+                                     calibration=self.ctx.calibration, film_window=detection.get("film_window_outline"))
                 else:
                     import cv2
                     import numpy as np
@@ -541,12 +604,13 @@ class FinishCapture(Instant):
                                  "result": result, "pose": bb.read("actual"), "calibration": self.ctx.calibration,
                                  "half_mm": self.ctx.config.vision.fine_box_half_mm, "info": info,
                                  "coarse_uv": coarse_uv, "capture_id": bb.read("capture_id"),
+                                 "film_window": detection.get("film_window_outline"),
                                  "raw_path": bb.read("raw_path"), "scan": bb.read("next_index"),
                                  "preview": self.ctx.config.vision.preview_window}, self.name)
                     if archive and run_directory is None:
                         overlay = render_fine(bb.read("image"), detection.get("observations", []), result,
                                               bb.read("actual"), self.ctx.calibration, self.ctx.config.vision.fine_box_half_mm,
-                                              info=info, coarse_uv=coarse_uv)
+                                              info=info, coarse_uv=coarse_uv, film_window=detection.get("film_window_outline"))
                 if pushing and (film or stage == "coarse"):
                     tray = str(info["tray"] or cycle.tray)
                     if stage == "coarse":
@@ -567,7 +631,7 @@ class FinishCapture(Instant):
                 record_image_error(self.ctx.events, f"{stage}叠加图 {bb.read('raw_path')}", exc, bb.read("task_id"))
                 if stage == "coarse" and archive:
                     try:
-                        fallback = render(bb.read("image"), [], info=info)
+                        fallback = render(bb.read("image"), [], info=info, film_window=detection.get("film_window_outline"))
                         archive.rendered(fallback, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),
                                          self.ctx.config.vision.preview_window,
                                          **({"capture_id": bb.read("capture_id")} if getattr(self.ctx.events, "run_directory", None) is not None else {}))
@@ -610,13 +674,25 @@ def work_branch(ctx: FlowContext) -> TreeNode:
             RecordCapture(ctx.events),
         ]
 
-    def detect():
-        return CallWorker(ctx.board, "vision", lambda bb: {"image": bb.read("image"), "pose": bb.read("actual"),
-                   "work_action": bb.read("work_action"), "capture_id": bb.read("capture_id"), "task_id": bb.read("task_id"),
-                   "cycle": bb.read("work_cycle"),
-                   "scan": ctx.path[bb.read("work_cycle").view_index], "scan_path": ctx.path},
-                   "detection", name="检测并换算目标")
+    def vision_payload(bb):
+        cycle, action = bb.read("work_cycle"), bb.read("work_action")
+        payload = {"image": bb.read("image"), "pose": bb.read("actual"), "work_action": action,
+                   "capture_id": bb.read("capture_id"), "task_id": bb.read("task_id"), "cycle": cycle}
+        if action == "locate":
+            return dict(payload, scan_z=ctx.config.scan.z, min_overlap_mm=ctx.config.scan.min_overlap_mm,
+                        travel=ctx.config.travel)
+        return dict(payload, scan=cycle.views[cycle.view_index], scan_path=cycle.views)
 
+    def detect():
+        return CallWorker(ctx.board, "vision", vision_payload, "detection", name="检测并换算目标")
+
+    locate_capture = Sequence([
+        Predicate("定位标定框", lambda bb: bb.read("work_action") == "locate"),
+        CheckArrival(ctx.board, ctx.config, ctx.events),
+        *capture_nodes(),
+        detect(),
+        FinishLocateCapture(ctx),
+    ], name="到位定位标定框")
     capture = Sequence([
         Predicate("需要拍照", lambda bb: bb.read("work_action") in ("coarse", "fine")),
         CheckArrival(ctx.board, ctx.config, ctx.events),
@@ -638,7 +714,7 @@ def work_branch(ctx: FlowContext) -> TreeNode:
         FinishRepeatCapture(ctx),
     ], name="重复定位精拍")
     return Sequence([WorkRequest(ctx), Fallback([
-        capture, repeat_capture,
+        locate_capture, capture, repeat_capture,
         Predicate("无需拍照", lambda bb: bb.read("work_action") in ("start", "picked", "next")),
     ])], name="工作模式")
 

@@ -23,6 +23,9 @@ dev = ["pytest"]
 [tool.uv.sources]
 autoweaver = { path = "../Auto_Weaver", editable = true }
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/nest_clear"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 markers = ["tcp: requires local TCP sockets"]

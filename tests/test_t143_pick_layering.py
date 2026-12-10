@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.film_mode import write_mode
 from nest_clear.flow.context import FlowContext, RequestTracker
 from nest_clear.flow.pick_accuracy import existing
@@ -79,6 +80,8 @@ def calibrate(rig, offset):
 
 def work_cycle(rig, film_mode):
     cfg = replace(rig.cfg, record_directory=str(rig.root))
+    if not film_mode:
+        cfg = legacy_picking_config(cfg)
     write_mode(rig.root, film_mode)
     request = WorkRequest(FlowContext(None, cfg, [TARGET], RequestTracker(0), Events(), CAL))
     board = Board(work_cycle=None, request_func=1, task_id=1)

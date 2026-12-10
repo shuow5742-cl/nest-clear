@@ -25,7 +25,7 @@ from .model import (EventTail, camcal_progress, command_timeout_message, decode_
                     pickacc_tray_geometry, pickacc_type, pickacc_z_type, pickacc_z_summary_text, pickacc_z_banner_text, pickacc_plane_text,
                     pickacc_stage, pickacc_note, pickacc_infield,
                     tooltip_vector, tooltip_deviation, tooltip_pixels, tooltip_quality, tooltip_time, tooltip_camera_drift,
-                    page_for_mode, depthcal_session_key, next_auto_page,
+                    page_for_mode, depthcal_session_key, next_auto_page, locating_film_window,
                     baseline_focus_status, baseline_preview_display, extract_tooltip_preview,
                     CAMERA_AXES, EDGE_MARGIN_MESSAGE, GEOMETRY_SUMMARY, PEAK_OVERSHOOT_HINT,
                     STAGE_ASCENDING_TEXT, STAGE_OVERSHOT_TEXT, STAGE_READY_TEXT,
@@ -3569,7 +3569,8 @@ class App:
         picking = main.get('picking') if isinstance(main.get('picking'), dict) else {}
         view = self.val(picking, 'view_index', 'view')
         if isinstance(view, int) and 'view_index' in picking: view += 1
-        pick_fields = {'盘号': self.val(picking, 'tray_id', 'tray'), '视野': f"{view}/{self.val(picking, 'total_views', 'total')}",
+        view_text = '定位标定框' if locating_film_window(picking) else f"{view}/{self.val(picking, 'total_views', 'total')}"
+        pick_fields = {'盘号': self.val(picking, 'tray_id', 'tray'), '视野': view_text,
                        '粗拍次数': self.val(picking, 'coarse_shots'), '可去数量': self.val(picking, 'removable_count', 'n0'),
                        '红框数量': self.val(picking, 'red_count'), '已下发': self.val(picking, 'sent_count', 'attempts'),
                        '不可去': self.val(picking, 'non_pickable_count'), '失败': self.val(picking, 'failed_count')}

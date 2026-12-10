@@ -541,7 +541,10 @@ class RecordCapture(Instant):
                     cycle = bb.read("work_cycle")
                     stage = bb.read("work_action")
                     view = cycle.view_index + 1
-                    shot = f"c{cycle.coarse_shots + 1:02d}" if stage == "coarse" else f"f{cycle.attempt_count + 1:02d}"
+                    if stage == "locate":
+                        shot = f"l{len(cycle.locate_frames) + 1:02d}"
+                    else:
+                        shot = f"c{cycle.coarse_shots + 1:02d}" if stage == "coarse" else f"f{cycle.attempt_count + 1:02d}"
                     bb.write("capture_shot", shot, self.name)
                     tray = self.events.tray_id or "unknown"
                     stem = f"{sequence:06d}_{stage}_t{tray_number(tray)}_v{view:02d}_{shot}"
@@ -720,7 +723,7 @@ class CommitReply(Instant):
                 result = render_data["result"] if func == 3 else replace(render_data["result"], pick_uv=None, target_xyz=None)
                 overlay = render_fine(render_data["image"], render_data["observations"], result,
                                       render_data["pose"], render_data["calibration"], render_data["half_mm"],
-                                      info=info, coarse_uv=render_data["coarse_uv"])
+                                      info=info, coarse_uv=render_data["coarse_uv"], film_window=render_data.get("film_window"))
                 if self.ctx is not None:
                     tray = str(info.get("tray") or cycle.tray)
                     self.ctx.publisher.publish("main", overlay, title=f"盘{tray} 精定位", batch_id=tray)

@@ -8,6 +8,7 @@ import numpy as np
 
 from nest_clear.guard import GuardError
 from .detector import ModuleTarget, PixelTarget
+from .film_window import LocateFrame, WindowLocation
 from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
 
@@ -105,7 +106,28 @@ COARSE_LEGEND = (("PICK", COLORS["eligible"]), ("GATE", COLORS["rejected"]),
 _COARSE_BASE_LEGEND = COARSE_LEGEND[:-1]
 
 
-def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None, ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *, info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None, pose=None, calibration=None) -> np.ndarray:
+def draw_film_window(image: np.ndarray, window: WindowLocation) -> None:
+    """以青色和黄色细线绘制菲林内框及缩边识别范围。"""
+    thickness = max(1, round(image.shape[1] / 1920))
+    for outline, color in ((window.inner, (255, 255, 0)), (window.inset, (0, 255, 255))):
+        if len(outline) >= 3:
+            points = np.rint(outline * 16).astype(np.int32)
+            cv2.polylines(image, [points], True, color, thickness, cv2.LINE_AA, shift=4)
+
+
+def render_film_locate(image: np.ndarray, frame: LocateFrame) -> np.ndarray:
+    """在定位照片上画出检出的标记和已解算的内框。"""
+    output = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    if frame.markers:
+        corners = [points.reshape(1, 4, 2) for points in frame.markers.values()]
+        ids = np.asarray(list(frame.markers), dtype=np.int32).reshape(-1, 1)
+        cv2.aruco.drawDetectedMarkers(output, corners, ids, (0, 255, 0))
+    if frame.location is not None:
+        draw_film_window(output, frame.location)
+    return output
+
+
+def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None, ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *, info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None, pose=None, calibration=None, film_window: WindowLocation | None = None) -> np.ndarray:
     """按画面尺寸缩放标注，显示每个候选和本次选中目标的扎点。"""
     image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     factor = max(0.5, image.shape[1] / 1280.0)
@@ -147,6 +169,8 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
                                 p1 = start + (end - start) * (d / length)
                                 p2 = start + (end - start) * (min(d + dash, length) / length)
                                 cv2.line(image, tuple(np.rint(p1).astype(int)), tuple(np.rint(p2).astype(int)), (255, 0, 0), line_width)
+    if film_window is not None:
+        draw_film_window(image, film_window)
     for observation in observations:
         candidate = getattr(observation, "candidate", None)
         if candidate is None:
@@ -260,11 +284,14 @@ def draw_fine_view(image: np.ndarray, pose: tuple[float, float, float],
 
 def render_fine(image: np.ndarray, observations: list[Observation], result: object,
                 pose: tuple[float, float, float], calibration: Calibration, half_mm: float,
-                *, info: dict | None = None, coarse_uv: tuple[float, float] | None = None) -> np.ndarray:
+                *, info: dict | None = None, coarse_uv: tuple[float, float] | None = None,
+                film_window: WindowLocation | None = None) -> np.ndarray:
     """投影工作面精定位框，标出选中轮廓与裁剪后的新扎点。"""
     selected = next((o for o in observations if o.candidate is result.candidate), None)
     output = render(image, observations, selected, legend=False, header=False)
     draw_fine_view(output, pose, calibration, half_mm)
+    if film_window is not None:
+        draw_film_window(output, film_window)
     factor = max(.5, image.shape[1] / 1280)
     line_width = max(1, round(2*factor))
     cv2.drawMarker(output, (round(calibration.K[0, 2]), round(calibration.K[1, 2])), (255,255,255), cv2.MARKER_CROSS, max(7, round(18*factor)), max(1, round(2*factor)))

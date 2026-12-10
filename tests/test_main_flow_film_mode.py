@@ -2,6 +2,7 @@ from calibration_fixtures import references, seed_chain, seed_pick, write_camera
 """菲林模式依赖的工具对准数据验证。"""
 import yaml
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.tooloffset.store import load_pick_z
 
 
@@ -537,7 +538,7 @@ def test_production_work_request_filters_tool_and_camera_limits(tmp_path, monkey
                   tools=((29.330, 24.322, 0.), (30.092, -25.283, 0.)), pick_depth_z=-5.,
                   tool_calibration=replace(cfg.tool_calibration, directory=str(tmp_path)))
     cam_path = write_camera(tmp_path / 'camera.yaml')
-    cfg = replace(cfg, vision=replace(cfg.vision, calibration=str(cam_path)))
+    cfg = legacy_picking_config(replace(cfg, vision=replace(cfg.vision, calibration=str(cam_path))))
     seed_chain(tmp_path, cam_path, cfg.tools)
     seed_pick(tmp_path, cam_path, 2, cfg.tools[1], constant_xy=[0., -1.])
     monkeypatch.setattr('nest_clear.flow.picking.fine_camera_xy',

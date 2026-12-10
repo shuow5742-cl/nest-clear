@@ -67,7 +67,7 @@ def test_v4_default_config_and_backward_compatibility(tmp_path):
     cfg = load_config('config/nest_clear.yaml')
     assert cfg.pick_accuracy['sheet'] == 'v6'
     assert cfg.pick_accuracy['use_for_pick_z'] is True
-    assert cfg.travel == ((75.65, 170.0), (-39.23, 221.0), (-13.0, 0.0))
+    assert cfg.travel == ((45.0, 170.0), (-42.0, 221.0), (-13.0, 0.0))
 
     source = Path('config/nest_clear.yaml').read_text(encoding='utf-8')
     for sheet in ('v2', 'v3', 'v4', 'v5', 'v6'):
