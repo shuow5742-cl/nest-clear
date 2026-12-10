@@ -526,7 +526,7 @@ class FinishCapture(Instant):
                 review = any(a["view_index"] == view and a["done"] and a["outcome"] is None
                              for a in cycle.attempts_ledger)
             reply = cycle.on_coarse(bb.read("actual"), detection["observations"], bb.read("capture_id"))
-        else:
+        elif stage == "fine":
             from dataclasses import replace
             result = detection["fine_result"]
             if result.status == "ok" and result.target_xyz is not None and not cycle.can_reach(result.target_xyz):
@@ -537,6 +537,8 @@ class FinishCapture(Instant):
                     if observation.candidate is result.candidate and result.candidate is not None:
                         observation.status = "out_of_range"
             reply = cycle.on_fine(bb.read("actual"), result)
+        else:
+            raise ValueError(f"工作拍照处理收到未知阶段：{stage}")
         record_detection(self.ctx, bb, cycle, detection, stage, view, coarse_target)
         terminal = reply.func_code in (9, 10)
         conclusion_queued = False

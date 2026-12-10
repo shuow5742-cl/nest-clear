@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.flow.work_cycle import WorkCycle
 from nest_clear.record.events import EventRecorder
 from nest_clear.vision.fine import FineResult
@@ -122,7 +123,7 @@ def test_finish_capture_archives_real_coarse_overlay(tmp_path, monkeypatch, fall
     import nest_clear.flow.picking as picking
     from nest_clear.record.images import ImageArchive
     from test_hair_integration import Board
-    config = replace(load_config("config/nest_clear.yaml"), travel=((-500., 500.),)*3)
+    config = replace(legacy_picking_config(load_config("config/nest_clear.yaml")), travel=((-500., 500.),)*3)
     calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
     events = EventRecorder(tmp_path, run=True)
     events.tray_id = "2026-01-01_0001"

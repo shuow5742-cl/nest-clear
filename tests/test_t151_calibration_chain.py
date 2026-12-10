@@ -9,6 +9,7 @@ import yaml
 
 from calibration_fixtures import seed_chain, write_camera
 from nest_clear import calibration_chain
+from flow_fixtures import legacy_picking_config
 from nest_clear.config import load_config
 from nest_clear.film_mode import write_mode
 from nest_clear.flow.context import FlowContext, RequestTracker
@@ -53,6 +54,8 @@ def reply(node, board, events):
 
 def work(chain, film=False):
     cfg = replace(chain.cfg, record_directory=str(chain.rig.root))
+    if not film:
+        cfg = legacy_picking_config(cfg)
     write_mode(chain.rig.root, film)
     events = Events()
     ctx = FlowContext(None, cfg, [(130., 70., -5.)], RequestTracker(0), events, load_calibration(chain.camera))

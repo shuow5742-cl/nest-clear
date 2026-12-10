@@ -37,7 +37,6 @@ def test_load_config_travel_split_values_and_validation(tmp_path: Path) -> None:
     # 省略 camera_calibration.travel 时默认回退旧全局行程（80..180, -10..150, -15..0）
     raw = yaml.safe_load((ROOT / "config/nest_clear.yaml").read_text(encoding="utf-8"))
     raw["camera_calibration"].pop("travel", None)
-    (tmp_path / "film_frame_layout.yaml").write_bytes((ROOT / "config/film_frame_layout.yaml").read_bytes())
     omitted_path = tmp_path / "omitted.yaml"
     omitted_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     omitted_cfg = load_config(omitted_path, require_tools=False)

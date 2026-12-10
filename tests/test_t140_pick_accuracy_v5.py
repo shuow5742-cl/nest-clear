@@ -70,7 +70,6 @@ def test_tray_sheet_config_and_travel_y_lower_bound(tmp_path):
     assert cfg.camera_calibration['travel'] == ((80.0, 180.0), (-10.0, 150.0), (-15.0, 0.0))
     assert cfg.depth_calibration['travel'] == ((32.0, 158.6), (-15.0, 201.0), (-12.0, 0.0))
 
-    (tmp_path / 'film_frame_layout.yaml').write_bytes(Path('config/film_frame_layout.yaml').read_bytes())
     source = Path('config/nest_clear.yaml').read_text(encoding='utf-8')
     for sheet in ('v2', 'v3', 'v4', 'v5', 'v6'):
         p = tmp_path / f'{sheet}.yaml'

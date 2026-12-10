@@ -627,13 +627,15 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
 def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig:
     """校验内框参数，启用时在配置加载阶段读取布局。"""
     path = "vision.film_window"
-    defaults = dict(enabled=False, layout="film_frame_layout.yaml", margin_mm=1.0,
+    defaults = dict(enabled=False, layout=None, margin_mm=1.0,
                     min_markers=8, max_residual_px=1.5, locate_xy=[[130., 0.], [130., 170.], [60., 75.]],
                     min_locate_frames=2, frame_consistency_mm=1.0, tray_shift_mm=1.5)
     data = _mapping({**defaults, **value} if isinstance(value, dict) else value, path, list(defaults))
     if type(data["enabled"]) is not bool:
         _fail(f"{path}.enabled", "应为布尔值")
-    layout = Path(config_path).resolve().parent / _string(data["layout"], f"{path}.layout")
+    layout = None
+    if data["layout"] is not None:
+        layout = Path(config_path).resolve().parent / _string(data["layout"], f"{path}.layout")
     margin = _number(data["margin_mm"], f"{path}.margin_mm")
     if margin < 0:
         _fail(f"{path}.margin_mm", "须为非负数")
@@ -657,7 +659,7 @@ def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig
         try:
             layout_data = load_layout(layout)
         except (OSError, ValueError, OverflowError, yaml.YAMLError) as exc:
-            _fail(f"{path}.layout", f"无法加载布局 {layout}：{exc}")
+            _fail(f"{path}.layout", f"无法加载布局 {layout or '程序内置图纸'}：{exc}")
         u0, v0, u1, v1 = layout_data.cutout
         if 2 * margin >= min(u1 - u0, v1 - v0):
             _fail(f"{path}.margin_mm", "须小于内框短边的一半")

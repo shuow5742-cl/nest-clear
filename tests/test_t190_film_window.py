@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import cv2
 import numpy as np
 import pytest
+import yaml
 
 from nest_clear.config import _film_window_config, load_config
 from nest_clear.flow.picking import record_detection
@@ -265,12 +266,39 @@ def test_disabled_and_film_mode_dispatch(vision_config, synthetic, monkeypatch):
 @pytest.mark.parametrize("settings", [
     None, {"enabled": 1}, {"layout": []}, {"margin_mm": -0.1}, {"min_markers": True},
     {"min_markers": 0}, {"max_residual_px": float("inf")}, {"max_residual_px": 0.},
-    {"enabled": True}, {"enabled": True, "layout": "invalid.yaml"}, {"unknown": False},
+    {"enabled": True, "layout": "missing.yaml"}, {"enabled": True, "layout": "invalid.yaml"}, {"unknown": False},
 ])
 def test_invalid_configuration(tmp_path, settings):
     (tmp_path / "invalid.yaml").write_text("groups: []\n")
     with pytest.raises(GuardError, match="vision.film_window"):
         _film_window_config(settings, tmp_path / "nest_clear.yaml")
+
+
+@pytest.mark.parametrize("include_null", [False, True])
+def test_relocated_config_uses_packaged_layout(tmp_path, include_null):
+    """复制生产配置后，省略布局字段或填 null 都可以从包内加载图纸。"""
+    data = yaml.safe_load(Path("config/nest_clear.yaml").read_text(encoding="utf-8"))
+    if not include_null:
+        data["vision"]["film_window"].pop("layout")
+    path = tmp_path / "relocated.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    settings = load_config(path, require_tools=False).vision.film_window
+    assert settings.enabled and settings.layout is None
+    assert settings.layout_data.cutout == (25., 25., 232., 112.)
+    assert len(settings.layout_data.marker_corners) == 412
+
+
+def test_custom_layout_is_relative_to_config(tmp_path):
+    """显式布局仍从配置目录读取，且实际应用自定义图纸。"""
+    bundled = Path("src/nest_clear/vision/film_frame_layout.yaml")
+    data = yaml.safe_load(bundled.read_text(encoding="utf-8"))
+    data["cutout_uv_mm"][0] += 0.5
+    layout = tmp_path / "custom.yaml"
+    layout.write_text(yaml.safe_dump(data), encoding="utf-8")
+    settings = _film_window_config({"enabled": True, "layout": layout.name}, tmp_path / "config.yaml")
+    assert settings.layout == layout
+    assert settings.layout_data.cutout == (25.5, 25., 232., 112.)
 
 
 def test_detection_event_only_includes_active_window():

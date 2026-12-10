@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.config import load_config
 from nest_clear.film_mode import write_mode
 from nest_clear.flow.context import FlowContext, RequestTracker
@@ -240,6 +241,8 @@ def test_production_z_switch_and_legacy_selection(tmp_path, enabled, film_mode, 
     save(path, 1, {'type': 'constant', 'constant_xy': [.02, -.01], 'sheet': 'v3',
                    'z_type': 'plane', 'z_plane': {'a': .03, 'b': .01, 'c': -9.}, 'z_ref': .45, **ids})
     cfg = load_config('config/nest_clear.yaml')
+    if not film_mode:
+        cfg = legacy_picking_config(cfg)
     cfg = replace(cfg, record_directory=str(tmp_path), travel=((-100., 100.),) * 3,
                   tools=((1., 2., .5), (4., 5., -.4)),
                   pick_accuracy={**cfg.pick_accuracy, 'use_for_pick_z': enabled},

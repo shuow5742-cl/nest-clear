@@ -1,6 +1,7 @@
 """定位料盘菲林内框并生成正常挑毛所用的图像窗口。"""
 
 from dataclasses import dataclass, replace
+from importlib.resources import files
 from itertools import combinations
 from pathlib import Path
 
@@ -67,9 +68,10 @@ def _group_corners(group, dictionary):
     }
 
 
-def load_layout(path: Path) -> FilmLayout:
+def load_layout(path: Path | None = None) -> FilmLayout:
     """读取并校验图纸布局，预生成所有标记角点。"""
-    with path.open(encoding="utf-8") as file:
+    source = files(__package__).joinpath("film_frame_layout.yaml") if path is None else path
+    with source.open(encoding="utf-8") as file:
         data = yaml.safe_load(file)
     keys = {"source", "version", "dictionary", "cutout_uv_mm", "groups"}
     if not isinstance(data, dict) or data.keys() != keys:

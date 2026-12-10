@@ -81,7 +81,7 @@ supervisor:  # 父程序轮询和主程序活性监控
 vision:
   film_window:
     enabled: true  # 正常粗拍和精拍只识别菲林内框。
-    layout: film_frame_layout.yaml  # 菲林图纸布局路径，相对于当前配置文件目录。
+    layout: null  # null 用程序自带图纸；换图纸时填相对本配置目录的路径
     margin_mm: 1.0  # 识别范围从内框各边向内缩进的距离，单位 mm。
     min_markers: 8  # 本帧定位至少需要的内点标记数。
     max_residual_px: 1.5  # 本帧定位允许的去畸变后内点残差中位数，单位 px。

@@ -69,7 +69,6 @@ def test_v4_default_config_and_backward_compatibility(tmp_path):
     assert cfg.pick_accuracy['use_for_pick_z'] is True
     assert cfg.travel == ((45.0, 170.0), (-42.0, 221.0), (-13.0, 0.0))
 
-    (tmp_path / 'film_frame_layout.yaml').write_bytes(Path('config/film_frame_layout.yaml').read_bytes())
     source = Path('config/nest_clear.yaml').read_text(encoding='utf-8')
     for sheet in ('v2', 'v3', 'v4', 'v5', 'v6'):
         p = tmp_path / f'{sheet}.yaml'

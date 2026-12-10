@@ -51,7 +51,6 @@ def test_depth_exposure_config_and_persistence(tmp_path):
     from nest_clear.depthcal.exposure import load_depthcal_exposure, save_depthcal_exposure, validate_depthcal_exposure
 
     raw = yaml.safe_load(Path('config/nest_clear.yaml').read_text(encoding='utf-8'))
-    raw['vision']['film_window']['layout'] = str(Path('config/film_frame_layout.yaml').resolve())
     for bad_fields in (
         {'exposure_mode': 'invalid'},
         {'manual_exposure_us': 50.0},
@@ -75,7 +74,6 @@ def test_depth_exposure_config_and_persistence(tmp_path):
 
 def test_arrival_timeout_config_validation(tmp_path):
     raw = yaml.safe_load(Path('config/nest_clear.yaml').read_text(encoding='utf-8'))
-    raw['vision']['film_window']['layout'] = str(Path('config/film_frame_layout.yaml').resolve())
     for bad_timeout in (0, -0.5, float('nan'), float('inf'), True, '2.0'):
         bad = {**raw, 'depth_calibration': {**raw['depth_calibration'], 'arrival_timeout_s': bad_timeout}}
         p_bad = tmp_path / 'bad_timeout.yaml'
@@ -136,7 +134,6 @@ def test_160_releases_main_preview(rig):
 
 def test_depth_travel_config_validation_and_fallback(tmp_path, caplog):
     raw = yaml.safe_load(Path('config/nest_clear.yaml').read_text(encoding='utf-8'))
-    raw['vision']['film_window']['layout'] = str(Path('config/film_frame_layout.yaml').resolve())
 
     # 缺省时回退全局 travel 并在配置加载日志给出说明
     no_travel = {**raw, 'depth_calibration': {k: v for k, v in raw['depth_calibration'].items() if k != 'travel'}}

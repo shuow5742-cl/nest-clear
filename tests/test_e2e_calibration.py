@@ -9,6 +9,7 @@ import time
 import pytest
 
 from calibration_fixtures import seed_chain, with_chain, write_camera
+from flow_fixtures import legacy_picking_config
 from nest_clear.config import Scan, load_config
 from nest_clear.main import Application
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
@@ -34,7 +35,7 @@ def rig(tmp_path: Path):
         baseline = ToolTipBaseline(f"tool{tool}", P0, VIEWS, offsets[tool - 1])
         save_baseline(with_chain(baseline, tool), tmp_path / f"tool{tool}_baseline.yaml", tool=tool, source="test")
     with FakePLC() as plc:
-        config = load_config(ROOT / "config/nest_clear.yaml")
+        config = legacy_picking_config(load_config(ROOT / "config/nest_clear.yaml"))
         for detection in config.tool_calibration.detection.values(): detection['method'] = 'silhouette'
         tc = replace(config.tool_calibration, enabled=True, directory=str(tmp_path), cameras={"front": {"backend": "mock"}, "side": {"backend": "mock"}}, station_z_max_mm=100.0)
         config = replace(config, travel=((-500., 500.),)*3, tools=((1.0, 2.0, 3.0), (0.0, 0.0, 0.0)), plc=replace(config.plc, ip=plc.host, port=plc.port),

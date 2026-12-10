@@ -3,6 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
+from flow_fixtures import legacy_picking_config
 from nest_clear.config import load_config
 from nest_clear.guard import GuardError
 from nest_clear.pickaccuracy.session import Session
@@ -255,7 +256,7 @@ def test_production_compensation_hot_load(tmp_path):
     from nest_clear.flow.picking import WorkRequest
     from test_hair_integration import Board, Events
     from calibration_fixtures import seed_chain, seed_pick, write_camera
-    cfg=load_config('config/nest_clear.yaml')
+    cfg=legacy_picking_config(load_config('config/nest_clear.yaml'))
     cfg=replace(cfg,record_directory=str(tmp_path),tools=((1,2,0),(3,4,0)),travel=((-100,100),)*3,tool_calibration=replace(cfg.tool_calibration,directory=str(tmp_path)))
     camera = write_camera(tmp_path / 'camera.yaml')
     cfg = replace(cfg, vision=replace(cfg.vision, calibration=str(camera)))
@@ -565,7 +566,7 @@ def test_z_ref_following_after_tool_change(tmp_path):
             {'target': 'T03', 'x': 0.0, 'y': 10.0, 'z': -10.0, 'n': 1},
         ],
     })
-    cfg = load_config('config/nest_clear.yaml')
+    cfg = legacy_picking_config(load_config('config/nest_clear.yaml'))
     cfg = replace(cfg, record_directory=str(tmp_path), travel=((-100., 100.),) * 3,
                   tools=((1.0, 2.0, 0.5), (4.0, 5.0, -0.4)), pick_depth_z=-2.0,
                   tool_calibration=replace(cfg.tool_calibration, directory=str(tmp_path)))

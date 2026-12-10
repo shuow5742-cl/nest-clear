@@ -49,7 +49,6 @@ def test_station_travel_helper_and_config_defaults(tmp_path: Path) -> None:
     config_path = ROOT / "config/nest_clear.yaml"
     cfg = load_config(config_path, require_tools=False)
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    raw["vision"]["film_window"]["layout"] = str(config_path.with_name("film_frame_layout.yaml"))
     half = raw["tool_calibration"]["station_xy_half_mm"]
     z_max = raw["tool_calibration"].get("station_z_max_mm", 0.0)
     assert cfg.tool_calibration.station_xy_half_mm == half

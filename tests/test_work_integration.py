@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from flow_fixtures import legacy_picking_config
 from nest_clear.comm import Handshake, load_contract
 from nest_clear.config import load_config
 from nest_clear.flow.context import FlowContext, RequestTracker
@@ -17,9 +18,8 @@ from test_hair_integration import Board, Events, candidate
 
 def legacy_work_config():
     """使用固定扫描位的离线工作流测试配置。"""
-    config = load_config("config/nest_clear.yaml")
-    window = replace(config.vision.film_window, enabled=False)
-    return replace(config, vision=replace(config.vision, film_window=window), travel=((-100., 100.),) * 3)
+    config = legacy_picking_config(load_config("config/nest_clear.yaml"))
+    return replace(config, travel=((-100., 100.),) * 3)
 
 
 def test_work_adapter_both_tools_and_terminal(calibrated_default_chain):

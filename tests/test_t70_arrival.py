@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from autoweaver.motion_policy.world_board import WorldBoard
 from autoweaver.worker.clock import BTClock
+from flow_fixtures import legacy_picking_config
 from nest_clear.config import load_config
 from nest_clear.flow.batch import build_batch
 from nest_clear.flow.context import RequestTracker
@@ -109,7 +110,7 @@ def test_actual_pose_drives_pick_coordinates(tmp_path):
     from nest_clear.vision.fine import FineResult
     from nest_clear.vision.hair_integration import measure
     from test_hair_integration import Board, Events, candidate
-    config = load_config('config/nest_clear.yaml')
+    config = legacy_picking_config(load_config('config/nest_clear.yaml'))
     config = replace(config, record_directory=str(tmp_path), tools=((0., 0., 0.), (0., 0., 0.)),
                      travel=((-100., 100.),) * 3,
                      tool_calibration=replace(config.tool_calibration, directory=str(tmp_path)))
