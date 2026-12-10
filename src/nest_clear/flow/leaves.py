@@ -723,7 +723,8 @@ class CommitReply(Instant):
                 result = render_data["result"] if func == 3 else replace(render_data["result"], pick_uv=None, target_xyz=None)
                 overlay = render_fine(render_data["image"], render_data["observations"], result,
                                       render_data["pose"], render_data["calibration"], render_data["half_mm"],
-                                      info=info, coarse_uv=render_data["coarse_uv"], film_window=render_data.get("film_window"))
+                                      info=info, coarse_uv=render_data["coarse_uv"], film_window=render_data.get("film_window"),
+                                      foreign_display=render_data.get("foreign_display", False))
                 if self.ctx is not None:
                     tray = str(info.get("tray") or cycle.tray)
                     self.ctx.publisher.publish("main", overlay, title=f"盘{tray} 精定位", batch_id=tray)
