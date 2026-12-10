@@ -16,7 +16,9 @@ from nest_clear.record.images import record_image_error
 from nest_clear.tooltip.store import current_tools_offsets
 from nest_clear import calibration_chain, exposure_gate_mode
 from nest_clear.vision.fine import fine_camera_xy
-from nest_clear.vision.hair_integration import COLORS, draw_fine_view, render, render_film_locate, render_fine
+from nest_clear.vision.hair_integration import (
+    COLORS, boxes_intersect, draw_fine_view, render, render_film_locate, render_fine, select_coarse_boxes,
+)
 from .context import FlowContext
 from .leaves import CallWorker, CheckArrival, Instant, Predicate, RecordCapture
 from .modes import Mode
@@ -78,6 +80,23 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                   "candidates": candidates}
         if "film_window" in detection:
             fields["film_window"] = detection["film_window"]
+        if stage == "coarse" and "foreign" in detection:
+            foreign = detection["foreign"]
+            fields["foreign"] = {
+                "count": len(foreign),
+                "by_kind": dict(Counter(obj.kind for obj in foreign)),
+                "elapsed_ms": detection["foreign_elapsed_ms"],
+                "objects": [{"kind": obj.kind, "bbox_px": obj.bbox, "xyz": obj.xyz,
+                             "length_mm": obj.length_mm, "area_mm2": obj.area_mm2,
+                             "strength": obj.strength} for obj in foreign],
+                "eligible_not_foreign": [
+                    candidate["target_id"] for candidate in candidates
+                    if candidate["status"] == "eligible" and candidate["target_id"] is not None
+                    and not any(boxes_intersect(candidate["bbox_px"], obj.bbox) for obj in foreign)
+                ],
+            }
+            if "foreign_error" in detection:
+                fields["foreign"]["error"] = detection["foreign_error"]
         gate_event = detection.get("exposure_gate_event")
         if gate_event is not None:
             event, decisions = gate_event
@@ -553,6 +572,10 @@ class FinishCapture(Instant):
                     "shot": bb.read("capture_shot"), "task_id": bb.read("task_id"),
                     "eligible": reply.removable_count if stage == "coarse" else None,
                     "failed": None, "um_per_px": None}
+            foreign = detection.get("foreign") if stage == "coarse" and "foreign_error" not in detection else None
+            film_window = detection.get("film_window_outline")
+            exposure_gate_enabled = getattr(cycle, "exposure_gate", False)
+            coarse_boxes = None
             try:
                 capture_meta = bb.read("capture_meta") or {}
                 timestamp = capture_meta.get("pc_time_after")
@@ -584,10 +607,17 @@ class FinishCapture(Instant):
                         cv2.rectangle(overlay, (x1, y1), (x2, y2), (255, 255, 255) if highlight else color, 4 if highlight else 2)
                         cv2.putText(overlay, getattr(obs, "film_label", ""), (x1, max(15, y1-5)), cv2.FONT_HERSHEY_SIMPLEX, .8, color, 2)
                 elif stage == "coarse":
-                    overlay = render(bb.read("image"), detection["observations"], None,
+                    selected = None
+                    if foreign is not None:
+                        coarse_boxes = select_coarse_boxes(detection["observations"], foreign, cycle.in_pick_region,
+                                                           exposure_gate=exposure_gate_enabled)
+                        if cycle.targets:
+                            selected = cycle.targets[0]
+                    overlay = render(bb.read("image"), detection["observations"], selected,
                                      self.ctx.config.vision.ignore_regions_px, cycle.targets, info=info,
                                      pick_region=self.ctx.config.vision.pick_region_mm, pose=bb.read("actual"),
-                                     calibration=self.ctx.calibration, film_window=detection.get("film_window_outline"))
+                                     calibration=self.ctx.calibration, film_window=film_window,
+                                     coarse_boxes=coarse_boxes, exposure_gate=exposure_gate_enabled)
                 else:
                     import cv2
                     import numpy as np
@@ -599,18 +629,20 @@ class FinishCapture(Instant):
                     info.update(attempt_id=cycle.active_attempt["attempt_id"] if cycle.active_attempt else None,
                                 tool1=None, tool2=None, not_sent_reason=detection["fine_result"].status)
                     result = detection["fine_result"]
+                    foreign_display = film_window is not None and self.ctx.config.vision.foreign_detector.enabled
                     if run_directory is not None or pushing:
                         bb.write("fine_render_data", {"image": bb.read("image"), "observations": detection.get("observations", []),
                                  "result": result, "pose": bb.read("actual"), "calibration": self.ctx.calibration,
                                  "half_mm": self.ctx.config.vision.fine_box_half_mm, "info": info,
                                  "coarse_uv": coarse_uv, "capture_id": bb.read("capture_id"),
-                                 "film_window": detection.get("film_window_outline"),
+                                 "film_window": film_window, "foreign_display": foreign_display,
                                  "raw_path": bb.read("raw_path"), "scan": bb.read("next_index"),
                                  "preview": self.ctx.config.vision.preview_window}, self.name)
                     if archive and run_directory is None:
                         overlay = render_fine(bb.read("image"), detection.get("observations", []), result,
                                               bb.read("actual"), self.ctx.calibration, self.ctx.config.vision.fine_box_half_mm,
-                                              info=info, coarse_uv=coarse_uv, film_window=detection.get("film_window_outline"))
+                                              info=info, coarse_uv=coarse_uv, film_window=film_window,
+                                              foreign_display=foreign_display)
                 if pushing and (film or stage == "coarse"):
                     tray = str(info["tray"] or cycle.tray)
                     if stage == "coarse":
@@ -631,7 +663,9 @@ class FinishCapture(Instant):
                 record_image_error(self.ctx.events, f"{stage}叠加图 {bb.read('raw_path')}", exc, bb.read("task_id"))
                 if stage == "coarse" and archive:
                     try:
-                        fallback = render(bb.read("image"), [], info=info, film_window=detection.get("film_window_outline"))
+                        fallback = render(bb.read("image"), [], info=info,
+                                          film_window=film_window, coarse_boxes=coarse_boxes,
+                                          exposure_gate=exposure_gate_enabled)
                         archive.rendered(fallback, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),
                                          self.ctx.config.vision.preview_window,
                                          **({"capture_id": bb.read("capture_id")} if getattr(self.ctx.events, "run_directory", None) is not None else {}))

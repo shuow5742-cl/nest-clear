@@ -86,6 +86,24 @@ class FilmWindowConfig:
 
 
 @dataclass(frozen=True)
+class ForeignDetectorConfig:
+    """保存粗拍异物识别的物理尺寸和吸光判据。"""
+
+    enabled: bool = False
+    min_length_mm: float = 0.2
+    brown_strength_clean: float = 0.14
+    brown_strength_normal: float = 0.18
+    brown_strength_cluttered: float = 0.22
+    blue_strength: float = 0.18
+    min_darkness: float = 0.08
+    max_color_edge_ratio: float = 0.25
+    max_transmission_ratio: float = 0.75
+    black_strength: float = 0.9
+    black_max_clutter: float = 0.08
+    black_max_length_mm: float = 3.0
+
+
+@dataclass(frozen=True)
 class VisionConfig:
     """保存相机模式、标定文件和占位检测器参数。"""
 
@@ -113,6 +131,7 @@ class VisionConfig:
     pick_region_mm: tuple[tuple[float, float], tuple[float, float]] | None = None
     exposure_gate: ExposureGateConfig = field(default_factory=ExposureGateConfig)
     film_window: FilmWindowConfig = field(default_factory=FilmWindowConfig)
+    foreign_detector: ForeignDetectorConfig = field(default_factory=ForeignDetectorConfig)
 
 
 @dataclass(frozen=True)
@@ -624,6 +643,30 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     return parsed
 
 
+def _foreign_detector_config(value: Any) -> ForeignDetectorConfig:
+    """拒绝未知字段、非有限数值和无效门限。"""
+    path = "vision.foreign_detector"
+    if not isinstance(value, dict):
+        _fail(path, "应为映射")
+    if any(not isinstance(key, str) for key in value):
+        _fail(path, "字段名应为字符串")
+    defaults = ForeignDetectorConfig()
+    keys = [item.name for item in fields(defaults)]
+    data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
+    if type(data["enabled"]) is not bool:
+        _fail(f"{path}.enabled", "应为布尔值")
+    ratios = {"max_color_edge_ratio", "max_transmission_ratio", "black_max_clutter"}
+    for key in (key for key in keys if key != "enabled"):
+        data[key] = _number(data[key], f"{path}.{key}", positive=True)
+        if key in ratios and data[key] > 1:
+            _fail(f"{path}.{key}", "须不超过 1")
+    if not data["brown_strength_clean"] <= data["brown_strength_normal"] <= data["brown_strength_cluttered"]:
+        _fail(path, "棕色强度门限须按干净、一般、杂乱递增")
+    if data["black_max_length_mm"] <= data["min_length_mm"]:
+        _fail(f"{path}.black_max_length_mm", "须大于 min_length_mm")
+    return ForeignDetectorConfig(**data)
+
+
 def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig:
     """校验内框参数，启用时在配置加载阶段读取布局。"""
     path = "vision.film_window"
@@ -1098,10 +1141,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         vision_data = {"pick_region_mm": None, "scale_z_bin_mm": 0.1, "responsibility_zone": True, "ignore_regions_px": [], "hair_detector": {}, "detector": "hair", "allow_placeholder_calibration": False, "review_radius_mm": 0.3, "skip_radius_mm": 0.6, "max_picks_per_view": 30, "preview": {"window": False}, **vision_data}
         vision_data.setdefault("exposure_gate", {})
         vision_data.setdefault("film_window", {})
+        vision_data.setdefault("foreign_detector", {})
     v = _mapping(
         vision_data,
         "vision",
-        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window"],
+        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector"],
     )
     film_window = _film_window_config(v["film_window"], path)
     if film_window.enabled and v["detector"] == "hair":
@@ -1212,6 +1256,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         v["max_coarse_shots_per_view"], _number(v["scale_z_bin_mm"], "vision.scale_z_bin_mm", True), region,
         exposure_gate=_exposure_gate_config(v["exposure_gate"]),
         film_window=film_window,
+        foreign_detector=_foreign_detector_config(v["foreign_detector"]),
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))

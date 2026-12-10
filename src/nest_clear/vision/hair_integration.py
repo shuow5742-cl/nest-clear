@@ -1,4 +1,6 @@
 """将毛候选投影到工作平面、应用物理门并绘制操作画面。"""
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -9,6 +11,7 @@ import numpy as np
 from nest_clear.guard import GuardError
 from .detector import ModuleTarget, PixelTarget
 from .film_window import LocateFrame, WindowLocation
+from .foreign import ForeignObject
 from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
 
@@ -104,15 +107,63 @@ COARSE_LEGEND = (("PICK", COLORS["eligible"]), ("GATE", COLORS["rejected"]),
                  ("PENDING", COLORS["attempted"]), ("OTHER", COLORS["other_view"]), ("OUT", COLORS["out_of_range"]),
                  (LABELS["covered"], COLORS["covered"]))
 _COARSE_BASE_LEGEND = COARSE_LEGEND[:-1]
+BOX_COLORS = {"pick": COLORS["eligible"], "foreign": (0, 255, 255), "out": COLORS["out_of_range"],
+              "covered": COLORS["covered"], "hard": COLORS["hard"]}
+_BOX_PRIORITY = {"pick": 0, "covered": 1, "hard": 1, "out": 2, "foreign": 3}
+_CANDIDATE_BOXES = {"eligible": "pick", "out_of_range": "out", "covered": "covered", "hard": "hard",
+                    "failed": "foreign", "fine_failed": "foreign", "attempted": "foreign"}
+OverlayBox = tuple[tuple[float, float, float, float], str]
+
+
+def boxes_intersect(first: Sequence[float], second: Sequence[float]) -> bool:
+    """判断两个像素外接框是否相交，边界相接也算相交。"""
+    x1, y1, x2, y2 = first
+    left, top, right, bottom = second
+    return x1 <= right and left <= x2 and y1 <= bottom and top <= y2
+
+
+def select_coarse_boxes(observations: Sequence[Observation], foreign: Sequence[ForeignObject],
+                        in_pick_region: Callable[[tuple[float, float, float]], bool], *,
+                        exposure_gate: bool = False) -> list[OverlayBox]:
+    """按状态和可挑范围选框，重叠时优先保留可挑及优先级更高的框。"""
+    candidates = []
+    other_view = []
+    for obs in observations:
+        if obs.candidate is None:
+            continue
+        bbox = obs.candidate.bbox
+        if obs.status == "other_view":
+            other_view.append(bbox)
+        category = _CANDIDATE_BOXES.get(obs.status)
+        if category is not None and (exposure_gate or category not in ("covered", "hard")):
+            candidates.append((bbox, category))
+    for obj in foreign:
+        out = obj.xyz is not None and not in_pick_region(obj.xyz)
+        if out:
+            candidates.append((obj.bbox, "out"))
+        elif not any(boxes_intersect(obj.bbox, bbox) for bbox in other_view):
+            candidates.append((obj.bbox, "foreign"))
+    # 排序保持同级候选原有顺序，生产候选优先于同级颜色识别框。
+    candidates.sort(key=lambda item: _BOX_PRIORITY[item[1]])
+    boxes = []
+    for bbox, category in candidates:
+        if category == "pick" or not any(boxes_intersect(bbox, drawn) for drawn, _ in boxes):
+            boxes.append((bbox, category))
+    return boxes
+
+
+def _draw_window_line(image: np.ndarray, outline: np.ndarray, color: tuple[int, int, int],
+                      thickness: int) -> None:
+    if len(outline) >= 3:
+        points = np.rint(outline * 16).astype(np.int32)
+        cv2.polylines(image, [points], True, color, thickness, cv2.LINE_AA, shift=4)
 
 
 def draw_film_window(image: np.ndarray, window: WindowLocation) -> None:
     """以青色和黄色细线绘制菲林内框及缩边识别范围。"""
     thickness = max(1, round(image.shape[1] / 1920))
     for outline, color in ((window.inner, (255, 255, 0)), (window.inset, (0, 255, 255))):
-        if len(outline) >= 3:
-            points = np.rint(outline * 16).astype(np.int32)
-            cv2.polylines(image, [points], True, color, thickness, cv2.LINE_AA, shift=4)
+        _draw_window_line(image, outline, color, thickness)
 
 
 def render_film_locate(image: np.ndarray, frame: LocateFrame) -> np.ndarray:
@@ -127,10 +178,66 @@ def render_film_locate(image: np.ndarray, frame: LocateFrame) -> np.ndarray:
     return output
 
 
-def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None, ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *, info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None, pose=None, calibration=None, film_window: WindowLocation | None = None) -> np.ndarray:
+def _coarse_header(image: np.ndarray, info: dict | None, factor: float, counts: Counter | None = None) -> None:
+    info = info or {}
+    font, thickness = max(.45, .55 * factor), max(1, round(factor))
+
+    def display(key: str) -> str:
+        value = info.get(key)
+        return "--" if value is None or value == "" else str(value)
+
+    lines = [f"CAPTURE {display('capture_id')}", f"TIME {display('wall')}",
+             f"TRAY {display('tray')}  VIEW {display('view')}  SHOT {display('shot')}  TASK {display('task_id')}"]
+    if counts is None:
+        lines.append(f"ELIGIBLE {display('eligible')}  RED {display('failed')}  SCALE {display('um_per_px')} um/px")
+    else:
+        lines.append(f"PICK {counts['pick']}  FOREIGN {counts['foreign']}  OUT {counts['out']}")
+    width = min(image.shape[1], max(cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, font, thickness)[0][0]
+                                   for line in lines) + round(20*factor))
+    cv2.rectangle(image, (0, 0), (width, min(image.shape[0]-1, round(95*factor))), (32, 32, 32), -1)
+    for i, line in enumerate(lines, 1):
+        cv2.putText(image, line, (round(10*factor), round(22*i*factor)), cv2.FONT_HERSHEY_SIMPLEX,
+                    font, (255, 255, 255), thickness, cv2.LINE_AA)
+
+
+def _draw_coarse_boxes(image: np.ndarray, boxes: Sequence[OverlayBox], targets: Sequence[Observation],
+                       selected: Observation | None, factor: float) -> None:
+    thickness = max(1, round(factor))
+    for bbox, category in reversed(boxes):
+        x1, y1, x2, y2 = map(round, bbox)
+        pad = 10 if category == "foreign" else 0
+        cv2.rectangle(image, (x1 - pad, y1 - pad), (x2 + pad, y2 + pad), BOX_COLORS[category], thickness)
+    green = {bbox for bbox, category in boxes if category == "pick"}
+    for index, target in enumerate(targets, 1):
+        if target.candidate.bbox in green:
+            x, y = map(round, target.candidate.bbox[:2])
+            cv2.putText(image, str(index), (x, min(image.shape[0] - 1, y + round(20*factor))),
+                        cv2.FONT_HERSHEY_SIMPLEX, .6*factor, BOX_COLORS["pick"], thickness, cv2.LINE_AA)
+    if selected is not None and selected.candidate.bbox in green:
+        point = tuple(map(round, selected.candidate.pick_uv))
+        cv2.drawMarker(image, point, BOX_COLORS["pick"], cv2.MARKER_CROSS, max(7, round(18*factor)), thickness)
+        cv2.circle(image, point, max(3, round(6*factor)), BOX_COLORS["pick"], thickness)
+
+
+def render(image: np.ndarray, observations: list[Observation], selected: Observation | None = None,
+           ignore_regions: tuple[tuple[float, ...], ...] = (), targets: tuple[Observation, ...] = (), *,
+           info: dict | None = None, legend: bool = True, header: bool = True, pick_region=None,
+           pose=None, calibration=None, film_window: WindowLocation | None = None,
+           coarse_boxes: Sequence[OverlayBox] | None = None, exposure_gate: bool = False) -> np.ndarray:
     """按画面尺寸缩放标注，显示每个候选和本次选中目标的扎点。"""
     image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
     factor = max(0.5, image.shape[1] / 1280.0)
+    show_header = header and (info is not None or (image.shape[1] >= 200 and image.shape[0] >= 150))
+    if coarse_boxes is not None:
+        if film_window is not None:
+            _draw_window_line(image, film_window.inset, (255, 255, 0), max(1, round(image.shape[1] / 1920)))
+        if show_header:
+            _coarse_header(image, info, factor, Counter(category for _, category in coarse_boxes))
+        if legend:
+            categories = ("pick", "foreign", "out", "covered", "hard") if exposure_gate else ("pick", "foreign", "out")
+            _legend(image, tuple((category.upper(), BOX_COLORS[category]) for category in categories), factor)
+        _draw_coarse_boxes(image, coarse_boxes, targets, selected, factor)
+        return image
     font_scale = 0.38 * factor
     thickness = max(1, round(factor))
     line_width = max(1, round(2 * factor))
@@ -219,19 +326,8 @@ def render(image: np.ndarray, observations: list[Observation], selected: Observa
             _chinese(image, "精定位失败", (x1, y2 + 2), color, max(12, round(20*factor)))
         if observation is selected:
             cv2.circle(image, point, max(3, round(6 * factor)), (0, 0, 255), line_width)
-    if header and (info is not None or (image.shape[1] >= 200 and image.shape[0] >= 150)):
-        info = info or {}
-        font = max(.45, .55 * factor)
-        def display(key: str) -> str:
-            value = info.get(key)
-            return "--" if value is None or value == "" else str(value)
-        lines = [f"CAPTURE {display('capture_id')}", f"TIME {display('wall')}",
-                 f"TRAY {display('tray')}  VIEW {display('view')}  SHOT {display('shot')}  TASK {display('task_id')}",
-                 f"ELIGIBLE {display('eligible')}  RED {display('failed')}  SCALE {display('um_per_px')} um/px"]
-        width = min(image.shape[1], max(cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, font, thickness)[0][0] for line in lines) + round(20*factor))
-        cv2.rectangle(image, (0, 0), (width, min(image.shape[0]-1, round(95*factor))), (32, 32, 32), -1)
-        for i, text in enumerate(lines, 1):
-            cv2.putText(image, text, (round(10*factor), round((22*i)*factor)), cv2.FONT_HERSHEY_SIMPLEX, font, (255,255,255), thickness, cv2.LINE_AA)
+    if show_header:
+        _coarse_header(image, info, factor)
     if legend:
         if has_hard:
             legend_entries += ((LABELS["hard"], COLORS["hard"]),)
@@ -285,10 +381,15 @@ def draw_fine_view(image: np.ndarray, pose: tuple[float, float, float],
 def render_fine(image: np.ndarray, observations: list[Observation], result: object,
                 pose: tuple[float, float, float], calibration: Calibration, half_mm: float,
                 *, info: dict | None = None, coarse_uv: tuple[float, float] | None = None,
-                film_window: WindowLocation | None = None) -> np.ndarray:
+                film_window: WindowLocation | None = None, foreign_display: bool = False) -> np.ndarray:
     """投影工作面精定位框，标出选中轮廓与裁剪后的新扎点。"""
     selected = next((o for o in observations if o.candidate is result.candidate), None)
-    output = render(image, observations, selected, legend=False, header=False)
+    simplified = foreign_display and film_window is not None
+    if simplified:
+        visible = [o for o in observations if o is not selected and o.status not in ("rejected", "other_view")]
+        output = render(image, visible, legend=False, header=False)
+    else:
+        output = render(image, observations, selected, legend=False, header=False)
     draw_fine_view(output, pose, calibration, half_mm)
     if film_window is not None:
         draw_film_window(output, film_window)
@@ -321,4 +422,7 @@ def render_fine(image: np.ndarray, observations: list[Observation], result: obje
             _chinese(output, f"未下发：{reasons.get(reason, reason)}", (round(10*factor), round(80*factor)), (255,255,255), max(12,round(18*factor)))
     _legend(output, ((f"FINE VIEW {2*half_mm:g}x{2*half_mm:g}mm", FINE_VIEW_COLOR), ("PRINCIPAL", (255,255,255)),
                      ("COARSE PICK", (0,255,255)), ("SENT PICK", (255,255,0))), factor)
+    if simplified and result.candidate is not None:
+        x1, y1, x2, y2 = map(round, result.candidate.bbox)
+        cv2.rectangle(output, (x1, y1), (x2, y2), COLORS["eligible"], max(1, round(factor)))
     return output
