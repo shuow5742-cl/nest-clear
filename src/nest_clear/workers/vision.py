@@ -318,7 +318,7 @@ class VisionWorker(AsyncRequestWorker):
             message = f"第 {index} 张检出标记 {len(frame.markers)} 个，残差 {residual}"
             messages.append(f"{message}（{frame.reason}）" if frame.reason else message)
         pairs = "、".join(f"{a+1} 与 {b+1} 张：{diff:.2f} mm" for (a, b), diff in differences.items())
-        messages.append(f"帧间四角最大差值：{pairs or '无可比较帧对'}")
+        messages.append(f"帧间四角平面最大差值：{pairs or '无可比较帧对'}")
         if problem:
             messages.append(problem)
         reason = "标定框联合位姿解算失败" if problem else "可用且一致的定位帧不足"

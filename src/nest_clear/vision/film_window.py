@@ -180,8 +180,11 @@ class WindowShift(WindowError):
 
 
 def consistent_frames(frames, corners, tolerance_mm: float):
-    """两两比较四角，选最大的一组互相一致的可用帧。"""
-    usable = {index: frame.film_pose.corners_xyz(corners) for index, frame in enumerate(frames)
+    """两两比较四角的平面位置，选最大的一组互相一致的可用帧。
+
+    单帧只看到框的一端，外推到另一端时高度误差可达 3 mm，不能反映料盘移动，故不参与比较。
+    """
+    usable = {index: frame.film_pose.corners_xyz(corners)[:, :2] for index, frame in enumerate(frames)
               if frame.film_pose is not None}
     differences = {
         (a, b): float(np.linalg.norm(usable[a] - usable[b], axis=1).max())

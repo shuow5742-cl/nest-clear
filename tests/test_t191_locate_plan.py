@@ -446,3 +446,20 @@ def test_legacy_protocol_unchanged(config, film, repeat, enabled):
         return replies
 
     assert run(updated, make_cycle(config).locate_positions if enabled else ()) == run(old, ())
+
+
+def test_consistency_ignores_extrapolated_height():
+    """盘 0018：高度外推差 3 mm 不算料盘移动，平面移动超限仍拒绝。"""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from nest_clear.vision.film_window import FilmPose, consistent_frames
+
+    corners = [(0, 0), (100, 0), (100, 200), (0, 200)]
+
+    def frame(shift):
+        return SimpleNamespace(film_pose=FilmPose(np.eye(3), np.asarray(shift, float)), inlier_markers=10)
+
+    assert consistent_frames((frame((0, 0, 0)), frame((.5, 0, 3.4))), corners, 2.5)[0] == (0, 1)
+    assert len(consistent_frames((frame((0, 0, 0)), frame((3, 0, 0))), corners, 2.5)[0]) == 1
