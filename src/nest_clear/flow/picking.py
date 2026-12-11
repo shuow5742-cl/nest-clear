@@ -263,7 +263,8 @@ class WorkRequest(Instant):
                 film_mode=film_mode,
                 reason="回 9 后直接开新盘",
             )
-        self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=film_mode, tray=tray_id)
+        tool_check_disabled = film_mode or not getattr(config.vision, "tool_check_enabled", True)
+        self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=tool_check_disabled, tray=tray_id)
         self.ctx.events.emit("exposure_gate_tray", enabled=exposure_gate, tray=tray_id)
 
         calibration = self.ctx.calibration

@@ -161,6 +161,7 @@ class VisionConfig:
     exposure_gate: ExposureGateConfig = field(default_factory=ExposureGateConfig)
     film_window: FilmWindowConfig = field(default_factory=FilmWindowConfig)
     foreign_detector: ForeignDetectorConfig = field(default_factory=ForeignDetectorConfig)
+    tool_check_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -1189,10 +1190,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         vision_data.setdefault("exposure_gate", {})
         vision_data.setdefault("film_window", {})
         vision_data.setdefault("foreign_detector", {})
+        vision_data.setdefault("tool_check_enabled", True)
     v = _mapping(
         vision_data,
         "vision",
-        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector"],
+        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_enabled", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector"],
     )
     film_window = _film_window_config(v["film_window"], path)
     if film_window.enabled and v["detector"] == "hair":
@@ -1286,6 +1288,8 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     if accuracy['center_tol_mm'] > fine_half / 2:
         _fail('pick_accuracy.center_tol_mm', '不能超过精定位框半宽的一半')
     cap_ratio = _number(v["cap_ratio"], "vision.cap_ratio", True)
+    if type(v["tool_check_enabled"]) is not bool:
+        _fail("vision.tool_check_enabled", "须为布尔值")
     tool_ratio = _number(v["tool_check_ratio"], "vision.tool_check_ratio")
     if not 0 <= tool_ratio <= 1:
         _fail("vision.tool_check_ratio", "应在 0 到 1 之间")
@@ -1304,6 +1308,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         exposure_gate=_exposure_gate_config(v["exposure_gate"]),
         film_window=film_window,
         foreign_detector=_foreign_detector_config(v["foreign_detector"]),
+        tool_check_enabled=v["tool_check_enabled"],
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))

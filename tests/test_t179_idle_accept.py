@@ -530,7 +530,8 @@ def test_picking_reply_10_allows_tooltip_change_and_resume(tmp_path, monkeypatch
     h = _Harness(
         tmp_path, monkeypatch,
         vision_handler=vision_tc,
-        vision_overrides={"cap_ratio": 1.0, "tool_check_min_attempts": 1, "tool_check_ratio": 0.5},
+        vision_overrides={"cap_ratio": 1.0, "tool_check_enabled": True,
+                          "tool_check_min_attempts": 1, "tool_check_ratio": 0.5},
     )
     try:
         r = h.run_tray()

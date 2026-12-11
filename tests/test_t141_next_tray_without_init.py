@@ -381,7 +381,8 @@ def test_tool_change_rejects_func_1_and_done_rejects_non_1(tmp_path):
     h_tc = _Harness(
         tmp_path / "tool_change_case",
         vision_tool_change,
-        vision_overrides={"cap_ratio": 1.0, "tool_check_min_attempts": 1, "tool_check_ratio": 0.5},
+        vision_overrides={"cap_ratio": 1.0, "tool_check_enabled": True,
+                          "tool_check_min_attempts": 1, "tool_check_ratio": 0.5},
     )
     try:
         r_tc = h_tc.run_tray()
@@ -390,6 +391,8 @@ def test_tool_change_rejects_func_1_and_done_rejects_non_1(tmp_path):
         assert h_tc.bb.read("work_cycle") is None
         tc_cycle = h_tc.events.active_cycle
         assert tc_cycle.state == State.TOOL_CHANGE
+        film_event = next(e for e in h_tc.read_events() if e["event"] == "film_mode_tray")
+        assert film_event["tool_check_disabled"] is False
 
         for code in (20, 60):
             resp = h_tc.send(code, pose=h_tc.path[0])
@@ -464,6 +467,7 @@ def test_film_mode_next_tray_and_rereads_switch(tmp_path):
             (cycle2.tray, True),
             (cycle3.tray, False),
         ]
+        assert all(e["tool_check_disabled"] is True for e in film_events)
         gate_events = [e for e in events if e["event"] == "exposure_gate_tray"]
         assert [(e["tray"], e["enabled"]) for e in gate_events] == [
             (cycle1.tray, False), (cycle2.tray, False), (cycle3.tray, True),

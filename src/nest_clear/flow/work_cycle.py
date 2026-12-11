@@ -397,9 +397,11 @@ class WorkCycle:
                  "red_xyz": [o.target.xyz for o in observations if o.status in ("failed", "attempted")],
                  "match_radius_mm": self._params.skip_radius_mm}
         if reason is not None:
-            change = (not self.film_mode and self._attempts >= self._params.tool_check_min_attempts and
+            tool_check_disabled = bool(self.film_mode or not getattr(self._params, "tool_check_enabled", True))
+            change = (not tool_check_disabled and self._attempts >= self._params.tool_check_min_attempts and
                       self._red_count + count > self._params.tool_check_ratio * self._n0)
-            event.update(reason=reason, tool_change=change, tool_check_disabled=bool(self.film_mode), tool_check_total=self._red_count + count,
+            event.update(reason=reason, tool_change=change, tool_check_disabled=tool_check_disabled,
+                         tool_check_total=self._red_count + count,
                          tool_check_threshold=self._params.tool_check_ratio * self._n0,
                          tool_check_min_attempts=self._params.tool_check_min_attempts,
                          warning=exceeded)
@@ -454,10 +456,10 @@ class WorkCycle:
             self._state = State.WAIT_PICK
             event.update(tool1_xyz=tools[0], tool2_xyz=tools[1])
             return Reply(3, tool1_xyz=tools[0], tool2_xyz=tools[1], event=event)
-        self._final_check = self._attempts >= self._allowed
-        self._targets = []
-        self._state = State.WAIT_COARSE
-        return Reply(1, scan_xyz=self._views[self._view_index], event=event)
+        reply = self._advance_target(event, "next")
+        if self._state == State.WAIT_COARSE:
+            self._targets = []
+        return reply
 
     def on_picked(self) -> Reply:
         self._require(State.WAIT_PICK, 60)
@@ -466,6 +468,9 @@ class WorkCycle:
 
     def on_next(self) -> Reply:
         self._require(State.WAIT_NEXT, 1)
+        return self._advance_target({"type": "picked", "view_index": self._view_index}, "reason")
+
+    def _advance_target(self, event: dict, reason_field: str) -> Reply:
         if self._attempts >= self._allowed:
             self._final_check = True
             reason = "cap"
@@ -476,8 +481,9 @@ class WorkCycle:
                     continue
                 self._target_index = index
                 self._state = State.WAIT_FINE
-                return self._fine_reply({"type": "picked", "reason": "next_target", "view_index": self._view_index})
+                event[reason_field] = "next_target"
+                return self._fine_reply(event)
             reason = "list_exhausted"
         self._state = State.WAIT_COARSE
-        return Reply(1, scan_xyz=self._views[self._view_index],
-                     event={"type": "picked", "reason": reason, "view_index": self._view_index})
+        event[reason_field] = reason
+        return Reply(1, scan_xyz=self._views[self._view_index], event=event)

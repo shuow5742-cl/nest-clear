@@ -139,6 +139,7 @@ vision:
   max_fine_targets: 10  # 每轮粗拍选出的精定位目标数
   fine_box_half_mm: 4.0  # 精定位框半宽，mm
   cap_ratio: 1.2  # 首次可去数量对应的尝试次数比例
+  tool_check_enabled: false  # 12-10 用户定：挑取率低，暂时不因失败过半让 PLC 换工具（不回 10），先跑完整盘；恢复改为 true
   tool_check_min_attempts: 3  # 换工具判定所需最少尝试次数
   tool_check_ratio: 0.5  # 剩余目标与首次可去数量的比例阈值
   max_coarse_shots_per_view: 30  # 单视野粗拍防循环上限

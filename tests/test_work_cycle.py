@@ -35,18 +35,22 @@ def test_multiview_and_failures():
     c = cycle(views=((0., 0., 5.), (100., 0., 5.)), tool_check_min_attempts=99, cap_ratio=3)
     assert c.expect(1) == "start"
     assert c.start().scan_xyz == (0., 0., 5.)
-    r = c.on_coarse((3., 2., 5.), [obs(1), obs(2, 2)])
-    assert (r.removable_count, r.scan_xyz) == (2, (5., 9., 5.))
+    r = c.on_coarse((3., 2., 5.), [obs(1), obs(2, 2), obs(10), obs(20)])
+    assert (r.removable_count, r.scan_xyz) == (4, (5., 9., 5.))
     r = fine(c, 2.05)
     assert (r.func_code, r.tool1_xyz, r.tool2_xyz) == (3, (3.05, 0, 1), (4.05, 0, 2))
     assert (c.on_picked(), c.on_next())[1].scan_xyz == (4., 9., 5.)
-    for i, failure in enumerate(("fine_empty", "fine_point_outside", "fine_rejected")):
+    for x, failure, next_scan, transition in (
+        (1., "fine_empty", (13., 9., 5.), "next_target"),
+        (10., "fine_point_outside", (23., 9., 5.), "next_target"),
+        (20., "fine_rejected", (0., 0., 5.), "list_exhausted"),
+    ):
         r = c.on_fine((0, 0, 5), FineResult(failure))
-        assert r.scan_xyz == (0., 0., 5.)
-        assert c.is_attempted((1. if i == 0 else 10. * i, 0, 0))
-        previous = obs(1)
-        r = c.on_coarse((0, 0, 5), [previous, obs(10 * (i + 1))] if i < 2 else [previous])
-        assert previous.status == "fine_failed" and r.removable_count == (1 if i < 2 else 0)
+        assert (r.scan_xyz, r.event["next"]) == (next_scan, transition)
+        assert c.is_attempted((x, 0, 0))
+    previous = obs(1)
+    r = c.on_coarse((0, 0, 5), [previous])
+    assert previous.status == "fine_failed" and r.removable_count == 0
     assert r.scan_xyz == (100., 0., 5.) and c.view_index == 1
     assert c.on_coarse((100, 0, 5), []).func_code == 9
     assert [a.reason for a in c.attempted] == ["ok", "fine_empty", "fine_point_outside", "fine_rejected"]
@@ -92,7 +96,7 @@ def test_tool_check(min_attempts, red, expected):
 
 
 @pytest.mark.parametrize("film_mode, expected", [(False, 10), (True, 9)])
-def test_tool_check_disabled_only_in_film_mode(film_mode, expected):
+def test_film_mode_disables_tool_check(film_mode, expected):
     c = cycle(tool_check_min_attempts=1, cap_ratio=1)
     c.film_mode = film_mode
     c.start(); c.on_coarse((0, 0, 5), [obs(1)])
