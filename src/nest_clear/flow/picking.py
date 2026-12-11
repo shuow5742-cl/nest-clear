@@ -92,6 +92,8 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                   "candidates": candidates}
         if "film_window" in detection:
             fields["film_window"] = detection["film_window"]
+        if "fine_roi" in detection:
+            fields["fine_roi"] = detection["fine_roi"]
         if "foreign" in detection:
             foreign = detection["foreign"]
             summary = fields["foreign"] = {"count": len(foreign), "elapsed_ms": detection["foreign_elapsed_ms"]}
