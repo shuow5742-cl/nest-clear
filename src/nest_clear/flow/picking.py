@@ -1,8 +1,10 @@
 """将工作模式请求接入纯状态机及异步视觉处理。"""
 import logging
 from collections import Counter
+from contextlib import contextmanager
 import math
 from datetime import datetime
+from pathlib import Path
 import time
 from typing import Any
 
@@ -28,6 +30,15 @@ from .work_cycle import ProtocolViolation, State, WorkCycle
 logger = logging.getLogger("nest_clear.flow.picking")
 
 FILM_COLOR_OVERRIDES = {"rejected": COLORS["fine_failed"]}
+
+
+def _file_signature(path: Path) -> tuple[int, int, int] | None:
+    """返回文件的修改时间、大小和 inode，缺失时返回 None。"""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
 
 def calculate_pick_coords(target, offsets, pick_depth_z, travel, *, task_id=None, tool=None, compensation=None):
@@ -202,7 +213,6 @@ class WorkRequest(Instant):
         previous_tray_id: str | None = None,
     ) -> WorkCycle:
         """按新盘规则完整初始化 WorkCycle、菲林模式、补偿与下针 Z 检查。"""
-        from pathlib import Path
         from nest_clear.film_mode import end_tray, start_tray
         from nest_clear.pickaccuracy.store import evaluate, read, resolve_pick_z
 
@@ -321,6 +331,28 @@ class WorkRequest(Instant):
             self.ctx.events.emit('pick_compensation_used', task_id=bb.read('task_id'), target_xy=target[:2], compensation=used, z_sources=z_sources)
             return result_tuple
 
+        cached_inputs = None
+
+        @contextmanager
+        def reachability_inputs(cfg):
+            """按两份文件的签名复用本盘只读数据，读取和判断成功后才保留缓存。"""
+            nonlocal cached_inputs
+            previous, cached_inputs = cached_inputs, None
+            tools_path = Path(cfg.tool_calibration.directory) / 'tools.yaml'
+            try:
+                # 先取签名，读取期间的原子替换会在下次判断时触发重读。
+                key = (tools_path, _file_signature(comp_path), _file_signature(tools_path))
+            except OSError:
+                # 无法确认签名时直接读取，沿用原读取函数的异常处理。
+                key = None
+            if previous is not None and previous[0] == key:
+                inputs = previous[1]
+            else:
+                inputs = read(comp_path), current_tools_offsets(cfg)
+            yield inputs
+            if key is not None:
+                cached_inputs = key, inputs
+
         def reachable(target: tuple[float, float, float]) -> bool:
             # 与实际下发使用同一标定、XY 补偿与下针 Z（含 Z_ref 跟随），但不写事件或 film_pending。
             cfg = self.ctx.config
@@ -335,15 +367,14 @@ class WorkRequest(Instant):
 
             if not inside(camera):
                 return False
-            data = read(comp_path)
-            offsets = current_tools_offsets(cfg)
-            for tool, offset in enumerate(offsets, 1):
-                entry = data.get(f'tool{tool}')
-                z = resolve_pick_z(z_entry(entry, tool), target[:2], offset[2])
-                delta = evaluate(entry, target[:2])
-                if not inside((target[0] + offset[0] + delta[0],
-                               target[1] + offset[1] + delta[1], z)):
-                    return False
+            with reachability_inputs(cfg) as (data, offsets):
+                for tool, offset in enumerate(offsets, 1):
+                    entry = data.get(f'tool{tool}')
+                    z = resolve_pick_z(z_entry(entry, tool), target[:2], offset[2])
+                    delta = evaluate(entry, target[:2])
+                    if not inside((target[0] + offset[0] + delta[0],
+                                   target[1] + offset[1] + delta[1], z)):
+                        return False
             return True
 
         def record(event: str, **fields: Any) -> None:
