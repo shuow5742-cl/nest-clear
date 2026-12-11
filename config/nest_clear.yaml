@@ -115,6 +115,8 @@ vision:
       fine_min_red: 0.12
       fine_min_aspect: 4.5
       fine_max_thickness_mm: 0.40
+      fine_relaxed_brown_seed: 0.05  # 精拍首轮未复认时，棕色连通域的起始吸光差。
+      fine_relaxed_brown_strength: 0.11  # 同一轮的棕色吸光差下限，红吸收和形状门槛照常检查。
   film_window:
     enabled: true  # 正常粗拍和精拍只识别菲林内框。
     layout: null  # null 用程序自带图纸；换图纸时填相对本配置目录的路径

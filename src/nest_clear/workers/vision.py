@@ -20,11 +20,11 @@ from nest_clear.vision.film_window import (
     FilmPose, FilmWindow, WindowError, WindowLocation, WindowShift, candidate_in_window, consistent_frames,
     crop_window, fit_tray_pose, restore_candidate,
 )
-from nest_clear.vision.foreign import INSET_EROSION_PX, ForeignObject, detect_foreign, foreign_pick_reason
+from nest_clear.vision.foreign import BBox, INSET_EROSION_PX, ForeignObject, detect_foreign, foreign_pick_reason
 from nest_clear.vision.geometry import Calibration, pixel_to_module, scale_um_per_px
 from nest_clear.guard import GuardError
 from nest_clear.vision.hair.scaling import INVENTORY
-from nest_clear.vision.fine import FineResult, select_fine_target
+from nest_clear.vision.fine import FineResult, fine_roi_box, select_fine_target
 from nest_clear.vision.hair import HairCandidate, HairDetectConfig, detect_candidates, effective_pixel_values, scaled
 from nest_clear.vision.hair_integration import Observation, boxes_intersect, gate_reason_text, measure
 from nest_clear.vision.hair.steps import CoreMask
@@ -115,6 +115,14 @@ def _foreign_candidate(obj: ForeignObject, um_per_px: float) -> HairCandidate | 
     return HairCandidate(pick, None, obj.contour, bbox, (x + width / 2, y + height / 2),
                          obj.core_length_mm / mm_per_px, round(obj.core_area_mm2 / mm_per_px**2),
                          None, None, None, "foreign", mask)
+
+
+def _center_in_roi(candidate: HairCandidate, roi: BBox, mask: np.ndarray | None) -> bool:
+    """检查整图候选中心是否落在精拍框与内框掩膜的交集。"""
+    x1, y1, x2, y2 = roi
+    left, top, right, bottom = candidate.bbox
+    u, v = (left + right) / 2, (top + bottom) / 2
+    return x1 <= u < x2 and y1 <= v < y2 and (mask is None or bool(mask[int(v), int(u)]))
 
 
 def _legacy_outline(candidate: HairCandidate) -> tuple[CoreMask, int]:
@@ -235,22 +243,27 @@ class VisionWorker(AsyncRequestWorker):
             location, crop, window_event = self._prepare_film_window(payload["image"], pose, payload["cycle"])
         if isinstance(self.detector, HairDetector) and self.detector.calibration is not None:
             self.detector.config = self.detector.for_z(pose[2])
+        image = payload["image"]
         result = {}
         foreign_scale = None
         foreign_config = self.config.foreign_detector if self.config is not None else None
+        target = getattr(cycle, "current_target", lambda: None)() if stage == "fine" else None
+        xyz = getattr(getattr(target, "target", None), "xyz", None)
+        roi = None
+        if stage == "fine" and isinstance(self.detector, HairDetector):
+            if xyz is not None:
+                roi = fine_roi_box(xyz, image.shape, pose, self.calibration, self._frame_scale(pose))
+            # 原图半开框；为空时沿用原检测范围。
+            result["fine_roi"] = {"bbox_px": roi, "relaxed": False}
+        near = None
+        if (xyz is not None and foreign_config is not None
+                and getattr(getattr(target, "candidate", None), "source", None) == "foreign"):
+            near = (xyz, foreign_config.pick.fine_radius_mm)
         if location is not None and foreign_config is not None and foreign_config.enabled and (
                 stage == "coarse" or (stage == "fine" and foreign_config.pick.enabled)):
             foreign_scale = self._frame_scale(pose)
-            self._add_foreign(result, payload["image"], location, pose, foreign_scale)
-        if crop is None:
-            pixels = self.detector.detect(payload["image"])
-        elif crop.image is None:
-            pixels = []
-        else:
-            pixels = [
-                original for candidate in self.detector.detect(crop.image)
-                if candidate_in_window(original := restore_candidate(candidate, crop.offset), location)
-            ]
+            self._add_foreign(result, image, location, pose, foreign_scale, roi=roi)
+        pixels = self._detect_pixels(image, crop, location, roi)
         if self.config is None:
             targets = [ModuleTarget(p, pixel_to_module(p.u, p.v, pose, self.calibration)) for p in pixels]
             return postprocess(targets, self.radius, self.maximum)
@@ -279,21 +292,21 @@ class VisionWorker(AsyncRequestWorker):
                 if observation.status == "eligible" and not owns_target(observation.target.xyz[:2], center[:2], centers):
                     observation.status = "other_view"
 
-        near = None
-        if stage == "fine":
-            target = getattr(cycle, "current_target", lambda: None)()
-            if getattr(getattr(target, "candidate", None), "source", None) == "foreign":
-                near = (target.target.xyz, foreign_config.pick.fine_radius_mm)
+        def color_observations(objects, *, fine: bool):
+            """投影通过屏蔽区和内框检查的颜色法毛芯。"""
+            return [
+                measure(candidate, pose, self.calibration, self.config.hair_detector,
+                        foreign_reason=foreign_pick_reason(obj, foreign_config.pick, self.config.hair_detector,
+                                                          fine=fine))
+                for obj in objects
+                if (candidate := _foreign_candidate(obj, foreign_scale)) is not None
+                and not ignored(candidate) and (stage == "fine" or candidate_in_window(candidate, location))
+                and (roi is None or _center_in_roi(candidate, roi, crop.mask if crop is not None else None))
+            ]
+
         if result.get("foreign") and foreign_config.pick.enabled:
             try:
-                colored = [
-                    measure(candidate, pose, self.calibration, self.config.hair_detector,
-                            foreign_reason=foreign_pick_reason(obj, foreign_config.pick, self.config.hair_detector,
-                                                               fine=near is not None))
-                    for obj in result["foreign"]
-                    if (candidate := _foreign_candidate(obj, foreign_scale)) is not None
-                    and not ignored(candidate) and (stage == "fine" or candidate_in_window(candidate, location))
-                ]
+                colored = color_observations(result["foreign"], fine=near is not None)
                 legacy = _reject_brown_debris(observations, result["foreign"])
                 observations = _merge_foreign(legacy, colored) if near is None else legacy + colored
             except Exception as exc:
@@ -311,14 +324,9 @@ class VisionWorker(AsyncRequestWorker):
                 image = crop.masked_image(payload["image"]) if crop is not None else payload["image"]
                 gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                 result["exposure_gate_event"] = exposure_gate.apply(observations, gray, scale, gate_config, enabled=True)
-            elif self._shadow is not None:
-                scale = self._frame_scale(pose)
-                image = crop.masked_image(payload["image"]) if crop is not None and observations else payload["image"]
-                self._shadow.submit(observations, image, scale, gate_config, frame={
-                    "capture_id": payload.get("capture_id"), "task_id": payload.get("task_id"),
-                    "kind": stage, "view": getattr(cycle, "view_index", 0) + 1,
-                })
-            if stage == "fine":
+
+            def choose_fine(observations, near):
+                """用本轮候选复核扎点，并保留物理门和已尝试的拒绝原因。"""
                 by_candidate = {id(o.candidate): o for o in observations}
                 covered_in_box = False
                 hard_in_box = False
@@ -368,7 +376,45 @@ class VisionWorker(AsyncRequestWorker):
                 ):
                     fine = FineResult("fine_rejected", fine.candidate, box_candidate_count=fine.box_candidate_count,
                                       reason="精定位扎点位于菲林内框识别范围外")
+                return fine
+
+            if stage == "fine":
+                fine = choose_fine(observations, near)
+                if (roi is not None and fine.status != "ok"
+                        and foreign_scale is not None and "foreign_error" not in result):
+                    result["fine_roi"]["relaxed"] = True
+                    retry = {}
+                    self._add_foreign(retry, payload["image"], location, pose, foreign_scale,
+                                      roi=roi, relaxed=True)
+                    result["foreign_elapsed_ms"] += retry["foreign_elapsed_ms"]
+                    if "foreign_error" in retry:
+                        result["foreign_error"] = retry["foreign_error"]
+                    else:
+                        new_objects = tuple(obj for obj in retry["foreign"] if obj not in result["foreign"])
+                        try:
+                            extra = color_observations(new_objects, fine=True)
+                        except Exception as exc:
+                            self._foreign_failure(retry, exc)
+                            result["foreign_error"] = retry["foreign_error"]
+                        else:
+                            if enabled:
+                                _, decisions = exposure_gate.apply(extra, gray, scale, gate_config, enabled=True)
+                                result["exposure_gate_event"][1].extend(decisions)
+                            result["foreign"] += new_objects
+                            observations.extend(extra)
+                            if extra:
+                                retry_near = (xyz, foreign_config.pick.fine_radius_mm)
+                                retried = choose_fine(observations, retry_near)
+                                if near is not None or retried.status == "ok":
+                                    fine = retried
                 result["fine_result"] = fine
+            if not enabled and self._shadow is not None:
+                scale = self._frame_scale(pose)
+                image = crop.masked_image(payload["image"]) if crop is not None and observations else payload["image"]
+                self._shadow.submit(observations, image, scale, gate_config, frame={
+                    "capture_id": payload.get("capture_id"), "task_id": payload.get("task_id"),
+                    "kind": stage, "view": getattr(cycle, "view_index", 0) + 1,
+                })
             result["elapsed_ms"] = (time.perf_counter() - start) * 1000
             result["um_per_px"] = scale if scale is not None else foreign_scale
             if result["um_per_px"] is None:
@@ -394,8 +440,38 @@ class VisionWorker(AsyncRequestWorker):
             "elapsed_ms": (time.perf_counter() - start) * 1000,
         }
 
+    def _detect_pixels(self, image, crop, location, roi: BBox | None):
+        """在原检测范围内裁出带分析边距的精拍图，并恢复候选坐标。"""
+        if crop is not None and crop.image is None:
+            return []
+        patch, (left, top) = (image, (0, 0)) if crop is None else (crop.image, crop.offset)
+        if roi is None and crop is None:
+            return self.detector.detect(patch)
+        if roi is not None:
+            x1, y1, x2, y2 = roi
+            if x1 >= x2 or y1 >= y2 or (crop is not None and not crop.mask[y1:y2, x1:x2].any()):
+                return []
+            # 保留暗线追踪、桥接、局部背景所需的框外像素。
+            cfg = self.detector.config
+            pad = math.ceil(max(cfg.trace_max_steps * cfg.trace_step, cfg.bridge_max_hop,
+                                4 * cfg.line_blur_sigma, cfg.line_ext_px))
+            stride = math.lcm(4, cfg.fiber_ds)
+            x = max(0, (x1 - left - pad) // stride * stride)
+            y = max(0, (y1 - top - pad) // stride * stride)
+            patch = patch[y:y2 - top + pad, x:x2 - left + pad]
+            left, top = left + x, top + y
+        pixels = []
+        for candidate in self.detector.detect(patch):
+            original = restore_candidate(candidate, (left, top))
+            if roi is not None and not _center_in_roi(original, roi, crop.mask if crop is not None else None):
+                continue
+            if location is None or candidate_in_window(original, location):
+                pixels.append(original)
+        return pixels
+
     def _add_foreign(self, result: dict[str, Any], image: np.ndarray, location: WindowLocation,
-                     pose: tuple[float, float, float], um_per_px: float) -> None:
+                     pose: tuple[float, float, float], um_per_px: float, *,
+                     roi: BBox | None = None, relaxed: bool = False) -> None:
         """独立识别原图中的异物，并把整图框中心投影到工作平面。"""
         start = time.perf_counter()
         try:
@@ -405,7 +481,8 @@ class VisionWorker(AsyncRequestWorker):
                 cv2.fillPoly(mask, [polygon], 1)
                 mask = cv2.erode(mask, np.ones((INSET_EROSION_PX, INSET_EROSION_PX), np.uint8))
             projected = []
-            for obj in detect_foreign(image, mask, um_per_px, self.config.foreign_detector):
+            options = {} if roi is None else {"roi": roi, "relaxed": relaxed}
+            for obj in detect_foreign(image, mask, um_per_px, self.config.foreign_detector, **options):
                 x1, y1, x2, y2 = obj.bbox
                 xyz = pixel_to_module((x1 + x2) / 2, (y1 + y2) / 2, pose, self.calibration)
                 projected.append(replace(obj, xyz=xyz))
