@@ -11,6 +11,28 @@ from .foreign import contrast_pick_point
 from .hair import HairCandidate, HairDetectConfig
 from .hair.core import _hair_pick_point
 
+FINE_ROI_HALF_MM = 6.0
+
+
+def fine_roi_box(xyz: tuple[float, float, float] | None, image_shape: tuple[int, ...],
+                 pose: tuple[float, float, float], calibration: Calibration,
+                 um_per_px: float) -> tuple[int, int, int, int] | None:
+    """将粗拍目标投到本帧，并用本帧尺度取半宽 6 mm 的正方形像素框。"""
+    if xyz is None:
+        return None
+    camera = (np.asarray(xyz) - np.asarray(pose) - calibration.translation) @ calibration.rotation
+    if not np.isfinite(camera).all() or camera[2] <= 0:
+        return None
+    uv, _ = cv2.projectPoints(camera.reshape(1, 3), np.zeros(3), np.zeros(3),
+                             calibration.K, calibration.distortion)
+    u, v = uv.ravel()
+    if not np.isfinite(uv).all():
+        return None
+    half = FINE_ROI_HALF_MM * 1000 / um_per_px
+    height, width = image_shape[:2]
+    return (min(width, max(0, math.ceil(u - half))), min(height, max(0, math.ceil(v - half))),
+            min(width, max(0, math.floor(u + half) + 1)), min(height, max(0, math.floor(v + half) + 1)))
+
 
 @dataclass(frozen=True)
 class FineResult:
@@ -40,7 +62,7 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        core_area: Callable[[HairCandidate], float] | None = None,
                        near: tuple[tuple[float, float, float], float] | None = None,
                        foreign_attempted: Callable[[tuple[float, float, float]], bool] | None = None) -> FineResult:
-    """按工作面方框裁剪候选，按面积或离粗拍扎点的距离排序。"""
+    """按工作面方框裁剪候选，复认时优先选择毛芯最贴近粗拍扎点的候选。"""
     if not math.isfinite(box_half_mm) or box_half_mm < 0:
         raise ValueError("box_half_mm must be finite and nonnegative")
     center = pixel_to_module(calibration.K[0, 2], calibration.K[1, 2], pose, calibration)
@@ -52,11 +74,6 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
     for c in candidates:
         if len(c.polygon) < 3:
             continue
-        original = None
-        if near is not None:
-            original = pixel_to_module(*c.pick_uv, pose, calibration)
-            if math.dist(original[:2], near[0][:2]) > near[1]:
-                continue
         polygon = np.asarray(c.polygon, dtype=np.int32)
         if c.core_mask is None:
             x, y, width, height = cv2.boundingRect(polygon)
@@ -75,7 +92,7 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         if film_mask is not None:
             mask = cv2.bitwise_and(mask, film_mask[y0:y1, x0:x1])
         ys, xs = np.nonzero(mask)
-        if film_mask is not None and not len(xs):
+        if not len(xs):
             continue
         # 批量去畸变和求交，与 pixel_to_module 使用相同的射线公式。
         uv = np.column_stack((xs + x0, ys + y0)).astype(np.float64).reshape(-1, 1, 2)
@@ -90,9 +107,13 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                 denom = rays @ calibration.plane_normal
                 distance = (calibration.plane_normal @ (calibration.plane_point - origin)) / denom
             xy = origin[:2] + distance[:, None] * rays[:, :2]
-        inside = (np.isfinite(xy).all(axis=1) & (distance > 0) &
-                  (np.abs(denom) >= 1e-12) &
-                  (np.abs(xy[:, 0] - center[0]) <= box_half_mm) &
+        valid = np.isfinite(xy).all(axis=1) & (distance > 0) & (np.abs(denom) >= 1e-12)
+        if near is not None:
+            offset = xy[valid] - near[0][:2]
+            nearest_sq = np.min(np.einsum("ij,ij->i", offset, offset), initial=np.inf)
+            if nearest_sq > near[1] ** 2:
+                continue
+        inside = (valid & (np.abs(xy[:, 0] - center[0]) <= box_half_mm) &
                   (np.abs(xy[:, 1] - center[1]) <= box_half_mm))
         if not inside.any():
             continue
@@ -123,17 +144,14 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         if c.core_mask is not None and uv_pick != c.pick_uv and foreign_attempted is not None and foreign_attempted(xyz):
             continue
         if near is not None:
-            distance_to_coarse = math.dist(xyz[:2], near[0][:2])
-            if distance_to_coarse > near[1]:
-                continue
-            rank = -distance_to_coarse
+            rank = (-nearest_sq, -math.dist(xyz[:2], near[0][:2]))
         elif c.core_mask is not None and core_area is not None:
             rank = core_area(c)
         else:
             points = [pixel_to_module(*p, pose, calibration) for p in c.polygon]
             rank = abs(sum(a[0] * b[1] - b[0] * a[1]
                            for a, b in zip(points, points[1:] + points[:1]))) / 2
-        original = original if original is not None else pixel_to_module(*c.pick_uv, pose, calibration)
+        original = pixel_to_module(*c.pick_uv, pose, calibration)
         result = FineResult("ok", c, uv_pick, xyz, math.dist(xyz[:2], original[:2]), pixel_to_module(*c.identity_uv, pose, calibration))
         if best is None or rank > best[0]:
             best = (rank, result)

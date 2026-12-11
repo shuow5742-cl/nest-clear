@@ -283,7 +283,7 @@ def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, setup, vi
     assert chosen.pick_uv[0] >= edge
 
 
-def test_large_hair_has_coarse_fallback_without_changing_slim_reference(scene, setup):
+def test_large_hair_has_size_fallback_without_changing_slim_reference(scene, setup):
     _paint_hair(scene, thickness=17)
     capture, cycle, _, _ = setup()
     coarse = capture("coarse")
@@ -291,7 +291,7 @@ def test_large_hair_has_coarse_fallback_without_changing_slim_reference(scene, s
     assert not obj.is_hair and obj.thickness_mm > 0.40
     assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
     fine = capture("fine")["fine_result"]
-    assert fine.status == "fine_rejected" and "毛芯过厚" in fine.reason
+    assert fine.status == "ok" and fine.pick_uv == obj.pick_uv
 
 
 def test_foreign_dedup_by_area_and_cross_view_ownership(scene, setup):

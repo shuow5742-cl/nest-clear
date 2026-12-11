@@ -105,6 +105,8 @@ class ForeignPickConfig:
     fine_min_red: float = 0.12
     fine_min_aspect: float = 4.5
     fine_max_thickness_mm: float = 0.40
+    fine_relaxed_brown_seed: float = 0.05
+    fine_relaxed_brown_strength: float = 0.11
 
 
 @dataclass(frozen=True)
