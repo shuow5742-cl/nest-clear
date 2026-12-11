@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from nest_clear.guard import GuardError
 from nest_clear.plan.window_views import in_polygon
+from nest_clear.vision.hair_integration import observation_rank
 
 XYZ = tuple[float, float, float]
 
@@ -371,7 +372,7 @@ class WorkCycle:
         for obs in observations:
             obs.capture_id = capture_id
             foreign = self._is_foreign(obs)
-            if foreign and obs.status == "rejected":
+            if (foreign or getattr(obs, "rank_value", None) is not None) and obs.status == "rejected":
                 continue
             if obs.status in ("eligible", "rejected", "failed", "attempted") and self._observation_attempted(obs):
                 attempts = [a for a in self.attempts_ledger if a["target_id"] == getattr(obs, "target_id", None)]
@@ -387,7 +388,7 @@ class WorkCycle:
         self._red_count = guard_red_count + sum(o.status in ("failed", "attempted") for o in observations
                                                 if not self._observation_attempted(o))
         eligible = sorted((o for o in observations if o.status == "eligible" and o.reason is None),
-                          key=lambda o: o.area, reverse=True)
+                          key=observation_rank, reverse=True)
         count = len(eligible)
         if self._n0 is None:
             self._n0 = count
@@ -483,7 +484,9 @@ class WorkCycle:
         else:
             for index in range(self._target_index + 1, len(self._targets)):
                 target = self._targets[index]
-                if self._is_foreign(target) and self._observation_attempted(target):
+                if (self._is_foreign(target) or getattr(target, "rank_value", None) is not None) and (
+                    self._observation_attempted(target)
+                ):
                     continue
                 self._target_index = index
                 self._state = State.WAIT_FINE

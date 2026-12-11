@@ -1,0 +1,414 @@
+"""小异物的局部掩膜、暗脊接全和跨度度量。"""
+from dataclasses import dataclass, field
+import math
+
+import cv2
+import numpy as np
+from scipy.spatial.distance import pdist
+from skimage.morphology import skeletonize
+
+from nest_clear.config import SmallObjectsConfig
+from .detector import ModuleTarget, PixelTarget
+from .fine import mask_pixel_xy, nearest_mask_sq
+from .foreign import BBox
+from .geometry import Calibration, pixel_to_module
+from .hair import HairCandidate, HairDetectConfig
+from .hair.steps import CoreMask
+from .hair_integration import Observation
+from .small_object_edges import EdgeFeatures, edge_features
+
+SOURCE = "small-object"
+_NEG_LOG = -np.log10(np.maximum(np.arange(256, dtype=np.float32), 1))
+_MEAN_BGR = np.full((1, 3), 1 / 3, np.float32)
+
+
+def _slice(box: BBox, origin=(0, 0)) -> tuple[slice, slice]:
+    x, y, right, bottom = box
+    return slice(y - origin[1], bottom - origin[1]), slice(x - origin[0], right - origin[0])
+
+
+def _intersection(a: BBox, b: BBox) -> BBox | None:
+    box = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    return box if box[0] < box[2] and box[1] < box[3] else None
+
+
+def _bounds(boxes: list[BBox]) -> BBox:
+    left, top, right, bottom = zip(*boxes)
+    return min(left), min(top), max(right), max(bottom)
+
+
+def _expand(box: BBox, pad: int, shape: tuple[int, ...]) -> BBox:
+    x, y, right, bottom = box
+    return max(0, x - pad), max(0, y - pad), min(shape[1], right + pad), min(shape[0], bottom + pad)
+
+
+def _zeros(box: BBox) -> np.ndarray:
+    return np.zeros((box[3] - box[1], box[2] - box[0]), np.uint8)
+
+
+def _kernel(radius: int, shape=cv2.MORPH_RECT) -> np.ndarray:
+    return cv2.getStructuringElement(shape, (2 * radius + 1,) * 2)
+
+
+@dataclass(frozen=True)
+class Mask:
+    box: BBox
+    pixels: np.ndarray
+
+    def placed(self, box: BBox) -> np.ndarray:
+        pixels = _zeros(box)
+        pixels[_slice(self.box, box[:2])] = self.pixels
+        return pixels
+
+    def dilated(self, radius: int, shape: tuple[int, ...], kernel_shape=cv2.MORPH_RECT) -> 'Mask':
+        box = _expand(self.box, radius, shape)
+        return Mask(box, cv2.dilate(self.placed(box), _kernel(radius, kernel_shape)))
+
+
+def outline_mask(polygon, shape: tuple[int, ...]) -> Mask | None:
+    """旧线、色块统一按外轮廓建种子，保留单像素黑点。"""
+    if not len(polygon):
+        return None
+    points = np.asarray(polygon, np.int32).reshape(-1, 2)
+    x, y, w, h = cv2.boundingRect(points)
+    box = _intersection((x, y, x + w, y + h), (0, 0, shape[1], shape[0]))
+    if box is None:
+        return None
+    pixels = _zeros(box)
+    cv2.fillPoly(pixels, [points - box[:2]], 255)
+    return Mask(box, pixels) if pixels.any() else None
+
+
+def _trim(box: BBox, pixels: np.ndarray) -> Mask:
+    x, y, w, h = cv2.boundingRect(pixels)
+    left, top = box[:2]
+    return Mask((left + x, top + y, left + x + w, top + y + h), pixels[y:y + h, x:x + w])
+
+
+def _edge_features(image: np.ndarray, mask: Mask, scale: float, cfg: SmallObjectsConfig,
+                   skeleton: np.ndarray | None = None) -> EdgeFeatures | None:
+    if skeleton is None:
+        skeleton = skeletonize(mask.pixels != 0)
+    pad = math.ceil((cfg.depth_ring_outer_mm + max(cfg.edge_side_offsets_mm)
+                     + 3 * cfg.edge_blur_mm) / scale)
+    box = _expand(mask.box, pad, image.shape)
+    origin = (mask.box[0] - box[0], mask.box[1] - box[1])
+    return edge_features(image[_slice(box)], mask.placed(box), skeleton, origin, scale, cfg)
+
+
+def _overlap(first: Mask, second: Mask) -> bool:
+    box = _intersection(first.box, second.box)
+    return box is not None and bool(cv2.countNonZero(cv2.bitwise_and(
+        first.pixels[_slice(box, first.box[:2])], second.pixels[_slice(box, second.box[:2])])))
+
+
+def _clusters(boxes: list[BBox], connects) -> list[list[int]]:
+    """扫描相交框，再按实际掩膜相交归并连通分量。"""
+    parent = list(range(len(boxes)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    nearby = []
+    for i in sorted(range(len(boxes)), key=lambda j: boxes[j][0]):
+        box = boxes[i]
+        nearby = [j for j in nearby if boxes[j][2] > box[0]]
+        for j in nearby:
+            if _intersection(box, boxes[j]) is not None and connects(i, j):
+                parent[root(i)] = root(j)
+        nearby.append(i)
+    groups = {}
+    for i in range(len(boxes)):
+        groups.setdefault(root(i), []).append(i)
+    return list(groups.values())
+
+
+def _merge(masks: list[Mask], gap: int, shape: tuple[int, ...]) -> list[Mask]:
+    expanded = [mask.dilated(gap, shape, cv2.MORPH_ELLIPSE) for mask in masks]
+    groups = _clusters([m.box for m in expanded], lambda a, b: _overlap(expanded[a], expanded[b]))
+    result = []
+    for group in groups:
+        if len(group) == 1:
+            result.append(masks[group[0]])
+            continue
+        box = _bounds([masks[i].box for i in group])
+        pixels = _zeros(box)
+        for i in group:
+            mask = masks[i]
+            pixels[_slice(mask.box, box[:2])] |= mask.pixels
+        result.append(Mask(box, pixels))
+    return result
+
+
+def _depth(image: np.ndarray, mask: Mask, inner: int, outer: int, percentile: float) -> float:
+    box = _expand(mask.box, outer, image.shape)
+    seed = mask.placed(box)
+    ring = cv2.subtract(cv2.dilate(seed, _kernel(outer)), cv2.dilate(seed, _kernel(inner)))
+    patch = image[_slice(box)]
+    if not ring.any():
+        return 0.0  # 整个邻域被占满时没有独立背景，不能据此判为深色。
+    background = np.maximum(np.median(patch[ring != 0], axis=0), 1)
+    core = np.maximum(patch[seed != 0], 1)
+    absorbance = np.log10(background / core)
+    return float(np.percentile(absorbance.mean(axis=-1) if image.ndim == 3 else absorbance, percentile))
+
+
+def diameter(points: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    """凸包上的最远点对。返回像素直径和两个端点。"""
+    hull = cv2.convexHull(np.asarray(points, np.float32).reshape(-1, 2)).reshape(-1, 2)
+    if len(hull) == 1:
+        return 0.0, hull[0], hull[0]
+    distances = pdist(hull, 'sqeuclidean')
+    index = int(distances.argmax())
+    ends = np.cumsum(np.arange(len(hull) - 1, 0, -1))
+    i = int(np.searchsorted(ends, index, side='right'))
+    j = len(hull) - int(ends[i]) + index
+    return math.sqrt(distances[index]), hull[i], hull[j]
+
+
+def _span(pixels: np.ndarray) -> float:
+    return diameter(cv2.findNonZero(pixels))[0]
+
+
+def _ridges(image: np.ndarray, scale: float, cfg: SmallObjectsConfig) -> np.ndarray:
+    blur = cv2.GaussianBlur(image, (0, 0), cfg.ridge_preblur_mm / scale)
+    od = cv2.LUT(blur, _NEG_LOG)
+    if image.ndim == 3:
+        od = cv2.transform(od, _MEAN_BGR)
+    response = np.zeros(od.shape, np.uint8)
+    for size in cfg.ridge_sigmas_mm:
+        sigma = size / scale
+        smooth = cv2.GaussianBlur(od, (0, 0), sigma)
+        xx = cv2.Sobel(smooth, cv2.CV_32F, 2, 0, ksize=3, scale=0.25)
+        yy = cv2.Sobel(smooth, cv2.CV_32F, 0, 2, ksize=3, scale=0.25)
+        xy = cv2.Sobel(smooth, cv2.CV_32F, 1, 1, ksize=3, scale=0.25)
+        middle = (xx + yy) * 0.5
+        delta = cv2.magnitude((xx - yy) * 0.5, xy)
+        lo, hi = delta - middle, delta + middle
+        # 只保留横向向下的曲率，沿线变化太大的斑点不是暗脊。
+        response |= (lo > cfg.ridge_min_response / sigma**2) & (np.abs(hi) < cfg.ridge_max_eigen_ratio * lo)
+    close = round(cfg.ridge_close_mm / scale)
+    return cv2.morphologyEx(response, cv2.MORPH_CLOSE, _kernel(close))
+
+
+def _claims(seeds: list[Mask], labels: np.ndarray, box: BBox, valid: np.ndarray,
+            touch: int) -> dict[int, list[int]]:
+    claims = {}
+    for index, seed in enumerate(seeds):
+        local = Mask(tuple(n - box[i % 2] for i, n in enumerate(seed.box)), seed.pixels)
+        nearby = local.dilated(touch, labels.shape)
+        section = labels[_slice(nearby.box)]
+        for label in np.unique(section[nearby.pixels != 0]):
+            if valid[label]:
+                claims.setdefault(int(label), []).append(index)
+    return claims
+
+
+def _split_ridge(ridge: Mask, claimants: list[int], seeds: list[Mask], windows: list[BBox]):
+    """争抢同一连通域时逐像素按距原始掩膜的欧氏距离划分。"""
+    if len(claimants) == 1:
+        yield claimants[0], ridge
+        return
+    best = np.full(ridge.pixels.shape, np.inf, np.float32)
+    owner = np.full(ridge.pixels.shape, -1, np.int32)
+    for i in claimants:
+        allowed = _intersection(ridge.box, windows[i])
+        if allowed is None:
+            continue
+        box = _bounds([allowed, seeds[i].box])
+        distance = cv2.distanceTransform(255 - seeds[i].placed(box), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        distance = distance[_slice(allowed, box[:2])]
+        section = _slice(allowed, ridge.box[:2])
+        closer = distance < best[section]
+        owner[section][closer] = i
+        best[section][closer] = distance[closer]
+    for i in claimants:
+        pixels = np.where(owner == i, ridge.pixels, 0).astype(np.uint8, copy=False)
+        if pixels.any():
+            yield i, _trim(ridge.box, pixels)
+
+
+def _window_ridges(image: np.ndarray, windows: list[BBox], allowed: np.ndarray | None,
+                   scale: float, cfg: SmallObjectsConfig) -> Mask:
+    box = _bounds(windows)
+    footprint = _zeros(box)
+    for window in windows:
+        footprint[_slice(window, box[:2])] = 1
+    if allowed is not None:
+        footprint &= (allowed[_slice(box)] != 0)
+    # 重叠窗口共用一份脊图。分块限制 Hessian 的工作区，跳过窗口并集之外的空块。
+    halo = (math.ceil(4 * (cfg.ridge_preblur_mm + max(cfg.ridge_sigmas_mm)) / scale)
+            + 2 * round(cfg.ridge_close_mm / scale) + 1)
+    step = 2 * round(cfg.ridge_window_mm / scale) + 1
+    low = _zeros(box)
+    for y in range(0, footprint.shape[0], step):
+        for x in range(0, footprint.shape[1], step):
+            region = np.s_[y:y + step, x:x + step]
+            covered = footprint[region]
+            xb, yb, w, h = cv2.boundingRect(covered)
+            if not w:
+                continue
+            left, top = x + xb + box[0], y + yb + box[1]
+            tile = left, top, left + w, top + h
+            analysis = _expand(tile, halo, image.shape)
+            ridge = _ridges(image[_slice(analysis)], scale, cfg)[_slice(tile, analysis[:2])]
+            section = _slice(tile, box[:2])
+            low[section] = ridge & footprint[section]
+    return Mask(box, low)
+
+
+def _extend_group(image: np.ndarray, seeds: list[Mask], windows: list[BBox], allowed: np.ndarray | None,
+                  scale: float, cfg: SmallObjectsConfig) -> list[Mask]:
+    ridge_map = _window_ridges(image, windows, allowed, scale, cfg)
+    box = ridge_map.box
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ridge_map.pixels, connectivity=8)
+    valid = np.hypot(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]) * scale >= cfg.ridge_min_span_mm
+    valid[0] = False
+    claims = _claims(seeds, labels, box, valid, round(cfg.ridge_touch_mm / scale))
+    extended = [seed.placed(window) for seed, window in zip(seeds, windows)]
+    limits = [_span(seed.pixels) for seed in seeds]
+    for label, claimants in sorted(claims.items()):
+        x, y, w, h, _ = stats[label]
+        pixels = np.where(labels[y:y + h, x:x + w] == label, 255, 0).astype(np.uint8)
+        ridge = Mask((box[0] + x, box[1] + y, box[0] + x + w, box[1] + y + h), pixels)
+        for i, part in _split_ridge(ridge, claimants, seeds, windows):
+            overlap = _intersection(part.box, windows[i])
+            section = _slice(overlap, windows[i][:2])
+            before = extended[i][section].copy()
+            extended[i][section] |= part.pixels[_slice(overlap, part.box[:2])]
+            if limits[i] * scale < cfg.ridge_short_seed_mm and _span(extended[i]) > cfg.ridge_max_growth * limits[i]:
+                extended[i][section] = before
+    return [_trim(window, pixels) for window, pixels in zip(windows, extended)]
+
+
+def extend(image: np.ndarray, seeds: list[Mask], allowed: np.ndarray | None, scale: float,
+           cfg: SmallObjectsConfig) -> list[Mask]:
+    pad = round(cfg.ridge_window_mm / scale)
+    windows = [_expand(seed.box, pad, image.shape) for seed in seeds]
+    output = list(seeds)
+    for group in _clusters(windows, lambda a, b: True):
+        grown = _extend_group(image, [seeds[i] for i in group], [windows[i] for i in group], allowed, scale, cfg)
+        for i, mask in zip(group, grown):
+            output[i] = mask
+    return output
+
+
+def _skeleton_length(line: np.ndarray) -> float:
+    """记录骨架各线段长度，断开的片段分别计长，跨度仍独立计算。"""
+    straight = np.count_nonzero(line[:, :-1] & line[:, 1:]) + np.count_nonzero(line[:-1] & line[1:])
+    a, b, c, d = line[:-1, :-1], line[:-1, 1:], line[1:, :-1], line[1:, 1:]
+    diagonal = np.count_nonzero((a & d & ~b & ~c) | (b & c & ~a & ~d))
+    return straight + math.sqrt(2) * diagonal
+
+
+@dataclass(frozen=True)
+class SmallObjectCandidate(HairCandidate):
+    pick_scores: bytes = field(default=b'', repr=False)
+    depth: float = 0.
+
+
+def _pick_scores(mask: Mask, seed: Mask, a: np.ndarray, b: np.ndarray, cfg: HairDetectConfig) -> np.ndarray:
+    pixels = mask.pixels
+    distance = cv2.distanceTransform(np.pad(pixels, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    y, x = np.nonzero(pixels)
+    axis = b - a
+    position = ((x - a[0]) * axis[0] + (y - a[1]) * axis[1]) / max(1., float(axis @ axis))
+    central = np.clip(1 - np.abs(2 * position - 1), 0, 1)
+    thick = distance[y, x] / distance.max()
+    scores = np.zeros(pixels.shape, np.float32)
+    # thick_central 的乘积沿跨度轴居中。原候选始终优先，裁框后才允许落在接出的脊上。
+    scores[y, x] = thick ** cfg.thick_pow * central ** cfg.central_pow
+    scores[_slice(seed.box, mask.box[:2])] += (seed.pixels != 0) * 2
+    return scores
+
+
+def clipped_pick(candidate: SmallObjectCandidate, pixels: np.ndarray, x: int, y: int) -> tuple[int, int]:
+    left, top, right, bottom = candidate.bbox
+    scores = np.frombuffer(candidate.pick_scores, np.float32).reshape(bottom - top, right - left)
+    h, w = pixels.shape
+    local = scores[y - top:y - top + h, x - left:x - left + w]
+    v, u = np.unravel_index(np.where(pixels != 0, local, -1).argmax(), pixels.shape)
+    return x + int(u), y + int(v)
+
+
+def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, hair: HairDetectConfig,
+             pose: tuple[float, float, float], calibration: Calibration, *, depth: float = 0.,
+             edge_check: tuple[np.ndarray, SmallObjectsConfig] | None = None) -> Observation:
+    pixels = mask.pixels
+    contours, _ = cv2.findContours(pixels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    span, a, b = diameter(np.concatenate(contours))
+    scores = _pick_scores(mask, seed, a, b, hair)
+    v, u = np.unravel_index(scores.argmax(), scores.shape)
+    left, top = mask.box[:2]
+    pick = float(u + left), float(v + top)
+    x, y, right, bottom = seed.box
+    anchor = (x + right) / 2, (y + bottom) / 2
+    # 暴露判定仍使用候选轮廓。面积、精拍和扎点均使用完整掩膜，含断开的片段。
+    main = next(contour for contour in contours if cv2.pointPolygonTest(contour, (int(u), int(v)), False) >= 0)
+    outline = tuple(map(tuple, (main.reshape(-1, 2) + [left, top]).tolist()))
+    core = CoreMask(mask.box, pixels.tobytes())
+    skeleton = skeletonize(pixels != 0)
+    length = _skeleton_length(skeleton)
+    area = cv2.countNonZero(pixels)
+    candidate = SmallObjectCandidate(pick, None, outline, mask.box, anchor, length, area,
+                                     None, None, None, SOURCE, core, scores.tobytes(), depth)
+    span *= scale
+    reason = 'tiny' if span < min_span else 'pale' if not dark else None
+    if reason is None and edge_check is not None:
+        image, cfg = edge_check
+        features = _edge_features(image, mask, scale, cfg, skeleton)
+        if features is not None and features.rejects(cfg):
+            reason = 'edge'
+    target = ModuleTarget(PixelTarget(*pick, 1.0, candidate), pixel_to_module(*pick, pose, calibration))
+    return Observation(target, pixel_to_module(*anchor, pose, calibration), candidate,
+                       length * scale, area * scale**2, reason, 'rejected' if reason else 'eligible', span)
+
+
+def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.ndarray | None, scale: float,
+            cfg: SmallObjectsConfig, hair: HairDetectConfig, pose: tuple[float, float, float],
+            calibration: Calibration, *, near: tuple[tuple[float, float, float], float] | None = None
+            ) -> list[Observation]:
+    """先分出能接脊的种子，再按跨度决定是否可挑。"""
+    inner = round(cfg.depth_ring_inner_mm / scale)
+    outer = max(inner + 1, round(cfg.depth_ring_outer_mm / scale))
+    gap = round(cfg.merge_gap_mm / scale)
+
+    def depth_of(mask):
+        return _depth(image, mask, inner, outer, cfg.depth_percentile)
+
+    def near_mask(mask):
+        if near is None:
+            return False
+        uv = cv2.findNonZero(mask.pixels).astype(np.float64) + mask.box[:2]
+        xy, valid = mask_pixel_xy(uv, pose, calibration)
+        return nearest_mask_sq(xy[valid], near[0]) <= near[1] ** 2
+
+    dark, pale = [], []
+    for mask, colored in candidates:
+        depth = depth_of(mask)
+        if depth >= cfg.min_depth or (depth >= cfg.fine_min_depth and near_mask(mask)):
+            dark.append(mask)
+        elif colored or depth >= cfg.show_min_depth or near_mask(mask):
+            # 圈内浅候选保留为拒绝对象，精拍能够报告吸光不足而不是空框。
+            pale.append(mask)
+    seeds = _merge(dark, gap, image.shape)
+    grown = extend(image, seeds, allowed, scale, cfg)
+    # 颜色浅的重复轮廓不扩大可挑掩膜，也不在同一对象上另画黄框。
+    pale = _merge([mask for mask in pale if not any(_overlap(mask, other) for other in grown)], gap, image.shape)
+    result = []
+    for mask, seed in zip(grown, seeds):
+        if not near_mask(mask):
+            result.append(_measure(mask, seed, scale, cfg.pick_min_span_mm, True, hair, pose, calibration,
+                                   edge_check=(image, cfg)))
+            continue
+        # 只放宽确认圈内的对象。用原掩膜测深，接出来的浅脊不稀释原异物的证据。
+        depth = depth_of(seed)
+        result.append(_measure(mask, seed, scale, cfg.fine_min_span_mm, depth >= cfg.fine_min_depth,
+                               hair, pose, calibration, depth=depth))
+    for mask in pale:
+        span = cfg.fine_min_span_mm if near_mask(mask) else cfg.pick_min_span_mm
+        result.append(_measure(mask, mask, scale, span, False, hair, pose, calibration))
+    return result

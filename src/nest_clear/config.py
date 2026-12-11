@@ -142,9 +142,46 @@ class ForeignDetectorConfig(BigForeignDetectorConfig):
 
 
 @dataclass(frozen=True)
+class SmallObjectsConfig:
+    """小异物的深度、接全和跨度门，所有几何尺度按工作面毫米填写。"""
+
+    pick_min_span_mm: float = 1.5
+    fine_min_span_mm: float = 0.8
+    min_depth: float = 0.12
+    fine_min_depth: float = 0.10
+    show_min_depth: float = 0.12
+    depth_percentile: float = 80.0
+    depth_ring_inner_mm: float = 0.0786
+    depth_ring_outer_mm: float = 0.262
+    merge_gap_mm: float = 0.0524  # 每一侧的外扩半径
+    ridge_touch_mm: float = 0.0524
+    ridge_preblur_mm: float = 0.01572
+    ridge_sigmas_mm: tuple[float, ...] = (0.03144, 0.04716, 0.06812)
+    ridge_max_eigen_ratio: float = 0.5
+    ridge_min_response: float = 0.018
+    ridge_close_mm: float = 0.0262  # 闭运算半径
+    ridge_min_span_mm: float = 0.3
+    ridge_window_mm: float = 4.2
+    ridge_short_seed_mm: float = 0.8
+    ridge_max_growth: float = 4.0
+    edge_blur_mm: float = 0.01834  # 抑制像素噪声，保留毛边的横向吸光变化
+    edge_tangent_half_mm: float = 0.1572  # 局部骨架方向的邻域半宽，约 6 px
+    edge_side_offsets_mm: tuple[float, ...] = (0.0786, 0.1048, 0.131)
+    edge_sample_stride: int = 2
+    edge_min_neighbors: int = 4
+    edge_min_samples: int = 3
+    edge_min_ratio: float = 2.0  # 较弱一侧仍应高于邻域吸光起伏
+    edge_max_asym: float = 0.45  # 阴影台阶通常只在一侧有明显吸光差
+    edge_max_gray: float = 0.25  # 蓝红相对吸光差较低时才检查是否为灰膜
+    edge_od_floor: float = 0.01  # 低反差时限制噪声归一化的分母
+    edge_gray_floor: float = 0.02  # 低吸光时限制颜色比的分母
+
+
+@dataclass(frozen=True)
 class SmallHairConfig:
     hair_detector: HairDetectConfig
     fine_box_half_mm: float
+    objects: SmallObjectsConfig = field(default_factory=SmallObjectsConfig)
 
 
 @dataclass(frozen=True)
@@ -182,7 +219,7 @@ class VisionConfig:
 
     @property
     def small_hair_settings(self) -> SmallHairConfig:
-        # 旧配置只有一套旧 hair 参数，沿用原先的小毛行为。
+        # 旧配置共用候选提取参数，跨度门使用小异物默认值。
         return self.small_hair or SmallHairConfig(self.hair_detector, self.fine_box_half_mm)
 
 
@@ -692,6 +729,43 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     if v["grid_half_mm"] > v["xy_limit_mm"] or v["z_outer_mm"] > v["z_limit_mm"] or v["z_inner_mm"] > v["z_outer_mm"]:
         _fail("camera_calibration", "标定网格或 Z 偏移超出相对行程限制")
     return parsed
+
+
+def _small_objects_config(value: Any) -> SmallObjectsConfig:
+    path = "vision.small_hair.objects"
+    defaults = SmallObjectsConfig()
+    keys = [item.name for item in fields(defaults)]
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        _fail(path, "应为字段名为字符串的映射")
+    data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
+    options = {}
+    for key in ("ridge_sigmas_mm", "edge_side_offsets_mm"):
+        values = data.pop(key)
+        item_path = f"{path}.{key}"
+        if not isinstance(values, (list, tuple)) or not values:
+            _fail(item_path, "应为非空尺度列表")
+        values = tuple(_number(item, item_path, True) for item in values)
+        if any(a >= b for a, b in zip(values, values[1:])):
+            _fail(item_path, "尺度须严格递增")
+        options[key] = values
+    for key in ("edge_sample_stride", "edge_min_neighbors", "edge_min_samples"):
+        value = data.pop(key)
+        if type(value) is not int or value < 1 or (key == "edge_min_neighbors" and value < 2):
+            _fail(f"{path}.{key}", "应为有效的正整数（方向估计至少需要两点）")
+        options[key] = value
+    data = {key: _number(value, f"{path}.{key}", True) for key, value in data.items()}
+    for lo, hi in (("show_min_depth", "min_depth"), ("fine_min_depth", "min_depth"),
+                   ("fine_min_span_mm", "pick_min_span_mm")):
+        if data[lo] > data[hi]:
+            _fail(f"{path}.{lo}", f"须不超过 {hi}")
+    if data["depth_ring_inner_mm"] >= data["depth_ring_outer_mm"]:
+        _fail(f"{path}.depth_ring_outer_mm", "须大于 depth_ring_inner_mm")
+    if data["depth_percentile"] > 100 or data["ridge_max_eigen_ratio"] > 1 or data["ridge_max_growth"] <= 1:
+        _fail(path, "深度分位须不超过 100，特征值比须不超过 1，接全倍率须大于 1")
+    for key in ("edge_max_asym", "edge_max_gray"):
+        if data[key] > 1:
+            _fail(f"{path}.{key}", "须不超过 1")
+    return SmallObjectsConfig(**data, **options)
 
 
 def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:
@@ -1324,10 +1398,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             _fail("vision.pick_region_mm", "矩形每个轴的最小值必须小于最大值")
     small_hair = None
     if "small_hair" in v:
-        small = _mapping(v["small_hair"], "vision.small_hair", ["hair_detector", "fine_box_half_mm"])
+        value = v["small_hair"]
+        small = _mapping({"objects": {}, **value} if isinstance(value, dict) else value,
+                         "vision.small_hair", ["hair_detector", "fine_box_half_mm", "objects"])
         small_hair = SmallHairConfig(
             _hair_config(small["hair_detector"], "vision.small_hair.hair_detector"),
             _number(small["fine_box_half_mm"], "vision.small_hair.fine_box_half_mm", True),
+            _small_objects_config(small["objects"]),
         )
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],

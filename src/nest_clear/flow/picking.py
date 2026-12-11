@@ -81,6 +81,8 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                 "gate_passed": obs.reason is None, "reject_reason": "超出可挑范围" if obs.status == "out_of_range" else reason,
                 "responsibility": "OTHER" if obs.status == "other_view" else "本视野",
                 "status": obs.status, "rank": ranked.get(id(obs))})
+            if getattr(obs, "rank_value", None) is not None:
+                candidates[-1]["span_mm"] = obs.rank_value
         counts = Counter(c["status"] for c in candidates)
         rejections = Counter(c["reject_reason"] for c in candidates if c["reject_reason"] and c["status"] not in ("covered", "hard"))
         fields = {"task_id": bb.read("task_id"), "request_func": bb.read("request_func"),
@@ -96,7 +98,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
         if "fine_roi" in detection:
             fields["fine_roi"] = detection["fine_roi"]
         if "foreign" in detection:
-            foreign = detection["foreign"]
+            foreign = detection.get("foreign_detections", detection["foreign"])
             summary = fields["foreign"] = {"count": len(foreign), "elapsed_ms": detection["foreign_elapsed_ms"]}
             if stage == "coarse":
                 summary.update({
@@ -654,8 +656,9 @@ class FinishCapture(Instant):
                         cv2.putText(overlay, getattr(obs, "film_label", ""), (x1, max(15, y1-5)), cv2.FONT_HERSHEY_SIMPLEX, .8, color, 2)
                 elif stage == "coarse":
                     selected = None
-                    if foreign is not None:
-                        coarse_boxes = select_coarse_boxes(detection["observations"], foreign, cycle.in_pick_region,
+                    observations = detection["observations"]
+                    if foreign is not None or any(getattr(obs, "rank_value", None) is not None for obs in observations):
+                        coarse_boxes = select_coarse_boxes(observations, foreign or (), cycle.in_pick_region,
                                                            exposure_gate=exposure_gate_enabled)
                         if cycle.targets:
                             selected = cycle.targets[0]
@@ -679,7 +682,8 @@ class FinishCapture(Instant):
                     half_mm = detection.get("fine_box_half_mm", self.ctx.config.vision.fine_box_half_mm)
                     foreign_boxes = None
                     if foreign is not None:
-                        rejected = [o for o in detection["observations"] if o.reason == "not_hair"]
+                        rejected = [o for o in detection["observations"] if o.reason == "not_hair"
+                                    or (getattr(o, "rank_value", None) is not None and o.status == "rejected")]
                         foreign_boxes = select_coarse_boxes(rejected, foreign, cycle.in_pick_region)
                     if run_directory is not None or pushing:
                         bb.write("fine_render_data", {"image": bb.read("image"), "observations": detection.get("observations", []),

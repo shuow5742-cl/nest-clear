@@ -29,6 +29,12 @@ class Observation:
     area: float  # 投影轮廓的面积，mm²；stub 用分数作为排序键
     reason: str | None  # 筛选拒绝原因；通过时为 None
     status: str = "eligible"
+    rank_value: float | None = None  # 小异物按跨度排序；缺省保持面积排序
+
+
+def observation_rank(obs: Observation) -> float:
+    value = getattr(obs, "rank_value", None)
+    return obs.area if value is None else value
 
 
 def gate_reason_text(reason: str | None, source: str) -> str | None:
@@ -36,7 +42,8 @@ def gate_reason_text(reason: str | None, source: str) -> str | None:
     if reason == "thin" and source == "foreign":
         return "毛芯过厚"
     return {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅",
-            "covered": "层下", "hard": "难挑", "not_hair": "不是毛"}.get(reason, reason)
+            "covered": "层下", "hard": "难挑", "not_hair": "不是毛", "tiny": "太小不挑",
+            "edge": "疑似燕窝边缘"}.get(reason, reason)
 
 
 def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Calibration,
@@ -148,20 +155,26 @@ def select_coarse_boxes(observations: Sequence[Observation], foreign: Sequence[F
         bbox = obs.candidate.bbox
         if obs.status == "other_view":
             other_view.append(bbox)
-        category = "foreign" if obs.reason == "not_hair" else _CANDIDATE_BOXES.get(obs.status)
+        small = getattr(obs, "rank_value", None) is not None
+        category = _CANDIDATE_BOXES.get(obs.status)
+        if obs.reason == "not_hair" or (small and obs.status == "rejected"):
+            category = "foreign"
+        elif small and obs.status == "other_view":
+            # 跨视野归属只影响本帧下发，仍显示达到跨度的对象。
+            category = "pick"
         if category is not None and (exposure_gate or category not in ("covered", "hard")):
-            candidates.append((bbox, category))
+            candidates.append((bbox, category, small and obs.status == "rejected"))
     for obj in foreign:
         out = obj.xyz is not None and not in_pick_region(obj.xyz)
         if out:
-            candidates.append((obj.bbox, "out"))
+            candidates.append((obj.bbox, "out", False))
         elif not any(boxes_intersect(obj.bbox, bbox) for bbox in other_view):
-            candidates.append((obj.bbox, "foreign"))
+            candidates.append((obj.bbox, "foreign", False))
     # 排序保持同级候选原有顺序，生产候选优先于同级颜色识别框。
     candidates.sort(key=lambda item: _BOX_PRIORITY[item[1]])
     boxes = []
-    for bbox, category in candidates:
-        if category == "pick" or not any(boxes_intersect(bbox, drawn) for drawn, _ in boxes):
+    for bbox, category, small_rejected in candidates:
+        if category == "pick" or small_rejected or not any(boxes_intersect(bbox, drawn) for drawn, _ in boxes):
             boxes.append((bbox, category))
     return boxes
 
