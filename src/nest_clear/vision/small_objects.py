@@ -15,6 +15,7 @@ from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
 from .hair.steps import CoreMask
 from .hair_integration import Observation
+from .small_object_edges import EdgeFeatures, edge_features
 
 SOURCE = "small-object"
 _NEG_LOG = -np.log10(np.maximum(np.arange(256, dtype=np.float32), 1))
@@ -82,6 +83,17 @@ def _trim(box: BBox, pixels: np.ndarray) -> Mask:
     x, y, w, h = cv2.boundingRect(pixels)
     left, top = box[:2]
     return Mask((left + x, top + y, left + x + w, top + y + h), pixels[y:y + h, x:x + w])
+
+
+def _edge_features(image: np.ndarray, mask: Mask, scale: float, cfg: SmallObjectsConfig,
+                   skeleton: np.ndarray | None = None) -> EdgeFeatures | None:
+    if skeleton is None:
+        skeleton = skeletonize(mask.pixels != 0)
+    pad = math.ceil((cfg.depth_ring_outer_mm + max(cfg.edge_side_offsets_mm)
+                     + 3 * cfg.edge_blur_mm) / scale)
+    box = _expand(mask.box, pad, image.shape)
+    origin = (mask.box[0] - box[0], mask.box[1] - box[1])
+    return edge_features(image[_slice(box)], mask.placed(box), skeleton, origin, scale, cfg)
 
 
 def _overlap(first: Mask, second: Mask) -> bool:
@@ -284,9 +296,8 @@ def extend(image: np.ndarray, seeds: list[Mask], allowed: np.ndarray | None, sca
     return output
 
 
-def _skeleton_length(pixels: np.ndarray) -> float:
+def _skeleton_length(line: np.ndarray) -> float:
     """记录骨架各线段长度，断开的片段分别计长，跨度仍独立计算。"""
-    line = skeletonize(pixels != 0)
     straight = np.count_nonzero(line[:, :-1] & line[:, 1:]) + np.count_nonzero(line[:-1] & line[1:])
     a, b, c, d = line[:-1, :-1], line[:-1, 1:], line[1:, :-1], line[1:, 1:]
     diagonal = np.count_nonzero((a & d & ~b & ~c) | (b & c & ~a & ~d))
@@ -324,7 +335,8 @@ def clipped_pick(candidate: SmallObjectCandidate, pixels: np.ndarray, x: int, y:
 
 
 def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, hair: HairDetectConfig,
-             pose: tuple[float, float, float], calibration: Calibration, *, depth: float = 0.) -> Observation:
+             pose: tuple[float, float, float], calibration: Calibration, *, depth: float = 0.,
+             edge_check: tuple[np.ndarray, SmallObjectsConfig] | None = None) -> Observation:
     pixels = mask.pixels
     contours, _ = cv2.findContours(pixels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     span, a, b = diameter(np.concatenate(contours))
@@ -338,12 +350,18 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
     main = next(contour for contour in contours if cv2.pointPolygonTest(contour, (int(u), int(v)), False) >= 0)
     outline = tuple(map(tuple, (main.reshape(-1, 2) + [left, top]).tolist()))
     core = CoreMask(mask.box, pixels.tobytes())
-    length = _skeleton_length(pixels)
+    skeleton = skeletonize(pixels != 0)
+    length = _skeleton_length(skeleton)
     area = cv2.countNonZero(pixels)
     candidate = SmallObjectCandidate(pick, None, outline, mask.box, anchor, length, area,
                                      None, None, None, SOURCE, core, scores.tobytes(), depth)
     span *= scale
     reason = 'tiny' if span < min_span else 'pale' if not dark else None
+    if reason is None and edge_check is not None:
+        image, cfg = edge_check
+        features = _edge_features(image, mask, scale, cfg, skeleton)
+        if features is not None and features.rejects(cfg):
+            reason = 'edge'
     target = ModuleTarget(PixelTarget(*pick, 1.0, candidate), pixel_to_module(*pick, pose, calibration))
     return Observation(target, pixel_to_module(*anchor, pose, calibration), candidate,
                        length * scale, area * scale**2, reason, 'rejected' if reason else 'eligible', span)
@@ -373,7 +391,8 @@ def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.
         depth = depth_of(mask)
         if depth >= cfg.min_depth or (depth >= cfg.fine_min_depth and near_mask(mask)):
             dark.append(mask)
-        elif colored or depth >= cfg.show_min_depth:
+        elif colored or depth >= cfg.show_min_depth or near_mask(mask):
+            # 圈内浅候选保留为拒绝对象，精拍能够报告吸光不足而不是空框。
             pale.append(mask)
     seeds = _merge(dark, gap, image.shape)
     grown = extend(image, seeds, allowed, scale, cfg)
@@ -382,7 +401,8 @@ def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.
     result = []
     for mask, seed in zip(grown, seeds):
         if not near_mask(mask):
-            result.append(_measure(mask, seed, scale, cfg.pick_min_span_mm, True, hair, pose, calibration))
+            result.append(_measure(mask, seed, scale, cfg.pick_min_span_mm, True, hair, pose, calibration,
+                                   edge_check=(image, cfg)))
             continue
         # 只放宽确认圈内的对象。用原掩膜测深，接出来的浅脊不稀释原异物的证据。
         depth = depth_of(seed)

@@ -147,7 +147,7 @@ class SmallObjectsConfig:
 
     pick_min_span_mm: float = 1.5
     fine_min_span_mm: float = 0.8
-    min_depth: float = 0.14
+    min_depth: float = 0.12
     fine_min_depth: float = 0.10
     show_min_depth: float = 0.12
     depth_percentile: float = 80.0
@@ -164,6 +164,17 @@ class SmallObjectsConfig:
     ridge_window_mm: float = 4.2
     ridge_short_seed_mm: float = 0.8
     ridge_max_growth: float = 4.0
+    edge_blur_mm: float = 0.01834  # 抑制像素噪声，保留毛边的横向吸光变化
+    edge_tangent_half_mm: float = 0.1572  # 局部骨架方向的邻域半宽，约 6 px
+    edge_side_offsets_mm: tuple[float, ...] = (0.0786, 0.1048, 0.131)
+    edge_sample_stride: int = 2
+    edge_min_neighbors: int = 4
+    edge_min_samples: int = 3
+    edge_min_ratio: float = 2.0  # 较弱一侧仍应高于邻域吸光起伏
+    edge_max_asym: float = 0.45  # 阴影台阶通常只在一侧有明显吸光差
+    edge_max_gray: float = 0.25  # 蓝红相对吸光差较低时才检查是否为灰膜
+    edge_od_floor: float = 0.01  # 低反差时限制噪声归一化的分母
+    edge_gray_floor: float = 0.02  # 低吸光时限制颜色比的分母
 
 
 @dataclass(frozen=True)
@@ -727,13 +738,21 @@ def _small_objects_config(value: Any) -> SmallObjectsConfig:
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         _fail(path, "应为字段名为字符串的映射")
     data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
-    sigma_path = f"{path}.ridge_sigmas_mm"
-    sigmas = data.pop("ridge_sigmas_mm")
-    if not isinstance(sigmas, (list, tuple)) or not sigmas:
-        _fail(sigma_path, "应为非空尺度列表")
-    sigmas = tuple(_number(sigma, sigma_path, True) for sigma in sigmas)
-    if any(a >= b for a, b in zip(sigmas, sigmas[1:])):
-        _fail(sigma_path, "尺度须严格递增")
+    options = {}
+    for key in ("ridge_sigmas_mm", "edge_side_offsets_mm"):
+        values = data.pop(key)
+        item_path = f"{path}.{key}"
+        if not isinstance(values, (list, tuple)) or not values:
+            _fail(item_path, "应为非空尺度列表")
+        values = tuple(_number(item, item_path, True) for item in values)
+        if any(a >= b for a, b in zip(values, values[1:])):
+            _fail(item_path, "尺度须严格递增")
+        options[key] = values
+    for key in ("edge_sample_stride", "edge_min_neighbors", "edge_min_samples"):
+        value = data.pop(key)
+        if type(value) is not int or value < 1 or (key == "edge_min_neighbors" and value < 2):
+            _fail(f"{path}.{key}", "应为有效的正整数（方向估计至少需要两点）")
+        options[key] = value
     data = {key: _number(value, f"{path}.{key}", True) for key, value in data.items()}
     for lo, hi in (("show_min_depth", "min_depth"), ("fine_min_depth", "min_depth"),
                    ("fine_min_span_mm", "pick_min_span_mm")):
@@ -743,7 +762,10 @@ def _small_objects_config(value: Any) -> SmallObjectsConfig:
         _fail(f"{path}.depth_ring_outer_mm", "须大于 depth_ring_inner_mm")
     if data["depth_percentile"] > 100 or data["ridge_max_eigen_ratio"] > 1 or data["ridge_max_growth"] <= 1:
         _fail(path, "深度分位须不超过 100，特征值比须不超过 1，接全倍率须大于 1")
-    return SmallObjectsConfig(**data, ridge_sigmas_mm=sigmas)
+    for key in ("edge_max_asym", "edge_max_gray"):
+        if data[key] > 1:
+            _fail(f"{path}.{key}", "须不超过 1")
+    return SmallObjectsConfig(**data, **options)
 
 
 def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:

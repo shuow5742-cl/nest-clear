@@ -198,7 +198,7 @@ vision:
     objects:
       pick_min_span_mm: 1.5  # 粗拍可挑的掩膜凸包直径，mm
       fine_min_span_mm: 0.8  # 精拍复认圈内允许看见较短的一截，mm
-      min_depth: 0.14  # 挑取所需的局部平均通道吸光值
+      min_depth: 0.12  # 粗拍吸光下限，配合两侧吸光门保留淡毛和纤维
       fine_min_depth: 0.10  # 仅在精拍复认圈内使用的吸光下限
       show_min_depth: 0.12  # 旧检测候选的最低显示吸光值
       depth_percentile: 80  # 在候选掩膜内取逐像素吸光的分位
@@ -215,6 +215,17 @@ vision:
       ridge_window_mm: 4.2  # 从候选外接框各边向外寻找暗脊的最大距离，mm
       ridge_short_seed_mm: 0.8  # 这以下的小种子启用倍率保护，mm
       ridge_max_growth: 4.0  # 小种子接脊后的最大跨度倍率
+      edge_blur_mm: 0.01834  # 滤掉像素噪声，保留横向吸光变化，约 0.7 px
+      edge_tangent_half_mm: 0.1572  # 局部骨架邻域半宽，约 6 px
+      edge_side_offsets_mm: [0.0786, 0.1048, 0.131]  # 在距掩膜边约 3、4、5 px 处测两侧背景
+      edge_sample_stride: 2  # 沿骨架隔一点取样
+      edge_min_neighbors: 4  # 估计局部方向所需的骨架点数
+      edge_min_samples: 3  # 测点太少时无法可靠判断两侧
+      edge_min_ratio: 2.0  # 较弱侧的吸光差应超过邻域噪声
+      edge_max_asym: 0.45  # 单侧锐利更像燕窝边缘或薄膜
+      edge_max_gray: 0.25  # 只有蓝红吸光差较低才用两侧判灰边
+      edge_od_floor: 0.01  # 限制低反差时的噪声分母
+      edge_gray_floor: 0.02  # 限制低吸光时的颜色比分母
     hair_detector:  # 旧检测只提取候选，兼容旧键。像素项按一代参考尺度换算。
       expected_um_per_px: 26.2  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 23.6
       scale_tolerance: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05

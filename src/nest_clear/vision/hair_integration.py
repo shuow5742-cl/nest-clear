@@ -42,7 +42,8 @@ def gate_reason_text(reason: str | None, source: str) -> str | None:
     if reason == "thin" and source == "foreign":
         return "毛芯过厚"
     return {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅",
-            "covered": "层下", "hard": "难挑", "not_hair": "不是毛", "tiny": "太小不挑"}.get(reason, reason)
+            "covered": "层下", "hard": "难挑", "not_hair": "不是毛", "tiny": "太小不挑",
+            "edge": "疑似燕窝边缘"}.get(reason, reason)
 
 
 def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Calibration,
