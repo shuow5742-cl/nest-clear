@@ -19,13 +19,14 @@ from nest_clear.flow.picking import calculate_pick_coords, record_detection
 from nest_clear.flow.work_cycle import State, WorkCycle
 from nest_clear.guard import GuardError
 from nest_clear.tooltip.store import load_tools
-from nest_clear.vision.fine import fine_camera_xy, select_fine_target
+from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.film_window import FilmWindow, WindowLocation
-from nest_clear.vision.foreign import ForeignObject, contrast_pick_point, detect_foreign
+from nest_clear.vision.foreign import ForeignObject, detect_foreign
 from nest_clear.vision.geometry import Calibration, load_calibration
 from nest_clear.vision.hair import HairCandidate
 from nest_clear.vision.hair.steps import CoreMask
 from nest_clear.vision.hair_integration import BOX_COLORS, render, render_fine, select_coarse_boxes
+from nest_clear.vision.modes.small import SmallHairMode
 from nest_clear.workers.vision import HairDetector, VisionWorker
 
 FIELD = Path.home() / "nest-clear-field"
@@ -103,16 +104,16 @@ def test_brown_hair_is_picked_in_coarse_and_fine(scene, setup, shape):
     capture, cycle, location, cal = setup()
     coarse = capture("coarse")
     (obs,) = coarse["observations"]
-    (obj,) = coarse["foreign"]
+    (obj,) = coarse["foreign_detections"]
     assert obj.is_hair and obs.status == "eligible"
-    assert obs.candidate.source == "foreign"
-    assert obs.candidate.polygon == obj.contour
+    assert coarse["foreign"] == ()
+    assert obs.candidate.source == "small-object" and obs.rank_value >= 1.5
     assert obs.candidate.gray_ratio is obs.candidate.dark_frac is None
-    assert (obs.length, obs.area, obs.area / obs.length) == pytest.approx(
-        (obj.core_length_mm, obj.core_area_mm2, obj.core_width_mm))
+    assert obs.area == pytest.approx(np.count_nonzero(obs.candidate.core_mask.array()) * (SCALE / 1000)**2)
     assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
     row = _event(cycle, coarse, "coarse")
-    assert row["candidates"][0]["source"] == "foreign"
+    assert row["candidates"][0]["source"] == "small-object"
+    assert row["candidates"][0]["span_mm"] == obs.rank_value
     logged = row["foreign"]["objects"][0]
     assert logged["is_hair"] and logged["pick_px"] == obj.pick_uv
     for key in ("core_length_mm", "core_area_mm2", "core_width_mm", "aspect", "red_strength", "thickness_mm"):
@@ -120,10 +121,11 @@ def test_brown_hair_is_picked_in_coarse_and_fine(scene, setup, shape):
 
     if shape == "ring":
         assert not obj.core_mask.contains(CENTER)
+        assert not obs.candidate.core_mask.contains(CENTER)
     fine = capture("fine")
     chosen = fine["fine_result"]
-    assert chosen.status == "ok" and chosen.candidate.source == "foreign"
-    for pick in (obj.pick_uv, chosen.pick_uv):
+    assert chosen.status == "ok" and chosen.candidate.source == "small-object"
+    for pick in (obj.pick_uv, obs.candidate.pick_uv, chosen.pick_uv):
         assert obj.core_mask.contains(pick)
         x, y = map(round, pick)
         assert tuple(scene[y, x]) == BROWN
@@ -131,26 +133,26 @@ def test_brown_hair_is_picked_in_coarse_and_fine(scene, setup, shape):
     assert cycle.on_fine(POSE, chosen).func_code == 3
     row = _event(cycle, fine, "fine", target)
     assert row["foreign"] == {"count": 1, "elapsed_ms": fine["foreign_elapsed_ms"]}
-    assert row["selected_source"] == "foreign" and row["offset_mm"] <= 2
+    assert row["selected_source"] == "small-object" and row["offset_mm"] <= 2
     overlay = render_fine(scene, fine["observations"], chosen, POSE, cal, 4.,
                           film_window=location, foreign_display=True)
     x, y = map(round, chosen.candidate.bbox[:2])
     assert tuple(overlay[y, x]) == BOX_COLORS["pick"]
 
 
-def test_debris_is_yellow_and_pale_yellow_is_absent(scene, setup):
-    cv2.circle(scene, (180, 160), 30, BROWN, -1)
-    cv2.rectangle(scene, (280, 138), (365, 182), BROWN, -1)
+def test_tiny_debris_is_yellow_and_pale_yellow_is_absent(scene, setup):
+    cv2.circle(scene, (180, 160), 17, BROWN, -1)
+    cv2.rectangle(scene, (280, 150), (329, 168), BROWN, -1)
     cv2.circle(scene, (450, 160), 26, (160, 207, 219), -1)
     capture, cycle, _, _ = setup()
     result = capture("coarse")
-    assert all(obs.status == "rejected" for obs in result["observations"])
-    round_piece, wide_piece = result["foreign"]
-    assert all(obj.kind == "brown" and not obj.is_hair and obj.area_mm2 > 1.2
-               for obj in (round_piece, wide_piece))
+    assert len(result["observations"]) == len(result["foreign_detections"]) == 2
+    assert all(obs.status == "rejected" and obs.reason == "tiny" and obs.rank_value < 1.5
+               for obs in result["observations"])
+    assert all(obj.kind == "brown" for obj in result["foreign_detections"])
     assert cycle.on_coarse(POSE, result["observations"]).removable_count == 0
     boxes = select_coarse_boxes(result["observations"], result["foreign"], cycle.in_pick_region)
-    assert boxes == [(obj.bbox, "foreign") for obj in result["foreign"]]
+    assert boxes == [(obs.candidate.bbox, "foreign") for obs in result["observations"]]
     overlay = render(scene, [], coarse_boxes=boxes)
     for (x, y, _, _), _ in boxes:
         assert tuple(overlay[y - 10, x - 10]) == BOX_COLORS["foreign"]
@@ -165,34 +167,39 @@ def test_bubble_color_edges_are_rejected(scene, vision):
     assert obj.is_hair and obj.bbox[0] > 250
 
 
-@pytest.mark.parametrize(("left", "width", "sources"), [
-    (258, 124, ["legacy"]), (295, 50, ["foreign"]), (175, 105, ["legacy", "foreign"]),
-])
-def test_dedup_prefers_legacy_only_when_it_passes(scene, setup, left, width, sources):
+@pytest.mark.parametrize(("left", "width", "count"), [(258, 124, 1), (295, 50, 1), (140, 96, 2)])
+def test_mask_dedup_merges_overlaps_but_preserves_separate_hairs(scene, setup, left, width, count):
     _paint_hair(scene)
-    capture, _, _, _ = setup(_legacy(left, 198, width, 24))
+    if count == 2:
+        cv2.line(scene, (left + 2, 210), (left + width - 3, 210), (40, 40, 40), 4)
+    capture, _, _, _ = setup(_legacy(left, 209, width, 3))
     for stage in ("coarse", "fine"):
         found = capture(stage)["observations"]
-        assert [obs.candidate.source for obs in found if obs.status == "eligible"] == sources
+        assert len(found) == count and all(obs.status == "eligible" for obs in found)
+        assert all(obs.candidate.source == "small-object" for obs in found)
+        assert [obs.candidate.bbox[0] < 240 for obs in found] == ([False, True] if count == 2 else [False])
+        assert found[0].candidate.bbox[2] >= 390
 
 
-def test_legacy_dark_hair_and_overlapping_brown_block(scene, setup, monkeypatch):
+def test_legacy_dark_hair_and_overlapping_brown_block_merge_by_mask(scene, setup, monkeypatch):
     cv2.rectangle(scene, (110, 188), (230, 231), (55, 55, 55), -1)
     cv2.ellipse(scene, (365, 210), (50, 17), 0, 0, 360, BROWN, -1)
     mask = np.zeros((35, 101), np.uint8)
     cv2.ellipse(mask, (50, 17), (48, 16), 0, 0, 360, 255, -1)
-    debris = ForeignObject("brown", (315, 193, 416, 228), 2.6, 1.5, .4, .4,
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contour = tuple(map(tuple, (contours[0].reshape(-1, 2) + [315, 193]).tolist()))
+    debris = ForeignObject("brown", (315, 193, 416, 228), 2.6, 1.5, .4, .4, contour=contour,
                            aspect=2., core_mask=CoreMask((315, 193, 416, 228), mask.tobytes()))
     monkeypatch.setattr("nest_clear.vision.modes.small.detect_foreign", Mock(return_value=(debris,)))
     capture, cycle, _, _ = setup(_legacy(111, 189, 118, 42), _legacy(319, 199, 92, 22))
     result = capture("coarse")
-    dark, debris = result["observations"]
-    assert dark.status == "eligible" and dark.reason is None
-    assert debris.status == "rejected" and debris.reason == "not_hair"
-    assert cycle.on_coarse(POSE, result["observations"]).removable_count == 1
-    assert _event(cycle, result, "coarse")["candidates"][1]["reject_reason"] == "不是毛"
+    dark, brown = result["observations"]
+    assert dark.candidate.bbox[2] < brown.candidate.bbox[0]
+    assert all(obs.status == "eligible" and obs.reason is None for obs in (dark, brown))
+    assert debris.core_mask.contains(brown.candidate.pick_uv)
+    assert cycle.on_coarse(POSE, result["observations"]).removable_count == 2
     boxes = select_coarse_boxes(result["observations"], result["foreign"], cycle.in_pick_region)
-    assert (debris.candidate.bbox, "foreign") in boxes
+    assert boxes == [(obs.candidate.bbox, "pick") for obs in (dark, brown)]
 
 
 def test_pick_switch_and_detector_failure_preserve_legacy(scene, setup, vision, monkeypatch, caplog):
@@ -232,26 +239,27 @@ def test_fine_box_inside_hole_and_attempted_target(scene, setup, vision, monkeyp
     fine = capture("fine")
     assert fine["fine_result"].status == "fine_rejected"
     (obs,) = fine["observations"]
-    attempted.assert_called_once_with(obs.target.xyz, foreign=True)
+    attempted.assert_called_once_with(obs.identity)
 
 
-def test_fine_reidentification_picks_nearest_even_if_only_fine_gate_passes(scene, setup):
+def test_fine_reidentification_picks_nearest_even_if_only_fine_span_passes(scene, setup):
     _paint_hair(scene)
     capture, cycle, _, _ = setup()
     coarse = capture("coarse")
     cycle.on_coarse(POSE, coarse["observations"])
     target = cycle.current_target()
     cycle.begin_fine("current")
-    assert not cycle.is_attempted(target.target.xyz, foreign=True)
+    assert not cycle.is_attempted(target.identity)
     scene[:] = 215
-    cv2.line(scene, (250, 210), (390, 210), (65, 130, 185), 5)
+    cv2.line(scene, (301, 210), (339, 210), (65, 130, 185), 5)
     cv2.line(scene, (245, 252), (410, 252), (50, 75, 100), 9)
+    small_coarse, large_coarse = sorted(capture("coarse")["observations"], key=lambda o: o.candidate.pick_uv[1])
+    assert small_coarse.reason == "tiny" and large_coarse.status == "eligible"
     fine = capture("fine")
-    assert len(fine["foreign"]) == 2
-    close, large = sorted(fine["foreign"], key=lambda obj: obj.pick_uv[1])
-    assert not close.is_hair and large.core_area_mm2 > close.core_area_mm2
+    close, large = sorted(fine["observations"], key=lambda o: o.candidate.pick_uv[1])
+    assert close.status == large.status == "eligible" and large.area > close.area
     chosen = fine["fine_result"]
-    assert chosen.status == "ok" and chosen.pick_uv == close.pick_uv
+    assert chosen.status == "ok" and chosen.candidate is close.candidate
 
     scene[:] = 215
     cv2.line(scene, (250, 300), (390, 300), BROWN, 5)
@@ -259,50 +267,69 @@ def test_fine_reidentification_picks_nearest_even_if_only_fine_gate_passes(scene
     assert rejected.status == "fine_rejected" and "2 mm" in rejected.reason
 
     assert cycle.on_fine(POSE, chosen).func_code == 3
-    for observed in (target.target.xyz, chosen.target_xyz):
-        displaced = (observed[0], observed[1] + 1.5, observed[2])
-        assert cycle.is_attempted(displaced, foreign=True) and not cycle.is_attempted(displaced)
-
-
-def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, setup, vision):
+    for identity in (target.identity, chosen.identity):
+        assert cycle.is_attempted(identity)
+        assert not cycle.is_attempted((identity[0], identity[1] + 1.5, identity[2]))
+    assert cycle.on_picked().func_code == 60
+    assert cycle.on_next().func_code == 1
+    scene[:] = 215
     _paint_hair(scene)
-    capture, _, _, cal = setup()
-    (obs,) = capture("coarse")["observations"]
-    candidate = obs.candidate
-    edge = 310
-    assert candidate.pick_uv[0] < edge
-    film_mask = np.full(scene.shape[:2], 255, np.uint8)
-    film_mask[:, :edge] = 0
-    chosen = select_fine_target(scene, [candidate], POSE, cal, box_half_mm=4., film_mask=film_mask,
-                                cfg=vision.hair_detector, is_attempted=lambda _: False, passes_gate=lambda _: True)
-    mask = candidate.core_mask.array().copy()
-    left, top, _, _ = candidate.core_mask.bbox
-    mask[:, :edge - left] = 0
-    u, v = contrast_pick_point(mask, candidate.core_mask.contrast_array())
-    assert chosen.status == "ok" and chosen.pick_uv == (u + left, v + top)
-    assert chosen.pick_uv[0] >= edge
+    again = capture("coarse")
+    assert cycle.on_coarse(POSE, again["observations"]).removable_count == 0
+    assert again["observations"][0].status in ("attempted", "failed")
 
 
-def test_large_hair_has_size_fallback_without_changing_slim_reference(scene, setup):
+def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, setup, monkeypatch):
+    _paint_hair(scene)
+    capture, cycle, _, _ = setup()
+    coarse = capture("coarse")
+    (obs,) = coarse["observations"]
+    assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
+    edge = 345
+    assert obs.candidate.pick_uv[0] < edge
+    choose = SmallHairMode._choose_fine
+
+    def cropped(mode, frame, observations, near):
+        film_mask = frame.crop.mask.copy()
+        film_mask[:, :edge] = 0
+        return choose(mode, replace(frame, crop=replace(frame.crop, mask=film_mask)), observations, near)
+
+    monkeypatch.setattr(SmallHairMode, "_choose_fine", cropped)
+    result = capture("fine")
+    chosen = result["fine_result"]
+    assert chosen.status == "ok" and chosen.candidate.pick_uv[0] < edge
+    u, v = map(round, chosen.pick_uv)
+    assert u >= edge and chosen.candidate.core_mask.contains(chosen.pick_uv)
+    assert tuple(scene[v, u]) == BROWN
+
+
+def test_thick_brown_hair_passes_by_span_without_legacy_size_fallback(scene, setup):
     _paint_hair(scene, thickness=17)
     capture, cycle, _, _ = setup()
     coarse = capture("coarse")
-    (obj,) = coarse["foreign"]
+    (obj,) = coarse["foreign_detections"]
     assert not obj.is_hair and obj.thickness_mm > 0.40
+    (obs,) = coarse["observations"]
+    assert obs.rank_value >= 1.5 and obs.status == "eligible"
     assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
-    fine = capture("fine")["fine_result"]
-    assert fine.status == "ok" and fine.pick_uv == obj.pick_uv
+    result = capture("fine")
+    fine = result["fine_result"]
+    assert fine.status == "ok" and obj.core_mask.contains(fine.pick_uv)
+    assert not result["fine_roi"]["relaxed"]
 
 
-def test_foreign_dedup_by_area_and_cross_view_ownership(scene, setup):
+def test_nearby_objects_stay_separate_and_span_ranks_after_cross_view_ownership(scene, setup):
     _paint_hair(scene)
-    cv2.line(scene, (256, 234), (389, 234), BROWN, 8)
-    capture, _, _, _ = setup(_legacy(130, 296, 103, 24))
+    cv2.line(scene, (257, 234), (389, 234), BROWN, 8)
+    cv2.rectangle(scene, (130, 296), (232, 319), (40, 40, 40), -1)
+    capture, cycle, _, _ = setup(_legacy(130, 296, 103, 24))
     result = capture("coarse", scan_path=[POSE, (-1., 0., 0.)], scan=POSE)
-    legacy, foreign = result["observations"]
-    assert legacy.status == "other_view" and foreign.status == "eligible"
-    assert foreign.candidate.source == "foreign"
-    assert foreign.candidate.pick_uv[1] == 234
+    first, second, legacy = result["observations"]
+    assert (first.status, second.status, legacy.status) == ("eligible", "eligible", "other_view")
+    assert first.rank_value > second.rank_value and first.area < second.area
+    assert first.candidate.pick_uv[1] == 210 and second.candidate.pick_uv[1] == 234
+    assert cycle.on_coarse(POSE, result["observations"]).removable_count == 2
+    assert cycle.targets == (first, second)
 
 
 def test_coarse_foreign_uses_reachability(scene, setup):
@@ -314,17 +341,21 @@ def test_coarse_foreign_uses_reachability(scene, setup):
     assert obs.status == "out_of_range"
 
 
-@pytest.mark.parametrize(("key", "value", "reason"), [
-    ("min_length_mm", 20, "short"), ("min_area_mm2", 20, "small"), ("max_thickness_mm", 0.1, "thin"),
+@pytest.mark.parametrize(("key", "value"), [
+    ("min_length_mm", 20), ("min_area_mm2", 20), ("max_thickness_mm", 0.1),
 ])
-def test_foreign_size_gates_are_independent(scene, setup, vision, key, value, reason):
+def test_old_color_size_gates_do_not_override_span(scene, setup, vision, key, value):
     _paint_hair(scene)
+    cv2.line(scene, (460, 210), (492, 210), BROWN, 5)
+    cv2.rectangle(scene, (110, 150), (209, 170), (40, 40, 40), -1)
     pick = replace(vision.foreign_detector.pick, **{key: value})
     config = replace(vision, foreign_detector=replace(vision.foreign_detector, pick=pick))
     capture, _, _, _ = setup(_legacy(110, 150, 100, 21), config=config)
-    old, new = capture("coarse")["observations"]
-    assert old.reason is None and old.status == "eligible"
-    assert new.reason == reason and new.status == "rejected"
+    brown, legacy, short = capture("coarse")["observations"]
+    assert brown.candidate.pick_uv[1] == 210 and brown.candidate.pick_uv[0] < 400
+    assert legacy.candidate.pick_uv[1] == 160
+    assert all(o.reason is None and o.status == "eligible" and o.rank_value >= 1.5 for o in (brown, legacy))
+    assert short.candidate.pick_uv[0] > 450 and short.reason == "tiny" and short.rank_value < 1.5
 
 
 @pytest.mark.parametrize("pick", [
@@ -451,19 +482,19 @@ def _simulate_removal(image, candidate, offset):
     image[y:bottom, x:right] = cv2.inpaint(image[y:bottom, x:right], mask, 4, cv2.INPAINT_TELEA)
 
 
-def _write_simulation(rows, tiles):
+def _write_simulation(rows, tiles, output):
     columns = ["attempt", "view", "image", "target_id", "coarse_source", "coarse_xyz",
                "fine_status", "fine_reason", "fine_source", "fine_xyz", "fine_pick_px",
                "fine_distance_mm", "tool1_xyz", "tool2_xyz", "coarse_detection_ms",
                "coarse_foreign_ms", "fine_detection_ms", "fine_foreign_ms", "sample_ids", "sample_coarse_distances_mm"]
-    with Path(".t193_sim.csv").open("w", newline="", encoding="utf-8") as stream:
+    with (output / "t193_sim.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
     cols = 5
     tiles += [np.full_like(tiles[0], 32) for _ in range(-len(tiles) % cols)]
     sheet = np.vstack([np.hstack(tiles[n:n + cols]) for n in range(0, len(tiles), cols)])
-    assert cv2.imwrite(".t193_sim.jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 94])
+    assert cv2.imwrite(str(output / "t193_sim.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 94])
 
 
 def _match_user_samples(rows, radius):
@@ -484,7 +515,7 @@ def _match_user_samples(rows, radius):
               f"{row['fine_status'] if distance <= radius else 'unmatched'}")
 
 
-def test_run3_full_tray_simulation(vision, monkeypatch):
+def test_run3_full_tray_simulation(vision, monkeypatch, tmp_path):
     run = FIELD / "20261210_run3"
     cal_path = FIELD / "film_window/camera.yaml"
     if not cal_path.is_file() or not (run / "events.jsonl").is_file():
@@ -571,7 +602,7 @@ def test_run3_full_tray_simulation(vision, monkeypatch):
               f"-> {rows[-1]['fine_source']} {target.target.xyz[:2]} {distance}")
         if reply.func_code == 3:
             candidate = outcome.candidate
-            if candidate.source == "foreign":
+            if candidate.core_mask is not None:
                 assert candidate.core_mask.contains(outcome.pick_uv)
             else:
                 assert cv2.pointPolygonTest(np.asarray(candidate.polygon, np.int32), outcome.pick_uv, False) >= 0
@@ -585,14 +616,16 @@ def test_run3_full_tray_simulation(vision, monkeypatch):
             reply = cycle.on_next()
     assert rows, "整盘仿真没有生成精拍尝试"
     _match_user_samples(rows, vision.foreign_detector.pick.skip_radius_mm)
-    _write_simulation(rows, tiles)
+    _write_simulation(rows, tiles, tmp_path)
     sent = [row for row in rows if row["tool1_xyz"] is not None]
     print("coarse timings", coarse_times)
     print("fine timings", [(row["fine_detection_ms"], row["fine_foreign_ms"]) for row in rows])
-    assert reply.func_code == 9
-    assert 20 <= len(rows) <= 26 and 20 <= len(sent) <= 26
-    assert initial_counts[2] == (8, 8, 10)
+    assert (reply.func_code, cycle.state) == (9, State.DONE)
+    assert len(rows) == len(sent) == 23
+    assert initial_counts == {1: (1, 1, 2), 2: (2, 2, 3), 3: (6, 6, 8),
+                              4: (6, 6, 8), 5: (5, 5, 6), 6: (3, 3, 4)}
     assert "coarse_limit" not in coarse_reasons and "cap" not in coarse_reasons
-    assert sum(row["view"] == 2 for row in sent) == 8
+    assert [sum(row["view"] == view for row in sent) for view in initial_counts] == [1, 2, 6, 6, 5, 3]
+    assert len({row["target_id"] for row in sent}) == len(sent)
     for a, b in combinations(sent, 2):
         assert math.dist(a["fine_xyz"][:2], b["fine_xyz"][:2]) >= 1, (a["attempt"], b["attempt"])

@@ -392,9 +392,18 @@ def test_field_regression(vision_config):
         assert observations
         window = result["film_window_outline"]
         for observation in observations:
-            x0, y0, x1, y1 = observation.candidate.bbox
-            for point in ((x0, y0), (x1 - 1, y0), (x1 - 1, y1 - 1), (x0, y1 - 1)):
+            candidate = observation.candidate
+            # 斜边附近的外接矩形角可以在内框外，检查真正参与识别和扎点的像素。
+            core = candidate.core_mask
+            if core is None:
+                points = candidate.polygon
+            else:
+                y, x = np.nonzero(core.array())
+                points = zip((x + core.bbox[0]).tolist(), (y + core.bbox[1]).tolist())
+                assert core.contains(candidate.pick_uv)
+            for point in points:
                 assert cv2.pointPolygonTest(window.inset, point, False) >= 0
+            assert window.contains(candidate.pick_uv)
         if stage == "coarse":
             coarse_reference = worker._film_window.fit_frame(image, pose, cal).film_pose
             continue

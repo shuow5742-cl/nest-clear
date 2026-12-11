@@ -10,7 +10,7 @@ from ..fine import fine_roi_box, select_fine_target
 from ..foreign import BBox, INSET_EROSION_PX, detect_foreign
 from ..hair import HairCandidate
 from ..hair_integration import gate_reason_text, observation_rank
-from ..small_objects import clipped_pick, observe, outline_mask
+from ..small_objects import clipped_pick, measured_mask, observe, outline_mask
 from .frame import HairFrame, detect_legacy, enforce_window, project_foreign, stub_observation
 
 
@@ -130,7 +130,11 @@ class SmallHairMode:
             return
         film = frame.crop.mask if frame.crop is not None else None
         for obj in objects:
-            if obj.kind == 'blue' or (mask := outline_mask(obj.contour, frame.image.shape)) is None:
+            if obj.kind == 'blue':
+                continue
+            mask = (measured_mask(obj.core_mask) if obj.core_mask is not None
+                    else outline_mask(obj.contour, frame.image.shape))
+            if mask is None:
                 continue
             x, y, right, bottom = mask.box
             anchor = (x + right) / 2, (y + bottom) / 2
