@@ -196,7 +196,7 @@ vision:
   small_hair:  # 小毛候选提取、异物度量和精定位框。
     fine_box_half_mm: 4.0
     objects:
-      pick_min_span_mm: 1.5  # 粗拍可挑的掩膜凸包直径，mm
+      pick_min_span_mm: 2.0  # 粗拍可挑的掩膜凸包直径，mm；2026-12-11 用户要求收紧，原 1.5
       fine_min_span_mm: 0.8  # 精拍复认圈内允许看见较短的一截，mm
       min_depth: 0.12  # 粗拍吸光下限，配合两侧吸光门保留淡毛和纤维
       fine_min_depth: 0.10  # 仅在精拍复认圈内使用的吸光下限
@@ -226,6 +226,10 @@ vision:
       edge_max_gray: 0.25  # 只有蓝红吸光差较低才用两侧判灰边
       edge_od_floor: 0.01  # 限制低反差时的噪声分母
       edge_gray_floor: 0.02  # 限制低吸光时的颜色比分母
+      clump_max_fill: 0.15  # 掩膜面积 mm² / 跨度²，大于此值才可能是缩成一团
+      clump_max_tort: 1.8  # 骨架长度 / 跨度，大于此值才可能是缩成一团
+      clump_side_drop_min: 0.04  # 骨架取样点两侧较弱一侧的吸光差达标下限
+      clump_min_side_ok: 0.60  # 两侧达标取样点比例下限，低于此值才判为缩成一团（原型 0.70，按实拍真毛小调为 0.60）
     hair_detector:  # 旧检测只提取候选，兼容旧键。像素项按一代参考尺度换算。
       expected_um_per_px: 26.2  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 23.6
       scale_tolerance: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05

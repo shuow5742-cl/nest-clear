@@ -175,6 +175,10 @@ class SmallObjectsConfig:
     edge_max_gray: float = 0.25  # 蓝红相对吸光差较低时才检查是否为灰膜
     edge_od_floor: float = 0.01  # 低反差时限制噪声归一化的分母
     edge_gray_floor: float = 0.02  # 低吸光时限制颜色比的分母
+    clump_max_fill: float = 0.15  # 掩膜面积/跨度²大于此值才可能是缩成一团
+    clump_max_tort: float = 1.8  # 骨架长度/跨度大于此值才可能是缩成一团
+    clump_side_drop_min: float = 0.04  # 骨架取样点两侧较弱侧吸光差的合格下限
+    clump_min_side_ok: float = 0.60  # 两侧均达标的骨架取样点比例低于此值才判为团块
 
 
 @dataclass(frozen=True)
@@ -762,9 +766,11 @@ def _small_objects_config(value: Any) -> SmallObjectsConfig:
         _fail(f"{path}.depth_ring_outer_mm", "须大于 depth_ring_inner_mm")
     if data["depth_percentile"] > 100 or data["ridge_max_eigen_ratio"] > 1 or data["ridge_max_growth"] <= 1:
         _fail(path, "深度分位须不超过 100，特征值比须不超过 1，接全倍率须大于 1")
-    for key in ("edge_max_asym", "edge_max_gray"):
+    for key in ("edge_max_asym", "edge_max_gray", "clump_max_fill", "clump_min_side_ok"):
         if data[key] > 1:
             _fail(f"{path}.{key}", "须不超过 1")
+    if data["clump_max_tort"] < 1:
+        _fail(f"{path}.clump_max_tort", "须不小于 1")
     return SmallObjectsConfig(**data, **options)
 
 

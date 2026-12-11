@@ -85,6 +85,12 @@ def _trim(box: BBox, pixels: np.ndarray) -> Mask:
     return Mask((left + x, top + y, left + x + w, top + y + h), pixels[y:y + h, x:x + w])
 
 
+def measured_mask(core: CoreMask) -> Mask | None:
+    """保留检测器已经测出的实心像素，闭环内部的背景不能当作扎点。"""
+    pixels = core.array()
+    return _trim(core.bbox, pixels) if pixels.any() else None
+
+
 def _edge_features(image: np.ndarray, mask: Mask, scale: float, cfg: SmallObjectsConfig,
                    skeleton: np.ndarray | None = None) -> EdgeFeatures | None:
     if skeleton is None:
@@ -143,17 +149,34 @@ def _merge(masks: list[Mask], gap: int, shape: tuple[int, ...]) -> list[Mask]:
     return result
 
 
-def _depth(image: np.ndarray, mask: Mask, inner: int, outer: int, percentile: float) -> float:
+def _absorbance(image: np.ndarray, mask: Mask, inner: int, outer: int) -> np.ndarray | None:
     box = _expand(mask.box, outer, image.shape)
     seed = mask.placed(box)
     ring = cv2.subtract(cv2.dilate(seed, _kernel(outer)), cv2.dilate(seed, _kernel(inner)))
     patch = image[_slice(box)]
     if not ring.any():
-        return 0.0  # 整个邻域被占满时没有独立背景，不能据此判为深色。
+        return None  # 整个邻域被占满时没有独立背景，不能据此判为深色。
     background = np.maximum(np.median(patch[ring != 0], axis=0), 1)
     core = np.maximum(patch[seed != 0], 1)
     absorbance = np.log10(background / core)
-    return float(np.percentile(absorbance.mean(axis=-1) if image.ndim == 3 else absorbance, percentile))
+    return absorbance.mean(axis=-1) if image.ndim == 3 else absorbance
+
+
+def _depth(image: np.ndarray, mask: Mask, inner: int, outer: int, percentile: float) -> float:
+    pixels = _absorbance(image, mask, inner, outer)
+    return float(np.percentile(pixels, percentile)) if pixels is not None else 0.
+
+
+def _without_bright_holes(mask: Mask, absorbance: np.ndarray, minimum: float) -> Mask:
+    """旧检测只给外轮廓。保留外沿，去掉被暗像素封闭的亮背景。"""
+    weak = absorbance < minimum
+    if not weak.any() or weak.all():
+        return mask
+    background = np.ones((mask.pixels.shape[0] + 2, mask.pixels.shape[1] + 2), np.uint8)
+    inside = background[1:-1, 1:-1]
+    inside[mask.pixels != 0] = weak
+    cv2.floodFill(background, None, (0, 0), 0, flags=4)
+    return Mask(mask.box, mask.pixels & (255 - 255 * inside))
 
 
 def diameter(points: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
@@ -321,7 +344,8 @@ def _pick_scores(mask: Mask, seed: Mask, a: np.ndarray, b: np.ndarray, cfg: Hair
     scores = np.zeros(pixels.shape, np.float32)
     # thick_central 的乘积沿跨度轴居中。原候选始终优先，裁框后才允许落在接出的脊上。
     scores[y, x] = thick ** cfg.thick_pow * central ** cfg.central_pow
-    scores[_slice(seed.box, mask.box[:2])] += (seed.pixels != 0) * 2
+    region = _slice(seed.box, mask.box[:2])
+    scores[region] += ((seed.pixels != 0) & (pixels[region] != 0)) * 2
     return scores
 
 
@@ -335,11 +359,27 @@ def clipped_pick(candidate: SmallObjectCandidate, pixels: np.ndarray, x: int, y:
 
 
 def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, hair: HairDetectConfig,
-             pose: tuple[float, float, float], calibration: Calibration, *, depth: float = 0.,
-             edge_check: tuple[np.ndarray, SmallObjectsConfig] | None = None) -> Observation:
+             pose: tuple[float, float, float], calibration: Calibration, *, image: np.ndarray,
+             cfg: SmallObjectsConfig, fine_local: bool = False, depth: float = 0.) -> Observation:
     pixels = mask.pixels
     contours, _ = cv2.findContours(pixels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     span, a, b = diameter(np.concatenate(contours))
+    span *= scale
+    reason = 'tiny' if span < min_span else 'pale' if not dark else None
+    skeleton = skeletonize(pixels != 0)
+    if reason is None and not fine_local:
+        features = _edge_features(image, mask, scale, cfg, skeleton)
+        if features is not None:
+            reason = features.coarse_rejection(cv2.countNonZero(pixels) * scale**2,
+                                               int(np.count_nonzero(skeleton)), span, scale, cfg)
+    if reason is None:
+        # 扎点掩膜去掉外轮廓内封闭的亮背景，跨度和边缘判定仍用识别掩膜。
+        inner = round(cfg.depth_ring_inner_mm / scale)
+        outer = max(inner + 1, round(cfg.depth_ring_outer_mm / scale))
+        absorbance = _absorbance(image, mask, inner, outer)
+        if absorbance is not None:
+            minimum = cfg.fine_min_depth if fine_local else cfg.min_depth
+            mask = _without_bright_holes(mask, absorbance, minimum)
     scores = _pick_scores(mask, seed, a, b, hair)
     v, u = np.unravel_index(scores.argmax(), scores.shape)
     left, top = mask.box[:2]
@@ -349,19 +389,11 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
     # 暴露判定仍使用候选轮廓。面积、精拍和扎点均使用完整掩膜，含断开的片段。
     main = next(contour for contour in contours if cv2.pointPolygonTest(contour, (int(u), int(v)), False) >= 0)
     outline = tuple(map(tuple, (main.reshape(-1, 2) + [left, top]).tolist()))
-    core = CoreMask(mask.box, pixels.tobytes())
-    skeleton = skeletonize(pixels != 0)
+    core = CoreMask(mask.box, mask.pixels.tobytes())
     length = _skeleton_length(skeleton)
-    area = cv2.countNonZero(pixels)
+    area = cv2.countNonZero(mask.pixels)
     candidate = SmallObjectCandidate(pick, None, outline, mask.box, anchor, length, area,
                                      None, None, None, SOURCE, core, scores.tobytes(), depth)
-    span *= scale
-    reason = 'tiny' if span < min_span else 'pale' if not dark else None
-    if reason is None and edge_check is not None:
-        image, cfg = edge_check
-        features = _edge_features(image, mask, scale, cfg, skeleton)
-        if features is not None and features.rejects(cfg):
-            reason = 'edge'
     target = ModuleTarget(PixelTarget(*pick, 1.0, candidate), pixel_to_module(*pick, pose, calibration))
     return Observation(target, pixel_to_module(*anchor, pose, calibration), candidate,
                        length * scale, area * scale**2, reason, 'rejected' if reason else 'eligible', span)
@@ -402,13 +434,13 @@ def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.
     for mask, seed in zip(grown, seeds):
         if not near_mask(mask):
             result.append(_measure(mask, seed, scale, cfg.pick_min_span_mm, True, hair, pose, calibration,
-                                   edge_check=(image, cfg)))
+                                   image=image, cfg=cfg))
             continue
         # 只放宽确认圈内的对象。用原掩膜测深，接出来的浅脊不稀释原异物的证据。
         depth = depth_of(seed)
         result.append(_measure(mask, seed, scale, cfg.fine_min_span_mm, depth >= cfg.fine_min_depth,
-                               hair, pose, calibration, depth=depth))
+                               hair, pose, calibration, image=image, cfg=cfg, fine_local=True, depth=depth))
     for mask in pale:
         span = cfg.fine_min_span_mm if near_mask(mask) else cfg.pick_min_span_mm
-        result.append(_measure(mask, mask, scale, span, False, hair, pose, calibration))
+        result.append(_measure(mask, mask, scale, span, False, hair, pose, calibration, image=image, cfg=cfg))
     return result

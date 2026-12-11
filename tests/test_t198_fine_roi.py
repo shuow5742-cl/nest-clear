@@ -92,7 +92,13 @@ def test_legacy_roi_with_color_off_and_full_frame_when_no_target(setup, monkeypa
     local = capture()
     assert local["fine_roi"] == {"bbox_px": (382, 278, 839, 735), "relaxed": False}
     assert spy.call_args.args[0].shape[1] < full_shape[1]
-    assert local["fine_result"] == full["fine_result"]
+    assert "foreign" not in full and "foreign" not in local
+    assert full["fine_roi"] == {"bbox_px": None, "relaxed": False}
+    whole, cropped = full["fine_result"], local["fine_result"]
+    assert whole.status == cropped.status == "ok"
+    assert whole.pick_uv == cropped.pick_uv
+    assert whole.target_xyz == cropped.target_xyz and whole.identity == cropped.identity
+    assert whole.candidate.core_mask == cropped.candidate.core_mask
     assert len(local["observations"]) == 1 < len(full["observations"])
 
 
@@ -101,15 +107,32 @@ def test_thick_long_hair_passes_on_first_round(setup, monkeypatch):
     _, cycle, capture = make_worker(setup, monkeypatch, legacy=False)
     cv2.line(image, (534, 506), (686, 506), BROWN, 17)
     coarse = capture("coarse")
-    (obj,) = coarse["foreign"]
+    (obj,) = coarse["foreign_detections"]
     assert not obj.is_hair
     (target,) = coarse["observations"]
     assert target.reason is None
     cycle.current_target = lambda: target
     fine = capture()
     assert fine["fine_result"].status == "ok"
-    assert fine["fine_result"].pick_uv == obj.pick_uv
+    assert obj.core_mask.contains(fine["fine_result"].pick_uv)
+    assert fine["fine_result"].pick_uv == target.candidate.pick_uv
     assert not fine["fine_roi"]["relaxed"]
+
+
+@pytest.mark.parametrize("foreign_enabled", [True, False])
+def test_closed_hair_keeps_a_real_pick_with_legacy_detection(setup, monkeypatch, foreign_enabled):
+    image, _, _, _ = setup
+    _, cycle, capture = make_worker(setup, monkeypatch, foreign_enabled=foreign_enabled)
+    cv2.ellipse(image, CENTER, (99, 19), 0, 0, 360, BROWN, 5)
+    (target,) = capture("coarse")["observations"]
+    assert target.status == "eligible"
+    assert not target.candidate.core_mask.contains(CENTER)
+    cycle.current_target = lambda: target
+    fine = capture()["fine_result"]
+    assert fine.status == "ok"
+    for pick in (target.candidate.pick_uv, fine.pick_uv):
+        u, v = map(round, pick)
+        assert tuple(image[v, u]) == BROWN
 
 
 def test_nearest_mask_handles_truncated_coarse_hair_and_breaks_ties_by_pick(setup, monkeypatch):
@@ -134,15 +157,16 @@ def test_nearest_mask_handles_truncated_coarse_hair_and_breaks_ties_by_pick(setu
     assert tied.candidate is closer_pick
 
 
-@pytest.mark.parametrize(("color", "source", "relaxed", "status"), [
-    (BROWN, "foreign", False, "ok"),
-    ((140, 147, 157), "foreign", True, "ok"),
-    ((140, 147, 157), "cv-dark", True, "ok"),
-    ((151, 151, 151), "foreign", True, "fine_rejected"),
+@pytest.mark.parametrize(("color", "source", "legacy", "relaxed", "status"), [
+    (BROWN, "foreign", True, False, "ok"),
+    ((140, 147, 157), "foreign", False, True, "ok"),
+    ((140, 147, 157), "cv-dark", False, True, "ok"),
+    ((183, 183, 183), "foreign", True, True, "fine_rejected"),
+    ((140, 147, 157), "cv-dark", True, False, "ok"),
 ])
-def test_relax_only_when_first_round_has_no_usable_candidate(setup, monkeypatch, color, source, relaxed, status):
+def test_relax_only_when_first_round_has_no_usable_candidate(setup, monkeypatch, color, source, legacy, relaxed, status):
     image, _, cal, _ = setup
-    _, cycle, capture = make_worker(setup, monkeypatch)
+    _, cycle, capture = make_worker(setup, monkeypatch, legacy=legacy)
     target_at(cycle, cal, CENTER, source)
     cv2.line(image, (550, 506), (670, 506), color, 7)
     spy = Mock(wraps=small.detect_foreign)
@@ -151,3 +175,9 @@ def test_relax_only_when_first_round_has_no_usable_candidate(setup, monkeypatch,
     assert result["fine_result"].status == status
     assert result["fine_roi"]["relaxed"] is relaxed
     assert [call.kwargs["relaxed"] for call in spy.call_args_list] == ([False, True] if relaxed else [False])
+    if not legacy:
+        # 首轮看不见这根淡毛，验证放宽真的补回，而非只验证调用次数。
+        assert len(result["foreign_detections"]) == 1
+        assert result["fine_result"].candidate.core_mask.contains(result["fine_result"].pick_uv)
+    elif source == "cv-dark":
+        assert result["foreign_detections"] == ()
