@@ -369,8 +369,9 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
     skeleton = skeletonize(pixels != 0)
     if reason is None and not fine_local:
         features = _edge_features(image, mask, scale, cfg, skeleton)
-        if features is not None and features.rejects(cfg):
-            reason = 'edge'
+        if features is not None:
+            reason = features.coarse_rejection(cv2.countNonZero(pixels) * scale**2,
+                                               int(np.count_nonzero(skeleton)), span, scale, cfg)
     if reason is None:
         # 扎点掩膜去掉外轮廓内封闭的亮背景，跨度和边缘判定仍用识别掩膜。
         inner = round(cfg.depth_ring_inner_mm / scale)

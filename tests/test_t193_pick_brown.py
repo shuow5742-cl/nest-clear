@@ -621,11 +621,11 @@ def test_run3_full_tray_simulation(vision, monkeypatch, tmp_path):
     print("coarse timings", coarse_times)
     print("fine timings", [(row["fine_detection_ms"], row["fine_foreign_ms"]) for row in rows])
     assert (reply.func_code, cycle.state) == (9, State.DONE)
-    assert len(rows) == len(sent) == 23
-    assert initial_counts == {1: (1, 1, 2), 2: (2, 2, 3), 3: (6, 6, 8),
-                              4: (6, 6, 8), 5: (5, 5, 6), 6: (3, 3, 4)}
+    assert len(rows) == len(sent) == 8
+    assert initial_counts == {1: (1, 1, 2), 2: (1, 1, 2), 3: (1, 1, 2),
+                              4: (1, 1, 2), 5: (3, 3, 4), 6: (1, 1, 2)}
     assert "coarse_limit" not in coarse_reasons and "cap" not in coarse_reasons
-    assert [sum(row["view"] == view for row in sent) for view in initial_counts] == [1, 2, 6, 6, 5, 3]
+    assert [sum(row["view"] == view for row in sent) for view in initial_counts] == [1, 1, 1, 1, 3, 1]
     assert len({row["target_id"] for row in sent}) == len(sent)
     for a, b in combinations(sent, 2):
         assert math.dist(a["fine_xyz"][:2], b["fine_xyz"][:2]) >= 1, (a["attempt"], b["attempt"])

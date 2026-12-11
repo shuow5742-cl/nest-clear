@@ -15,12 +15,32 @@ class EdgeFeatures:
     ratio: float
     asym: float
     gray: float
+    side_ok: float = 1.0
 
     def weak_sides(self, cfg: SmallObjectsConfig) -> bool:
         return self.ratio < cfg.edge_min_ratio or self.asym > cfg.edge_max_asym
 
     def rejects(self, cfg: SmallObjectsConfig) -> bool:
         return self.gray < cfg.edge_max_gray and self.weak_sides(cfg)
+
+    def is_clump(self, area_mm2: float, skel_px: int, span_mm: float, scale: float,
+                 cfg: SmallObjectsConfig) -> bool:
+        """面积占比高、骨架迂曲且两侧吸光差不够稳定时，判为不舒展团块。"""
+        if span_mm <= 0:
+            return False
+        fill = area_mm2 / span_mm**2
+        tort = (skel_px * scale) / span_mm
+        return (fill > cfg.clump_max_fill and tort > cfg.clump_max_tort
+                and self.side_ok < cfg.clump_min_side_ok)
+
+    def coarse_rejection(self, area_mm2: float, skel_px: int, span_mm: float, scale: float,
+                         cfg: SmallObjectsConfig) -> str | None:
+        """粗拍边缘和团块判定：先判边缘，通过后再判是否缩成一团。"""
+        if self.rejects(cfg):
+            return 'edge'
+        if self.is_clump(area_mm2, skel_px, span_mm, scale, cfg):
+            return 'clump'
+        return None
 
 
 def _normals(skeleton: np.ndarray, ys: np.ndarray, xs: np.ndarray, radius: int):
@@ -84,4 +104,5 @@ def edge_features(image: np.ndarray, padded: np.ndarray, skeleton: np.ndarray, o
     if image.ndim == 3:
         color = od[padded != 0].mean(axis=0) - np.median(od[ring], axis=0)
         chroma = (color[0] - color[2]) / max(float(color.mean()), cfg.edge_gray_floor)
-    return EdgeFeatures(float(ratio), float(asym), float(chroma))
+    side_ok = float(np.mean(weaker > cfg.clump_side_drop_min))
+    return EdgeFeatures(float(ratio), float(asym), float(chroma), side_ok)
