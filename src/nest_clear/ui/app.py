@@ -807,10 +807,12 @@ class App:
         self.exposure_gate_button = tk.Button(mode_controls, text='裸露筛选（层下/难挑不挑）：关',
                                          command=self.toggle_exposure_gate)
         self.exposure_gate_button.grid(row=0, column=0, sticky='e')
+        self.hair_mode_button = tk.Button(mode_controls, text='当前：小毛', command=self.toggle_hair_mode)
+        self.hair_mode_button.grid(row=1, column=0, sticky='e')
         self.film_reason = self.label(mode_controls, '', fg=MUTED)
-        self.film_reason.grid(row=1, column=0, sticky='e')
+        self.film_reason.grid(row=2, column=0, sticky='e')
         self.covered_count_label = self.label(mode_controls, '', fg=MUTED)
-        self.covered_count_label.grid(row=2, column=0, sticky='e')
+        self.covered_count_label.grid(row=3, column=0, sticky='e')
         reply = self.card(left, '最近应答', 2, 0, columnspan=2)
         self.reply_table = self.table_widget(reply, ('时间', 'Task_ID', '功能码', '原因'),
                                              (150, 65, 85, 120), stretch=('原因',), height=5)
@@ -3394,6 +3396,10 @@ class App:
         from nest_clear import exposure_gate_mode
         self._toggle_tray_mode(exposure_gate_mode, 'exposure_gate_change')
 
+    def toggle_hair_mode(self):
+        from nest_clear import hair_mode
+        self._toggle_tray_mode(hair_mode, 'hair_mode_change')
+
     def _toggle_tray_mode(self, mode, event):
         from nest_clear.record.events import EventRecorder
         try:
@@ -3461,6 +3467,7 @@ class App:
                          fg=COLORS['green'] if item.get('ok') else COLORS['red'] if item else MUTED)
         from nest_clear.film_mode import may_change_mode, read_mode, tray_active
         from nest_clear.exposure_gate_mode import read_mode as read_exposure_gate
+        from nest_clear.hair_mode import read_mode as read_big_hair
         from nest_clear.repeat_position_mode import read_mode as read_repeat_position
         try:
             enabled = read_mode(self.directory)
@@ -3501,6 +3508,17 @@ class App:
             bg='#fef0c7' if exposure_enabled else WHITE,
             fg='#b00020' if exposure_enabled else '#222222',
             disabledforeground='#b00020' if exposure_enabled else '#777777',
+            state='normal' if allowed else 'disabled',
+        )
+        try:
+            big_hair = read_big_hair(self.directory)
+        except (OSError, ValueError):
+            big_hair = False
+        self.hair_mode_button.config(
+            text='当前：' + ('大毛' if big_hair else '小毛'),
+            bg='#fef0c7' if big_hair else WHITE,
+            fg='#b00020' if big_hair else '#222222',
+            disabledforeground='#b00020' if big_hair else '#777777',
             state='normal' if allowed else 'disabled',
         )
         if allowed:

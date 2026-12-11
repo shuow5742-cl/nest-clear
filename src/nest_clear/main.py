@@ -103,7 +103,7 @@ class ProductionAssembly:
         pass
 
     def detector(self, config, calibration, path):
-        detector = HairDetector(config.vision.hair_detector, calibration, path[0][2], config.vision.scale_z_bin_mm)
+        detector = HairDetector(config.vision.small_hair_settings.hair_detector, calibration, path[0][2], config.vision.scale_z_bin_mm)
         for z in {point[2] for point in path}:
             detector.for_z(z)
         return detector
@@ -145,7 +145,7 @@ def write_meta(events: EventRecorder, config_path: Path, calibration_path: Path,
                     parameters = detector.for_z(z)
                 else:
                     scale = scale_um_per_px(calibration, calibration.plane_z, z)
-                    parameters = scaled(replace(config.vision.hair_detector, um_per_px=scale))
+                    parameters = scaled(replace(config.vision.small_hair_settings.hair_detector, um_per_px=scale))
                 scales.append({"z_mm": z, "um_per_px": parameters.um_per_px,
                                "parameters": asdict(parameters)})
             except Exception as exc:
@@ -298,7 +298,7 @@ class Application:
             self.events.stop_main_preview = self.main_preview.stop
             if config.tool_calibration.enabled:
                 self.calib_camera = CalibCameraWorker(config.tool_calibration.cameras, timeout_s=config.capture_timeout_s, events=self.events)
-            detector = detector or (HairDetector(config.vision.hair_detector, calibration, config.scan.z, config.vision.scale_z_bin_mm) if config.vision.detector == "hair" else StubDetector([PixelTarget(*pixel) for pixel in config.vision.pixels]))
+            detector = detector or (HairDetector(config.vision.small_hair_settings.hair_detector, calibration, config.scan.z, config.vision.scale_z_bin_mm) if config.vision.detector == "hair" else StubDetector([PixelTarget(*pixel) for pixel in config.vision.pixels]))
             write_meta(self.events, Path(config_path), calibration_path, config, self.camera, detector, self.path, self.calib_camera, assembly)
             vision = VisionWorker(
                 detector, calibration, config.vision.dedup_radius_mm, config.vision.max_targets, config.vision,

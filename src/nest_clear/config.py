@@ -110,10 +110,10 @@ class ForeignPickConfig:
 
 
 @dataclass(frozen=True)
-class ForeignDetectorConfig:
-    """保存异物识别和颜色法挑取的判据。"""
+class BigForeignDetectorConfig:
+    """7939591 的大毛异物显示门槛。"""
 
-    enabled: bool = False
+    enabled: bool = True
     min_length_mm: float = 0.2
     brown_strength_clean: float = 0.14
     brown_strength_normal: float = 0.18
@@ -125,6 +125,13 @@ class ForeignDetectorConfig:
     black_strength: float = 0.9
     black_max_clutter: float = 0.08
     black_max_length_mm: float = 3.0
+
+
+@dataclass(frozen=True)
+class ForeignDetectorConfig(BigForeignDetectorConfig):
+    """小毛模式的颜色法识别与挑取门槛。"""
+
+    enabled: bool = False
     pale_max_sharpness: float = 0.030
     pale_soft_max_d90: float = 0.32
     pale_max_hue_ratio: float = 0.32
@@ -132,6 +139,12 @@ class ForeignDetectorConfig:
     pale_keep_min_aspect: float = 7.0
     pale_keep_min_sharpness: float = 0.068
     pick: ForeignPickConfig = field(default_factory=ForeignPickConfig)
+
+
+@dataclass(frozen=True)
+class SmallHairConfig:
+    hair_detector: HairDetectConfig
+    fine_box_half_mm: float
 
 
 @dataclass(frozen=True)
@@ -164,6 +177,13 @@ class VisionConfig:
     film_window: FilmWindowConfig = field(default_factory=FilmWindowConfig)
     foreign_detector: ForeignDetectorConfig = field(default_factory=ForeignDetectorConfig)
     tool_check_enabled: bool = True
+    small_hair: SmallHairConfig | None = None
+    big_foreign_detector: BigForeignDetectorConfig = field(default_factory=BigForeignDetectorConfig)
+
+    @property
+    def small_hair_settings(self) -> SmallHairConfig:
+        # 旧配置只有一套旧 hair 参数，沿用原先的小毛行为。
+        return self.small_hair or SmallHairConfig(self.hair_detector, self.fine_box_half_mm)
 
 
 @dataclass(frozen=True)
@@ -547,9 +567,8 @@ def _exposure_gate_config(value: Any) -> ExposureGateConfig:
     return ExposureGateConfig(**data)
 
 
-def _hair_config(value: Any) -> HairDetectConfig:
+def _hair_config(value: Any, path: str = "vision.hair_detector") -> HairDetectConfig:
     """Validate optional reference-pixel tuning without silently accepting typos."""
-    path = "vision.hair_detector"
     if not isinstance(value, dict):
         _fail(path, "应为映射")
     data = dict(value)
@@ -675,14 +694,14 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     return parsed
 
 
-def _foreign_detector_config(value: Any) -> ForeignDetectorConfig:
+def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:
     """拒绝未知字段、非有限数值和无效门限。"""
-    path = "vision.foreign_detector"
+    path = "vision.big_foreign_detector" if big else "vision.foreign_detector"
     if not isinstance(value, dict):
         _fail(path, "应为映射")
     if any(not isinstance(key, str) for key in value):
         _fail(path, "字段名应为字符串")
-    defaults = ForeignDetectorConfig()
+    defaults = BigForeignDetectorConfig() if big else ForeignDetectorConfig()
     keys = [item.name for item in fields(defaults)]
     data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
     if type(data["enabled"]) is not bool:
@@ -712,7 +731,7 @@ def _foreign_detector_config(value: Any) -> ForeignDetectorConfig:
         for key in pick_keys[1:]:
             pick[key] = _number(pick[key], f"{pick_path}.{key}", positive=True)
         data["pick"] = ForeignPickConfig(**pick)
-    return ForeignDetectorConfig(**data)
+    return type(defaults)(**data)
 
 
 def _film_window_config(value: Any, config_path: str | Path) -> FilmWindowConfig:
@@ -1192,11 +1211,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         vision_data.setdefault("exposure_gate", {})
         vision_data.setdefault("film_window", {})
         vision_data.setdefault("foreign_detector", {})
+        vision_data.setdefault("big_foreign_detector", {})
         vision_data.setdefault("tool_check_enabled", True)
     v = _mapping(
         vision_data,
         "vision",
-        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_enabled", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector"],
+        ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_enabled", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector", "big_foreign_detector"]
+        + (["small_hair"] if isinstance(vision_data, dict) and "small_hair" in vision_data else []),
     )
     film_window = _film_window_config(v["film_window"], path)
     if film_window.enabled and v["detector"] == "hair":
@@ -1301,6 +1322,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         region = tuple(_vector(region_data[axis], f"vision.pick_region_mm.{axis}", 2) for axis in ("x", "y"))
         if any(low >= high for low, high in region):
             _fail("vision.pick_region_mm", "矩形每个轴的最小值必须小于最大值")
+    small_hair = None
+    if "small_hair" in v:
+        small = _mapping(v["small_hair"], "vision.small_hair", ["hair_detector", "fine_box_half_mm"])
+        small_hair = SmallHairConfig(
+            _hair_config(small["hair_detector"], "vision.small_hair.hair_detector"),
+            _number(small["fine_box_half_mm"], "vision.small_hair.fine_box_half_mm", True),
+        )
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],
         _hair_config(v["hair_detector"]), v["detector"], v["allow_placeholder_calibration"],
@@ -1311,6 +1339,8 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         film_window=film_window,
         foreign_detector=_foreign_detector_config(v["foreign_detector"]),
         tool_check_enabled=v["tool_check_enabled"],
+        small_hair=small_hair,
+        big_foreign_detector=_foreign_detector_config(v["big_foreign_detector"], big=True),
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))

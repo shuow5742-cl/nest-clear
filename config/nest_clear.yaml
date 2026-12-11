@@ -79,7 +79,20 @@ supervisor:  # 父程序轮询和主程序活性监控
   startup_grace_s: 60.0  # 启动后等待首个活性点的最长时间，秒，留出设备预检时间
   child_command: [.venv/bin/python, -m, nest_clear.main, --config, config/nest_clear.yaml]  # 主程序命令及参数
 vision:
-  foreign_detector:  # 正常生产中已定位内框的异物识别。
+  big_foreign_detector:  # 大毛模式专用，粗拍异物显示。
+    enabled: true
+    min_length_mm: 0.2  # 最小外接旋转矩形的最长边，单位 mm。
+    brown_strength_clean: 0.14  # 周围干净时的棕色吸光差门限。
+    brown_strength_normal: 0.18  # 周围一般时的棕色吸光差门限。
+    brown_strength_cluttered: 0.22  # 周围杂乱时的棕色吸光差门限。
+    blue_strength: 0.18  # 蓝色吸光差门限。
+    min_darkness: 0.08  # 彩色异物的平均通道暗度门限。
+    max_color_edge_ratio: 0.25  # 邻域反向色差与正向色差之比上限。
+    max_transmission_ratio: 0.75  # 棕色的红／蓝吸光比上限，蓝色用蓝／红。
+    black_strength: 0.9  # 黑色异物最透光通道的吸光门限。
+    black_max_clutter: 0.08  # 黑色异物周围暗纹占比上限。
+    black_max_length_mm: 3.0  # 黑色异物最长边上限，单位 mm。
+  foreign_detector:  # 小毛模式专用，颜色法识别、挑取和复认。
     enabled: true
     min_length_mm: 0.2  # 最小外接旋转矩形的最长边，单位 mm。
     brown_strength_clean: 0.14  # 周围干净时的棕色吸光差门限。
@@ -139,7 +152,7 @@ vision:
     easy_fill_coef: 1.691
     easy_bias: 2.211
   max_fine_targets: 10  # 每轮粗拍选出的精定位目标数
-  fine_box_half_mm: 4.0  # 精定位框半宽，mm
+  fine_box_half_mm: 4.0  # 大毛及菲林的精定位框半宽，mm
   cap_ratio: 1.2  # 首次可去数量对应的尝试次数比例
   tool_check_enabled: false  # 12-10 用户定：挑取率低，暂时不因失败过半让 PLC 换工具（不回 10），先跑完整盘；恢复改为 true
   tool_check_min_attempts: 3  # 换工具判定所需最少尝试次数
@@ -161,7 +174,7 @@ vision:
   pixels: []  # 固定 [u, v, score]；空列表表示无目标
   dedup_radius_mm: 1.0
   max_targets: 10
-  hair_detector:  # 毛检测参数；像素项填写一代参考像素，会按尺度 k 自动换算
+  hair_detector:  # 大毛专用毛检测参数；像素项填写一代参考像素，会按尺度 k 自动换算
     expected_um_per_px: 26.2  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 23.6
     scale_tolerance: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
     reference_um_per_px: 6.959  # 一代参考尺度，µm/像素
@@ -192,6 +205,39 @@ vision:
     min_width_mm: 0.35  # 物理等效宽度门，毫米
     max_gray_ratio: 0.70  # 暗度相对背景上限，零表示关闭
     min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
+  small_hair:  # 小毛的旧 hair 检测参数与精定位框，自成一套。
+    fine_box_half_mm: 4.0
+    hair_detector:  # 毛检测参数；像素项填写一代参考像素，会按尺度 k 自动换算
+      expected_um_per_px: 26.2  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 23.6
+      scale_tolerance: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
+      reference_um_per_px: 6.959  # 一代参考尺度，µm/像素
+      pick_point:  # 一代粗度和中心评分参数
+        mode: thick_central  # 取点模式
+        thick_pow: 1.0  # 粗度权重指数
+        central_pow: 2.0  # 中心权重指数
+        dens_pow: 0.0  # 密度权重指数；零时不计算密度高斯
+      hair_dark_max: 55  # 一代暗核灰度上限
+      dark_open_k: 5  # 一代暗核开运算核尺寸，参考像素
+      dark_close_k: 21  # 一代暗核闭运算核尺寸，参考像素
+      covered_dilate_k: 15  # 一代去重覆盖膨胀核尺寸，参考像素
+      line_blur_sigma: 15  # 一代背景高斯标准差，参考像素
+      line_contrast: 13  # 一代细线局部灰度差下限
+      line_min_area: 150  # 一代细线面积下限，参考像素平方
+      fiber_min_area: 1500  # 一代纤维团面积下限，参考像素平方
+      fiber_dens_win_ds: 15  # 一代半分辨率纤维密度窗口，参考像素
+      fiber_close_k_ds: 11  # 一代半分辨率纤维闭运算核，参考像素
+      bridge_max_hop: 170  # 一代桥接最大距离，参考像素
+      line_min_span: 120.0  # 一代线拟合最小跨度，参考像素
+      merge_gap_px: 30  # 一代团块合并距离，参考像素
+      contain_overlap: 0.8  # 一代包含抑制比例
+      seed_grow_max_area: 220000  # 一代种子生长面积上限，参考像素平方
+      trace_step: 6.0  # 一代轴追踪步距，参考像素
+      pick_dens_sigma: 10.0  # 一代取点密度标准差，参考像素
+      min_length_mm: 2.0  # 物理挑取长度门，毫米
+      min_area_mm2: 1.2  # 物理挑取面积门，平方毫米
+      min_width_mm: 0.35  # 物理等效宽度门，毫米
+      max_gray_ratio: 0.70  # 暗度相对背景上限，零表示关闭
+      min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
 
 calibration_chain:
   # 90 复测 XY、重建对刀基准 XYZ 的欧氏距离允差，单位 mm。

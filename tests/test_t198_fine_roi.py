@@ -10,6 +10,7 @@ import pytest
 
 from nest_clear.config import load_config
 from nest_clear.vision import foreign
+from nest_clear.vision.modes import small
 from nest_clear.vision.fine import select_fine_target
 from nest_clear.vision.film_window import WindowLocation
 from nest_clear.vision.geometry import Calibration, pixel_to_module
@@ -144,8 +145,8 @@ def test_relax_only_when_first_round_has_no_usable_candidate(setup, monkeypatch,
     _, cycle, capture = make_worker(setup, monkeypatch)
     target_at(cycle, cal, CENTER, source)
     cv2.line(image, (550, 506), (670, 506), color, 7)
-    spy = Mock(wraps=vision.detect_foreign)
-    monkeypatch.setattr(vision, "detect_foreign", spy)
+    spy = Mock(wraps=small.detect_foreign)
+    monkeypatch.setattr(small, "detect_foreign", spy)
     result = capture()
     assert result["fine_result"].status == status
     assert result["fine_roi"]["relaxed"] is relaxed

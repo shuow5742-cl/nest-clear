@@ -16,7 +16,7 @@ from nest_clear.guard import GuardError
 from nest_clear.plan.scan_path import guard_position
 from nest_clear.record.images import record_image_error
 from nest_clear.tooltip.store import current_tools_offsets
-from nest_clear import calibration_chain, exposure_gate_mode
+from nest_clear import calibration_chain, exposure_gate_mode, hair_mode
 from nest_clear.vision.fine import fine_camera_xy
 from nest_clear.vision.hair_integration import (
     COLORS, boxes_intersect, draw_fine_view, gate_reason_text, render, render_film_locate, render_fine, select_coarse_boxes,
@@ -85,6 +85,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
         rejections = Counter(c["reject_reason"] for c in candidates if c["reject_reason"] and c["status"] not in ("covered", "hard"))
         fields = {"task_id": bb.read("task_id"), "request_func": bb.read("request_func"),
                   "capture_id": bb.read("capture_id"), "kind": stage, "view": view + 1,
+                  "hair_mode": getattr(cycle, "hair_mode", "small"),
                   "elapsed_ms": detection.get("elapsed_ms"), "count": len(candidates),
                   "status_counts": dict(counts), "eligible_count": counts["eligible"],
                   "other_view_count": counts["other_view"], "rejections": dict(rejections),
@@ -133,7 +134,7 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                 ctx.events.emit("match_ambiguous", task_id=bb.read("task_id"), capture_id=bb.read("capture_id"),
                                 target_id=getattr(coarse_target, "target_id", None),
                                 selected_target_id=getattr(selected, "target_id", None), reason="精定位选中目标与粗拍身份不一致")
-            fields.update(fine_box_half_mm=ctx.config.vision.fine_box_half_mm,
+            fields.update(fine_box_half_mm=detection.get("fine_box_half_mm", ctx.config.vision.fine_box_half_mm),
                           selected_target_id=getattr(selected, "target_id", None),
                           selected_source=getattr(result.candidate, "source", None),
                           requested_target_id=getattr(coarse_target, "target_id", None),
@@ -225,8 +226,9 @@ class WorkRequest(Instant):
         film_mode, repeat_position = start_tray(self.ctx.config.record_directory, include_repeat=True)
         try:
             exposure_gate = exposure_gate_mode.start_tray(self.ctx.config.record_directory) and not film_mode
+            tray_hair_mode = hair_mode.start_tray(self.ctx.config.record_directory)
         except (OSError, ValueError):
-            # 裸露筛选状态读取失败时，本盘还未启动。
+            # 盘级模式状态读取失败时，本盘还未启动。
             try:
                 end_tray(self.ctx.config.record_directory)
             except OSError:
@@ -268,6 +270,7 @@ class WorkRequest(Instant):
         tool_check_disabled = film_mode or not getattr(config.vision, "tool_check_enabled", True)
         self.ctx.events.emit("film_mode_tray", enabled=film_mode, tool_check_disabled=tool_check_disabled, tray=tray_id)
         self.ctx.events.emit("exposure_gate_tray", enabled=exposure_gate, tray=tray_id)
+        self.ctx.events.emit("hair_mode_tray", mode=tray_hair_mode, tray=tray_id)
 
         calibration = self.ctx.calibration
         comp_path = Path(self.ctx.config.tool_calibration.directory) / 'pick_compensation.yaml'
@@ -397,6 +400,7 @@ class WorkRequest(Instant):
             reachable=reachable,
             exposure_gate=exposure_gate,
             locate_positions=locate_positions,
+            hair_mode=tray_hair_mode,
         )
         if film_mode:
             from nest_clear.tooloffset.session import film_calibration
@@ -613,7 +617,7 @@ class FinishCapture(Instant):
                     "tray": getattr(self.ctx.events, "tray_id", None), "view": view + 1,
                     "shot": bb.read("capture_shot"), "task_id": bb.read("task_id"),
                     "eligible": reply.removable_count if stage == "coarse" else None,
-                    "failed": None, "um_per_px": None}
+                    "failed": None, "um_per_px": None, "hair_mode": getattr(cycle, "hair_mode", "small")}
             foreign = detection.get("foreign") if "foreign_error" not in detection else None
             film_window = detection.get("film_window_outline")
             exposure_gate_enabled = getattr(cycle, "exposure_gate", False)
@@ -671,7 +675,8 @@ class FinishCapture(Instant):
                     info.update(attempt_id=cycle.active_attempt["attempt_id"] if cycle.active_attempt else None,
                                 tool1=None, tool2=None, not_sent_reason=detection["fine_result"].status)
                     result = detection["fine_result"]
-                    foreign_display = film_window is not None and self.ctx.config.vision.foreign_detector.enabled
+                    foreign_display = detection.get("foreign_display", False)
+                    half_mm = detection.get("fine_box_half_mm", self.ctx.config.vision.fine_box_half_mm)
                     foreign_boxes = None
                     if foreign is not None:
                         rejected = [o for o in detection["observations"] if o.reason == "not_hair"]
@@ -679,14 +684,14 @@ class FinishCapture(Instant):
                     if run_directory is not None or pushing:
                         bb.write("fine_render_data", {"image": bb.read("image"), "observations": detection.get("observations", []),
                                  "result": result, "pose": bb.read("actual"), "calibration": self.ctx.calibration,
-                                 "half_mm": self.ctx.config.vision.fine_box_half_mm, "info": info,
+                                 "half_mm": half_mm, "info": info,
                                  "coarse_uv": coarse_uv, "capture_id": bb.read("capture_id"),
                                  "film_window": film_window, "foreign_display": foreign_display, "foreign_boxes": foreign_boxes,
                                  "raw_path": bb.read("raw_path"), "scan": bb.read("next_index"),
                                  "preview": self.ctx.config.vision.preview_window}, self.name)
                     if archive and run_directory is None:
                         overlay = render_fine(bb.read("image"), detection.get("observations", []), result,
-                                              bb.read("actual"), self.ctx.calibration, self.ctx.config.vision.fine_box_half_mm,
+                                              bb.read("actual"), self.ctx.calibration, half_mm,
                                               info=info, coarse_uv=coarse_uv, film_window=film_window,
                                               foreign_display=foreign_display, foreign_boxes=foreign_boxes)
                 if pushing and (film or stage == "coarse"):

@@ -193,7 +193,7 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
     assert matched["foreign"]["eligible_not_foreign"] == []
     execute(replace(vision, pick_region_mm=((0., 3.), (0., 5.))), expect_out=True)
 
-    monkeypatch.setattr("nest_clear.workers.vision.detect_foreign", Mock(side_effect=RuntimeError("模拟异物检测故障")))
+    monkeypatch.setattr("nest_clear.vision.modes.small.detect_foreign", Mock(side_effect=RuntimeError("模拟异物检测故障")))
     failed, reply, row = execute(vision)
     assert reply == old_reply
     assert [asdict(o) for o in failed["observations"]] == [asdict(o) for o in off["observations"]]
@@ -330,8 +330,10 @@ def test_fine_window_hides_rejected_and_other_view_and_marks_selected_green():
     assert tuple(output[148, 230]) == (215, 215, 215)
     assert tuple(output[148, 260]) == (215, 215, 215)
     assert tuple(output[140, 300]) == BOX_COLORS["pick"]
-    assert tuple(output[150, 309]) == (255, 255, 0)
-    assert tuple(output[170, 355]) == (0, 255, 255)
+    assert tuple(output[150, 309]) == (215, 215, 215)
+    assert tuple(output[150, 316]) == (255, 255, 0)
+    assert 140 <= output[170, 356, 0] < 215
+    assert len(set(output[170, 356])) == 1
     assert tuple(output[210, 220]) == FINE_VIEW_COLOR
     legacy = render_fine(image, observations, result, pose, cal, 10., **kwargs)
     assert tuple(legacy[148, 230]) == COLORS["rejected"]

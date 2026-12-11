@@ -136,6 +136,7 @@ def test_all_page_construction_refresh_and_screenshot(tmp_path, monkeypatch):
     monkeypatch.setattr(app, 'KeyValueGrid', FakeKeyValueGrid)
     for page in app.App.PAGE_NAMES:
         ui = app.App(tmp_path, page=page, ignore_before_ns=0)
+        assert ui.hair_mode_button.options['text'] == '当前：小毛'
         if page == '对刀基准建立':
             assert not hasattr(ui, 'baseline_choose') and not hasattr(ui, 'baseline_swap')
             assert all('choose' not in view for view in ui.baseline_views.values())

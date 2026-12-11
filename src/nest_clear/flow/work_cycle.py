@@ -62,7 +62,7 @@ class WorkCycle:
                  pick_coords: Callable[[XYZ], tuple[XYZ, XYZ]], params: Any,
                  record: Callable[..., None] | None = None, tray: str = "0000", film_mode: bool = False,
                  reachable: Callable[[XYZ], bool] | None = None, exposure_gate: bool = False,
-                 locate_positions: tuple[XYZ, ...] = ()) -> None:
+                 locate_positions: tuple[XYZ, ...] = (), *, hair_mode: str = "small") -> None:
         self.locate_positions = locate_positions if not film_mode else ()
         if not views and not self.locate_positions:
             raise ValueError("缺少粗拍位或定位位")
@@ -78,6 +78,7 @@ class WorkCycle:
         self.record = record or (lambda *args, **kwargs: None)
         self.tray = tray
         self.film_mode = film_mode
+        self._hair_mode = hair_mode
         self.repeat_position = None
         self.exposure_gate: bool = exposure_gate
         self.identities: dict[int, dict[str, XYZ]] = {}
@@ -185,6 +186,11 @@ class WorkCycle:
         self._view_index, self._state = 0, State.WAIT_COARSE
         event.update(view_index=0, reason="film_window_plan")
         return Reply(1, scan_xyz=self._views[0], removable_count=0, event=event)
+
+    @property
+    def hair_mode(self) -> str:
+        """本盘开盘时选定的挑毛模式。"""
+        return self._hair_mode
 
     def is_attempted(self, xyz: XYZ, *, foreign: bool = False) -> bool:
         """只检查已完成精定位决策的记录，当前正在精拍的目标尚未入表。"""

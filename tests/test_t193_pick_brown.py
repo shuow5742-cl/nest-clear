@@ -183,7 +183,7 @@ def test_legacy_dark_hair_and_overlapping_brown_block(scene, setup, monkeypatch)
     cv2.ellipse(mask, (50, 17), (48, 16), 0, 0, 360, 255, -1)
     debris = ForeignObject("brown", (315, 193, 416, 228), 2.6, 1.5, .4, .4,
                            aspect=2., core_mask=CoreMask((315, 193, 416, 228), mask.tobytes()))
-    monkeypatch.setattr("nest_clear.workers.vision.detect_foreign", Mock(return_value=(debris,)))
+    monkeypatch.setattr("nest_clear.vision.modes.small.detect_foreign", Mock(return_value=(debris,)))
     capture, cycle, _, _ = setup(_legacy(111, 189, 118, 42), _legacy(319, 199, 92, 22))
     result = capture("coarse")
     dark, debris = result["observations"]
@@ -215,7 +215,7 @@ def test_pick_switch_and_detector_failure_preserve_legacy(scene, setup, vision, 
     assert len(disabled("coarse")["foreign"]) == 2
     assert "foreign" not in disabled("fine")
 
-    monkeypatch.setattr("nest_clear.workers.vision.detect_foreign", Mock(side_effect=RuntimeError("测试故障")))
+    monkeypatch.setattr("nest_clear.vision.modes.small.detect_foreign", Mock(side_effect=RuntimeError("测试故障")))
     broken, cycle, _, _ = setup(legacy)
     assert outcomes(broken, cycle) == expected
     assert broken("coarse")["foreign_error"] == "测试故障"
@@ -224,7 +224,7 @@ def test_pick_switch_and_detector_failure_preserve_legacy(scene, setup, vision, 
 
 def test_fine_box_inside_hole_and_attempted_target(scene, setup, vision, monkeypatch):
     cv2.ellipse(scene, CENTER, (99, 19), 0, 0, 360, BROWN, 5)
-    narrow, _, _, _ = setup(config=replace(vision, fine_box_half_mm=0.1))
+    narrow, _, _, _ = setup(config=replace(vision, small_hair=replace(vision.small_hair, fine_box_half_mm=0.1)))
     assert narrow("fine")["fine_result"].status == "fine_empty"
     capture, cycle, _, _ = setup()
     attempted = Mock(return_value=True)
