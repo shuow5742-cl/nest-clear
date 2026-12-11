@@ -142,9 +142,35 @@ class ForeignDetectorConfig(BigForeignDetectorConfig):
 
 
 @dataclass(frozen=True)
+class SmallObjectsConfig:
+    """小异物的深度、接全和跨度门，所有几何尺度按工作面毫米填写。"""
+
+    pick_min_span_mm: float = 1.5
+    fine_min_span_mm: float = 0.8
+    min_depth: float = 0.14
+    fine_min_depth: float = 0.10
+    show_min_depth: float = 0.12
+    depth_percentile: float = 80.0
+    depth_ring_inner_mm: float = 0.0786
+    depth_ring_outer_mm: float = 0.262
+    merge_gap_mm: float = 0.0524  # 每一侧的外扩半径
+    ridge_touch_mm: float = 0.0524
+    ridge_preblur_mm: float = 0.01572
+    ridge_sigmas_mm: tuple[float, ...] = (0.03144, 0.04716, 0.06812)
+    ridge_max_eigen_ratio: float = 0.5
+    ridge_min_response: float = 0.018
+    ridge_close_mm: float = 0.0262  # 闭运算半径
+    ridge_min_span_mm: float = 0.3
+    ridge_window_mm: float = 4.2
+    ridge_short_seed_mm: float = 0.8
+    ridge_max_growth: float = 4.0
+
+
+@dataclass(frozen=True)
 class SmallHairConfig:
     hair_detector: HairDetectConfig
     fine_box_half_mm: float
+    objects: SmallObjectsConfig = field(default_factory=SmallObjectsConfig)
 
 
 @dataclass(frozen=True)
@@ -182,7 +208,7 @@ class VisionConfig:
 
     @property
     def small_hair_settings(self) -> SmallHairConfig:
-        # 旧配置只有一套旧 hair 参数，沿用原先的小毛行为。
+        # 旧配置共用候选提取参数，跨度门使用小异物默认值。
         return self.small_hair or SmallHairConfig(self.hair_detector, self.fine_box_half_mm)
 
 
@@ -692,6 +718,32 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     if v["grid_half_mm"] > v["xy_limit_mm"] or v["z_outer_mm"] > v["z_limit_mm"] or v["z_inner_mm"] > v["z_outer_mm"]:
         _fail("camera_calibration", "标定网格或 Z 偏移超出相对行程限制")
     return parsed
+
+
+def _small_objects_config(value: Any) -> SmallObjectsConfig:
+    path = "vision.small_hair.objects"
+    defaults = SmallObjectsConfig()
+    keys = [item.name for item in fields(defaults)]
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        _fail(path, "应为字段名为字符串的映射")
+    data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
+    sigma_path = f"{path}.ridge_sigmas_mm"
+    sigmas = data.pop("ridge_sigmas_mm")
+    if not isinstance(sigmas, (list, tuple)) or not sigmas:
+        _fail(sigma_path, "应为非空尺度列表")
+    sigmas = tuple(_number(sigma, sigma_path, True) for sigma in sigmas)
+    if any(a >= b for a, b in zip(sigmas, sigmas[1:])):
+        _fail(sigma_path, "尺度须严格递增")
+    data = {key: _number(value, f"{path}.{key}", True) for key, value in data.items()}
+    for lo, hi in (("show_min_depth", "min_depth"), ("fine_min_depth", "min_depth"),
+                   ("fine_min_span_mm", "pick_min_span_mm")):
+        if data[lo] > data[hi]:
+            _fail(f"{path}.{lo}", f"须不超过 {hi}")
+    if data["depth_ring_inner_mm"] >= data["depth_ring_outer_mm"]:
+        _fail(f"{path}.depth_ring_outer_mm", "须大于 depth_ring_inner_mm")
+    if data["depth_percentile"] > 100 or data["ridge_max_eigen_ratio"] > 1 or data["ridge_max_growth"] <= 1:
+        _fail(path, "深度分位须不超过 100，特征值比须不超过 1，接全倍率须大于 1")
+    return SmallObjectsConfig(**data, ridge_sigmas_mm=sigmas)
 
 
 def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:
@@ -1324,10 +1376,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             _fail("vision.pick_region_mm", "矩形每个轴的最小值必须小于最大值")
     small_hair = None
     if "small_hair" in v:
-        small = _mapping(v["small_hair"], "vision.small_hair", ["hair_detector", "fine_box_half_mm"])
+        value = v["small_hair"]
+        small = _mapping({"objects": {}, **value} if isinstance(value, dict) else value,
+                         "vision.small_hair", ["hair_detector", "fine_box_half_mm", "objects"])
         small_hair = SmallHairConfig(
             _hair_config(small["hair_detector"], "vision.small_hair.hair_detector"),
             _number(small["fine_box_half_mm"], "vision.small_hair.fine_box_half_mm", True),
+            _small_objects_config(small["objects"]),
         )
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],

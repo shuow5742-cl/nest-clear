@@ -54,6 +54,29 @@ def fine_camera_xy(target_xyz: tuple[float, float, float], pose: tuple[float, fl
             pose[1] + target_xyz[1] - center[1], pose[2])
 
 
+def mask_pixel_xy(uv: np.ndarray, pose: tuple[float, float, float],
+                  calibration: Calibration, *, calibrated_plane: bool = True):
+    """批量去畸变并返回掩膜像素的工作面 XY 和有效性。"""
+    rays_xy = cv2.undistortPoints(uv, calibration.K, calibration.distortion).reshape(-1, 2)
+    rays = np.column_stack((rays_xy, np.ones(len(uv)))) @ calibration.rotation.T
+    origin = np.asarray(pose, dtype=float) + calibration.translation
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if not calibrated_plane:
+            denom = rays[:, 2]
+            distance = (calibration.plane_z - origin[2]) / denom
+        else:
+            denom = rays @ calibration.plane_normal
+            distance = (calibration.plane_normal @ (calibration.plane_point - origin)) / denom
+        xy = origin[:2] + distance[:, None] * rays[:, :2]
+    valid = np.isfinite(xy).all(axis=1) & (distance > 0) & (np.abs(denom) >= 1e-12)
+    return xy, valid
+
+
+def nearest_mask_sq(xy: np.ndarray, xyz: tuple[float, float, float]) -> float:
+    offset = xy - xyz[:2]
+    return float(np.min(np.einsum("ij,ij->i", offset, offset), initial=np.inf))
+
+
 def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        pose: tuple[float, float, float], calibration: Calibration, *,
                        box_half_mm: float, is_attempted: Callable[[HairCandidate], bool],
@@ -61,6 +84,8 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        cfg: HairDetectConfig, film_mask: np.ndarray | None = None,
                        core_area: Callable[[HairCandidate], float] | None = None,
                        near: tuple[tuple[float, float, float], float] | None = None,
+                       core_depth: Callable[[HairCandidate], float] | None = None,
+                       core_pick: Callable[[HairCandidate, np.ndarray, int, int], tuple[int, int]] | None = None,
                        foreign_attempted: Callable[[tuple[float, float, float]], bool] | None = None) -> FineResult:
     """按工作面方框裁剪候选，复认时优先选择毛芯最贴近粗拍扎点的候选。"""
     if not math.isfinite(box_half_mm) or box_half_mm < 0:
@@ -72,7 +97,7 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
     best = None
     h, w = image.shape[:2]
     for c in candidates:
-        if len(c.polygon) < 3:
+        if len(c.polygon) < 3 and (core_pick is None or c.core_mask is None):
             continue
         polygon = np.asarray(c.polygon, dtype=np.int32)
         if c.core_mask is None:
@@ -94,23 +119,10 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         ys, xs = np.nonzero(mask)
         if not len(xs):
             continue
-        # 批量去畸变和求交，与 pixel_to_module 使用相同的射线公式。
         uv = np.column_stack((xs + x0, ys + y0)).astype(np.float64).reshape(-1, 1, 2)
-        rays_xy = cv2.undistortPoints(uv, calibration.K, calibration.distortion).reshape(-1, 2)
-        rays = np.column_stack((rays_xy, np.ones(len(uv)))) @ calibration.rotation.T
-        origin = np.asarray(pose, dtype=float) + calibration.translation
-        with np.errstate(divide="ignore", invalid="ignore"):
-            if c.core_mask is None:
-                denom = rays[:, 2]
-                distance = (calibration.plane_z - origin[2]) / denom
-            else:
-                denom = rays @ calibration.plane_normal
-                distance = (calibration.plane_normal @ (calibration.plane_point - origin)) / denom
-            xy = origin[:2] + distance[:, None] * rays[:, :2]
-        valid = np.isfinite(xy).all(axis=1) & (distance > 0) & (np.abs(denom) >= 1e-12)
+        xy, valid = mask_pixel_xy(uv, pose, calibration, calibrated_plane=c.core_mask is not None)
         if near is not None:
-            offset = xy[valid] - near[0][:2]
-            nearest_sq = np.min(np.einsum("ij,ij->i", offset, offset), initial=np.inf)
+            nearest_sq = nearest_mask_sq(xy[valid], near[0])
             if nearest_sq > near[1] ** 2:
                 continue
         inside = (valid & (np.abs(xy[:, 0] - center[0]) <= box_half_mm) &
@@ -126,11 +138,14 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         if c.core_mask is not None:
             px, py = map(round, c.pick_uv)
             if not (x0 <= px < x1 and y0 <= py < y1 and mask[py - y0, px - x0]):
-                if c.core_mask.contrast is None:
+                if core_pick is not None:
+                    px, py = core_pick(c, mask, x0, y0)
+                elif c.core_mask.contrast is None:
                     continue
-                contrast = c.core_mask.contrast_array()[y0 - y:y1 - y, x0 - x:x1 - x]
-                u, v = contrast_pick_point(mask, contrast)
-                px, py = u + x0, v + y0
+                else:
+                    contrast = c.core_mask.contrast_array()[y0 - y:y1 - y, x0 - x:x1 - x]
+                    u, v = contrast_pick_point(mask, contrast)
+                    px, py = u + x0, v + y0
             uv_pick = (float(px), float(py))
         else:
             # 加零边界，避免实心裁剪区域的距离变换没有背景。
@@ -144,7 +159,9 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         if c.core_mask is not None and uv_pick != c.pick_uv and foreign_attempted is not None and foreign_attempted(xyz):
             continue
         if near is not None:
-            rank = (-nearest_sq, -math.dist(xyz[:2], near[0][:2]))
+            pick_distance = math.dist(xyz[:2], near[0][:2])
+            rank = (-nearest_sq, -pick_distance) if core_depth is None else (
+                -nearest_sq, core_depth(c), -pick_distance)
         elif c.core_mask is not None and core_area is not None:
             rank = core_area(c)
         else:

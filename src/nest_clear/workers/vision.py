@@ -25,7 +25,7 @@ from nest_clear.guard import GuardError
 from nest_clear.vision.hair.scaling import INVENTORY
 from nest_clear.vision.fine import FineResult
 from nest_clear.vision.hair import HairCandidate, HairDetectConfig, detect_candidates, effective_pixel_values, scaled
-from nest_clear.vision.hair_integration import Observation, measure
+from nest_clear.vision.hair_integration import Observation, measure, observation_rank
 from nest_clear.vision.modes.big import BigHairMode
 from nest_clear.vision.modes.frame import HairFrame, HairMode, stub_observation
 from nest_clear.vision.modes.small import SmallHairMode
@@ -174,7 +174,7 @@ class VisionWorker(AsyncRequestWorker):
             for pixel in visible
         ]
         self._assign_responsibility(observations, payload)
-        eligible = sorted((o for o in observations if o.status == "eligible"), key=lambda o: o.area, reverse=True)
+        eligible = sorted((o for o in observations if o.status == "eligible"), key=observation_rank, reverse=True)
         return {
             "observations": observations, "eligible": eligible, "result": None, "warnings": [],
             "count": len(observations), "eligible_count": len(eligible),

@@ -170,7 +170,7 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
     on, reply, row = execute(vision)
     assert "foreign" not in off and "foreign" not in old_row
     assert [asdict(o) for o in on["observations"]] == [asdict(o) for o in off["observations"]]
-    assert reply == old_reply and reply[1]["removable_count"] == 1
+    assert reply == old_reply and reply[1]["removable_count"] == 0
     (obj,) = on["foreign"]
     x1, y1, x2, y2 = obj.bbox
     assert x1 < 125 < x2 and y1 < 140 < y2
@@ -182,7 +182,7 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
                      "core_length_mm": obj.core_length_mm, "core_area_mm2": obj.core_area_mm2,
                      "core_width_mm": obj.core_width_mm, "aspect": obj.aspect, "is_hair": obj.is_hair,
                      "red_strength": obj.red_strength, "thickness_mm": obj.thickness_mm}],
-        "eligible_not_foreign": [old_row["candidates"][0]["target_id"]],
+        "eligible_not_foreign": [],
     }
     old_row.pop("elapsed_ms")
     row.pop("elapsed_ms")
@@ -200,7 +200,7 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
     assert failed["foreign"] == ()
     assert row["foreign"] == {"count": 0, "by_kind": {}, "elapsed_ms": failed["foreign_elapsed_ms"],
                               "objects": [], "error": "模拟异物检测故障",
-                              "eligible_not_foreign": [old_row["candidates"][0]["target_id"]]}
+                              "eligible_not_foreign": []}
     assert any(r.levelname == "WARNING" and "模拟异物检测故障" in r.message for r in caplog.records)
 
 

@@ -87,7 +87,7 @@ def test_mode_parameters_are_independent(config, scene):
     small = vision.small_hair
     big_before = signature(capture(config, scene, "big"))
     small_before = signature(capture(config, scene, "small"))
-    assert any(o.candidate.source == "foreign" and o.status == "eligible"
+    assert any(o.candidate.source == "small-object" and o.rank_value >= 1.5 and o.status == "eligible"
                for o in small_before[0]["observations"])
 
     small_changes = replace(vision,

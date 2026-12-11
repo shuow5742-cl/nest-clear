@@ -92,7 +92,7 @@ vision:
     black_strength: 0.9  # 黑色异物最透光通道的吸光门限。
     black_max_clutter: 0.08  # 黑色异物周围暗纹占比上限。
     black_max_length_mm: 3.0  # 黑色异物最长边上限，单位 mm。
-  foreign_detector:  # 小毛模式专用，颜色法识别、挑取和复认。
+  foreign_detector:  # 小毛模式专用的颜色法候选提取和精拍复认。
     enabled: true
     min_length_mm: 0.2  # 最小外接旋转矩形的最长边，单位 mm。
     brown_strength_clean: 0.14  # 周围干净时的棕色吸光差门限。
@@ -112,24 +112,12 @@ vision:
     pale_keep_min_aspect: 7.0
     pale_keep_min_sharpness: 0.068
     pick:
-      enabled: true  # 粗拍和精拍都可挑颜色法识别到的深色毛。
-      min_length_mm: 0.9
-      min_area_mm2: 0.08
-      min_red: 0.18
-      min_aspect: 8.0
-      max_thickness_mm: 0.305
-      dark_min_red: 0.40
-      dark_min_aspect: 4.5
-      dark_max_thickness_mm: 0.40
-      skip_radius_mm: 2.0
-      fine_radius_mm: 2.0
-      fine_min_length_mm: 0.6
-      fine_min_area_mm2: 0.05
-      fine_min_red: 0.12
-      fine_min_aspect: 4.5
-      fine_max_thickness_mm: 0.40
+      # 兼容旧版尺寸、红吸收、长宽比和厚度键，旧门只保留在颜色法诊断里。
+      # 旧 skip_radius_mm 可读取；小异物统一用 vision.skip_radius_mm 匹配身份中心。
+      enabled: true  # 将非蓝色颜色法候选纳入小异物的归并与挑取判断。
+      fine_radius_mm: 2.0  # 精拍候选掩膜离粗拍扎点的最大距离，mm。
       fine_relaxed_brown_seed: 0.05  # 精拍首轮未复认时，棕色连通域的起始吸光差。
-      fine_relaxed_brown_strength: 0.11  # 同一轮的棕色吸光差下限，红吸收和形状门槛照常检查。
+      fine_relaxed_brown_strength: 0.11  # 同一轮的棕色吸光差下限。
   film_window:
     enabled: true  # 正常粗拍和精拍只识别菲林内框。
     layout: null  # null 用程序自带图纸；换图纸时填相对本配置目录的路径
@@ -205,9 +193,29 @@ vision:
     min_width_mm: 0.35  # 物理等效宽度门，毫米
     max_gray_ratio: 0.70  # 暗度相对背景上限，零表示关闭
     min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
-  small_hair:  # 小毛的旧 hair 检测参数与精定位框，自成一套。
+  small_hair:  # 小毛候选提取、异物度量和精定位框。
     fine_box_half_mm: 4.0
-    hair_detector:  # 毛检测参数；像素项填写一代参考像素，会按尺度 k 自动换算
+    objects:
+      pick_min_span_mm: 1.5  # 粗拍可挑的掩膜凸包直径，mm
+      fine_min_span_mm: 0.8  # 精拍复认圈内允许看见较短的一截，mm
+      min_depth: 0.14  # 挑取所需的局部平均通道吸光值
+      fine_min_depth: 0.10  # 仅在精拍复认圈内使用的吸光下限
+      show_min_depth: 0.12  # 旧检测候选的最低显示吸光值
+      depth_percentile: 80  # 在候选掩膜内取逐像素吸光的分位
+      depth_ring_inner_mm: 0.0786  # 背景环避开毛边的距离，约 3 px
+      depth_ring_outer_mm: 0.262  # 背景环外沿，约 10 px
+      merge_gap_mm: 0.0524  # 每侧外扩约 2 px，相交才归并
+      ridge_touch_mm: 0.0524  # 暗脊需接近候选到约 2 px
+      ridge_preblur_mm: 0.01572  # 吸光图预滤波，约 0.6 px
+      ridge_sigmas_mm: [0.03144, 0.04716, 0.06812]  # Hessian 尺度，约 1.2 / 1.8 / 2.6 px
+      ridge_max_eigen_ratio: 0.5  # 沿线曲率相对横向曲率的上限
+      ridge_min_response: 0.018  # 归一化暗脊强度
+      ridge_close_mm: 0.0262  # 闭运算半径约 1 px，连上脊内小断点
+      ridge_min_span_mm: 0.3  # 脊连通域的外接框最小对角线，mm
+      ridge_window_mm: 4.2  # 从候选外接框各边向外寻找暗脊的最大距离，mm
+      ridge_short_seed_mm: 0.8  # 这以下的小种子启用倍率保护，mm
+      ridge_max_growth: 4.0  # 小种子接脊后的最大跨度倍率
+    hair_detector:  # 旧检测只提取候选，兼容旧键。像素项按一代参考尺度换算。
       expected_um_per_px: 26.2  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 23.6
       scale_tolerance: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
       reference_um_per_px: 6.959  # 一代参考尺度，µm/像素
@@ -233,11 +241,6 @@ vision:
       seed_grow_max_area: 220000  # 一代种子生长面积上限，参考像素平方
       trace_step: 6.0  # 一代轴追踪步距，参考像素
       pick_dens_sigma: 10.0  # 一代取点密度标准差，参考像素
-      min_length_mm: 2.0  # 物理挑取长度门，毫米
-      min_area_mm2: 1.2  # 物理挑取面积门，平方毫米
-      min_width_mm: 0.35  # 物理等效宽度门，毫米
-      max_gray_ratio: 0.70  # 暗度相对背景上限，零表示关闭
-      min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
 
 calibration_chain:
   # 90 复测 XY、重建对刀基准 XYZ 的欧氏距离允差，单位 mm。
