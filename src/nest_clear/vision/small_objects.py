@@ -367,11 +367,20 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
     span *= scale
     reason = 'tiny' if span < min_span else 'pale' if not dark else None
     skeleton = skeletonize(pixels != 0)
-    if reason is None and not fine_local:
-        features = _edge_features(image, mask, scale, cfg, skeleton)
-        if features is not None:
-            reason = features.coarse_rejection(cv2.countNonZero(pixels) * scale**2,
-                                               int(np.count_nonzero(skeleton)), span, scale, cfg)
+    if span >= min_span and not fine_local:
+        model = cfg.classifier_path() if cfg.classifier_enabled else None
+        if model is not None and model.is_file():
+            from .small_object_classifier import SmallObjectClassifier
+
+            classifier = SmallObjectClassifier.load(model)
+            vector = classifier.extract_features(image, mask, span, scale, cfg, skeleton=skeleton)
+            prob = classifier.predict_proba(vector)[1]
+            reason = 'not_foreign' if prob < cfg.classifier_threshold else None
+        elif reason is None:
+            features = _edge_features(image, mask, scale, cfg, skeleton)
+            if features is not None:
+                reason = features.coarse_rejection(cv2.countNonZero(pixels) * scale**2,
+                                                   int(np.count_nonzero(skeleton)), span, scale, cfg)
     if reason is None:
         # 扎点掩膜去掉外轮廓内封闭的亮背景，跨度和边缘判定仍用识别掩膜。
         inner = round(cfg.depth_ring_inner_mm / scale)
@@ -441,6 +450,8 @@ def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.
         result.append(_measure(mask, seed, scale, cfg.fine_min_span_mm, depth >= cfg.fine_min_depth,
                                hair, pose, calibration, image=image, cfg=cfg, fine_local=True, depth=depth))
     for mask in pale:
-        span = cfg.fine_min_span_mm if near_mask(mask) else cfg.pick_min_span_mm
-        result.append(_measure(mask, mask, scale, span, False, hair, pose, calibration, image=image, cfg=cfg))
+        fine_local = near_mask(mask)
+        span = cfg.fine_min_span_mm if fine_local else cfg.pick_min_span_mm
+        result.append(_measure(mask, mask, scale, span, False, hair, pose, calibration,
+                               image=image, cfg=cfg, fine_local=fine_local))
     return result

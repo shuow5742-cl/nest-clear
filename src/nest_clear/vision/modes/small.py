@@ -57,6 +57,7 @@ class SmallHairMode:
         settings = config.small_hair_settings
         self.hair = settings.hair_detector
         self.objects = settings.objects
+        self.fine_objects = replace(settings.objects, classifier_enabled=False)
         self.fine_box_half_mm = settings.fine_box_half_mm
         self.foreign = config.foreign_detector
         self.ignored_regions = config.ignore_regions_px
@@ -146,7 +147,8 @@ class SmallHairMode:
 
     def _observe(self, frame, candidates, colors, stubs, allowed, roi, *, fine, near):
         masks = [*candidates, *self._color_masks(frame, colors, roi, fine=fine)]
-        return sorted(stubs + observe(frame.image, masks, allowed, frame.scale() / 1000, self.objects, self.hair,
+        objects = self.fine_objects if fine else self.objects
+        return sorted(stubs + observe(frame.image, masks, allowed, frame.scale() / 1000, objects, self.hair,
                                       frame.pose, frame.calibration, near=near), key=observation_rank, reverse=True)
 
     def _detect_foreign(self, frame, result, roi, *, relaxed=False):

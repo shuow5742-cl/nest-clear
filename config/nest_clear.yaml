@@ -196,6 +196,9 @@ vision:
   small_hair:  # 小毛候选提取、异物度量和精定位框。
     fine_box_half_mm: 4.0
     objects:
+      classifier_enabled: true  # 粗拍异物分类，精拍沿用吸光门
+      classifier_model: models/small_hair_rf_v1.npz
+      classifier_threshold: 0.55  # 异物概率下限
       pick_min_span_mm: 2.0  # 粗拍可挑的掩膜凸包直径，mm；2026-12-11 用户要求收紧，原 1.5
       fine_min_span_mm: 0.8  # 精拍复认圈内允许看见较短的一截，mm
       min_depth: 0.12  # 粗拍吸光下限，配合两侧吸光门保留淡毛和纤维

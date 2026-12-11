@@ -85,19 +85,26 @@ def _side_drops(gray, padded, skeleton, origin, scale, cfg):
 def edge_features(image: np.ndarray, padded: np.ndarray, skeleton: np.ndarray, origin: tuple[int, int],
                   scale: float, cfg: SmallObjectsConfig) -> EdgeFeatures | None:
     """真毛两侧都比毛芯亮，灰膜和台阶常有一侧与毛芯接近。"""
+    return edge_measurements(image, padded, skeleton, origin, scale, cfg)[0]
+
+
+def edge_measurements(image: np.ndarray, padded: np.ndarray, skeleton: np.ndarray, origin: tuple[int, int],
+                      scale: float, cfg: SmallObjectsConfig, edge_feat: EdgeFeatures | None = None
+                      ) -> tuple[EdgeFeatures | None, np.ndarray | None]:
+    """共享两侧吸光采样，分类器还需要原始取样点的分位数。"""
     blurred = cv2.GaussianBlur(image, (0, 0), cfg.edge_blur_mm / scale)
     od = cv2.LUT(blurred, _OD)
     gray = od.mean(axis=2) if image.ndim == 3 else od
     drops = _side_drops(gray, padded, skeleton, origin, scale, cfg)
-    if drops is None:
-        return None
+    if drops is None or edge_feat is not None:
+        return edge_feat, drops
     stronger, weaker = drops.max(axis=1), drops.min(axis=1)
     inner = round(cfg.depth_ring_inner_mm / scale)
     outer = max(inner + 1, round(cfg.depth_ring_outer_mm / scale))
     ring = cv2.dilate(padded, np.ones((2 * outer + 1,) * 2, np.uint8)) > cv2.dilate(
         padded, np.ones((2 * inner + 1,) * 2, np.uint8))
     if not ring.any():
-        return None
+        return None, drops
     ratio = np.median(weaker) / max(float(gray[ring].std()), cfg.edge_od_floor)
     asym = np.median((stronger - weaker) / np.maximum(stronger, cfg.edge_od_floor))
     chroma = 0.
@@ -105,4 +112,4 @@ def edge_features(image: np.ndarray, padded: np.ndarray, skeleton: np.ndarray, o
         color = od[padded != 0].mean(axis=0) - np.median(od[ring], axis=0)
         chroma = (color[0] - color[2]) / max(float(color.mean()), cfg.edge_gray_floor)
     side_ok = float(np.mean(weaker > cfg.clump_side_drop_min))
-    return EdgeFeatures(float(ratio), float(asym), float(chroma), side_ok)
+    return EdgeFeatures(float(ratio), float(asym), float(chroma), side_ok), drops

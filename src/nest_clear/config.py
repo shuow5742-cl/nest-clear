@@ -179,6 +179,19 @@ class SmallObjectsConfig:
     clump_max_tort: float = 1.8  # 骨架长度/跨度大于此值才可能是缩成一团
     clump_side_drop_min: float = 0.04  # 骨架取样点两侧较弱侧吸光差的合格下限
     clump_min_side_ok: float = 0.60  # 两侧均达标的骨架取样点比例低于此值才判为团块
+    classifier_enabled: bool = False
+    classifier_model: str = "models/small_hair_rf_v1.npz"
+    classifier_threshold: float = 0.55
+
+    def classifier_path(self, config_dir: Path | None = None) -> Path:
+        model = Path(self.classifier_model).expanduser()
+        if model.is_absolute():
+            return model
+        root = Path(__file__).resolve().parents[2]
+        local = (config_dir if config_dir is not None else root / "config") / model
+        if not local.is_file() and (root / model).is_file():
+            return root / model
+        return local
 
 
 @dataclass(frozen=True)
@@ -735,14 +748,21 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     return parsed
 
 
-def _small_objects_config(value: Any) -> SmallObjectsConfig:
+def _small_objects_config(value: Any, config_dir: Path | None = None) -> SmallObjectsConfig:
     path = "vision.small_hair.objects"
     defaults = SmallObjectsConfig()
     keys = [item.name for item in fields(defaults)]
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         _fail(path, "应为字段名为字符串的映射")
     data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
-    options = {}
+    enabled = data.pop("classifier_enabled")
+    if type(enabled) is not bool:
+        _fail(f"{path}.classifier_enabled", "应为布尔值")
+    model = _string(data.pop("classifier_model"), f"{path}.classifier_model")
+    threshold = _number(data.pop("classifier_threshold"), f"{path}.classifier_threshold")
+    if not 0 <= threshold <= 1:
+        _fail(f"{path}.classifier_threshold", "须在 0 到 1 之间")
+    options = dict(classifier_enabled=enabled, classifier_model=model, classifier_threshold=threshold)
     for key in ("ridge_sigmas_mm", "edge_side_offsets_mm"):
         values = data.pop(key)
         item_path = f"{path}.{key}"
@@ -771,7 +791,10 @@ def _small_objects_config(value: Any) -> SmallObjectsConfig:
             _fail(f"{path}.{key}", "须不超过 1")
     if data["clump_max_tort"] < 1:
         _fail(f"{path}.clump_max_tort", "须不小于 1")
-    return SmallObjectsConfig(**data, **options)
+    config = SmallObjectsConfig(**data, **options)
+    if enabled:
+        return replace(config, classifier_model=str(config.classifier_path(config_dir)))
+    return config
 
 
 def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:
@@ -1410,7 +1433,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         small_hair = SmallHairConfig(
             _hair_config(small["hair_detector"], "vision.small_hair.hair_detector"),
             _number(small["fine_box_half_mm"], "vision.small_hair.fine_box_half_mm", True),
-            _small_objects_config(small["objects"]),
+            _small_objects_config(small["objects"], Path(path).resolve().parent),
         )
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],
