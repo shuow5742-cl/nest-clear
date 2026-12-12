@@ -157,7 +157,9 @@ def select_coarse_boxes(observations: Sequence[Observation], foreign: Sequence[F
             other_view.append(bbox)
         small = getattr(obs, "rank_value", None) is not None
         category = _CANDIDATE_BOXES.get(obs.status)
-        if obs.reason == "not_hair" or (small and obs.status == "rejected"):
+        if obs.reason == "not_foreign":
+            category = None
+        elif obs.reason == "not_hair" or (small and obs.status == "rejected"):
             category = "foreign"
         elif small and obs.status == "other_view":
             # 跨视野归属只影响本帧下发，仍显示达到跨度的对象。

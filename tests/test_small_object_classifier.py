@@ -8,7 +8,7 @@ from skimage.morphology import skeletonize
 from nest_clear.config import SmallObjectsConfig, load_config
 from nest_clear.vision import small_objects
 from nest_clear.vision.geometry import Calibration
-from nest_clear.vision.hair_integration import gate_reason_text
+from nest_clear.vision.hair_integration import gate_reason_text, select_coarse_boxes
 from nest_clear.vision.small_object_classifier import SmallObjectClassifier
 
 
@@ -90,7 +90,13 @@ def test_round4_0014_view1_yellow_fiber_is_rescued_only_in_coarse(tmp_path):
     assert accepted.rank_value == pytest.approx(15.6, abs=0.1)
     assert accepted.status == 'eligible' and accepted.reason is None
     assert measure(cfg, fine_local=True).reason == 'pale'
-    assert measure(cfg, min_span=16).reason == 'tiny'
+    tiny_kept = measure(cfg, min_span=16)
+    assert tiny_kept.reason == 'tiny'
+    assert select_coarse_boxes([tiny_kept], (), lambda _: True) == [(tiny_kept.candidate.bbox, 'foreign')]
+    tiny_not_foreign = measure(replace(cfg, classifier_threshold=1.0), min_span=16)
+    assert tiny_not_foreign.reason == 'not_foreign'
+    assert select_coarse_boxes([tiny_not_foreign], (), lambda _: True) == []
     rejected = measure(replace(cfg, classifier_threshold=1.0))
     assert rejected.reason == 'not_foreign'
+    assert select_coarse_boxes([rejected], (), lambda _: True) == []
     assert gate_reason_text(rejected.reason, rejected.candidate.source) == '非异物'

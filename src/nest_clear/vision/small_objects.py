@@ -367,7 +367,7 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
     span *= scale
     reason = 'tiny' if span < min_span else 'pale' if not dark else None
     skeleton = skeletonize(pixels != 0)
-    if span >= min_span and not fine_local:
+    if not fine_local:
         model = cfg.classifier_path() if cfg.classifier_enabled else None
         if model is not None and model.is_file():
             from .small_object_classifier import SmallObjectClassifier
@@ -375,8 +375,11 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
             classifier = SmallObjectClassifier.load(model)
             vector = classifier.extract_features(image, mask, span, scale, cfg, skeleton=skeleton)
             prob = classifier.predict_proba(vector)[1]
-            reason = 'not_foreign' if prob < cfg.classifier_threshold else None
-        elif reason is None:
+            if prob < cfg.classifier_threshold:
+                reason = 'not_foreign'
+            else:
+                reason = 'tiny' if span < min_span else None
+        elif span >= min_span and reason is None:
             features = _edge_features(image, mask, scale, cfg, skeleton)
             if features is not None:
                 reason = features.coarse_rejection(cv2.countNonZero(pixels) * scale**2,
