@@ -221,6 +221,7 @@ class SmallHairConfig:
     fine_box_half_mm: float
     objects: SmallObjectsConfig = field(default_factory=SmallObjectsConfig)
     fine_prior: FinePriorConfig = field(default_factory=FinePriorConfig)
+    parallel_detect: bool = False
 
 
 @dataclass(frozen=True)
@@ -1474,14 +1475,19 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     small_hair = None
     if "small_hair" in v:
         value = v["small_hair"]
-        small = _mapping({"objects": {}, "fine_prior": {}, **value} if isinstance(value, dict) else value,
-                         "vision.small_hair", ["hair_detector", "fine_box_half_mm", "objects", "fine_prior"])
+        small = _mapping({"objects": {}, "fine_prior": {}, "parallel_detect": False, **value}
+                         if isinstance(value, dict) else value,
+                         "vision.small_hair",
+                         ["hair_detector", "fine_box_half_mm", "objects", "fine_prior", "parallel_detect"])
+        if type(small["parallel_detect"]) is not bool:
+            _fail("vision.small_hair.parallel_detect", "应为布尔值")
         objects = _small_objects_config(small["objects"], Path(path).resolve().parent)
         small_hair = SmallHairConfig(
             _hair_config(small["hair_detector"], "vision.small_hair.hair_detector"),
             _number(small["fine_box_half_mm"], "vision.small_hair.fine_box_half_mm", True),
             objects,
             _fine_prior_config(small["fine_prior"], objects),
+            parallel_detect=small["parallel_detect"],
         )
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],
