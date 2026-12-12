@@ -180,7 +180,7 @@ class SmallObjectsConfig:
     clump_side_drop_min: float = 0.04  # 骨架取样点两侧较弱侧吸光差的合格下限
     clump_min_side_ok: float = 0.60  # 两侧均达标的骨架取样点比例低于此值才判为团块
     classifier_enabled: bool = False
-    classifier_model: str = "models/small_hair_rf_v1.npz"
+    classifier_model: str = "models/small_hair_rf_v2.npz"
     classifier_threshold: float = 0.55
 
     def classifier_path(self, config_dir: Path | None = None) -> Path:

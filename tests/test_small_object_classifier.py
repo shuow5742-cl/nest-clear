@@ -17,8 +17,8 @@ FIXTURES = Path(__file__).with_name('fixtures')
 
 
 def test_rf_probabilities_match_sklearn_on_0019():
-    # T209 features.csv 的 0019 全部 185 行，参考概率来自 sklearn 重训的 round4-only RF_d5。
-    model = SmallObjectClassifier.load(SmallObjectsConfig().classifier_path())
+    # T209 features.csv 的 0019 全部 185 行，参考概率来自 sklearn 重训的 round4-only RF_d5（v1）。
+    model = SmallObjectClassifier.load(ROOT / 'config/models/small_hair_rf_v1.npz')
     with np.load(FIXTURES / 't211_0019_rf_reference.npz') as reference:
         x, expected = reference['features'], reference['probabilities']
     assert x.shape == (185, 66)
@@ -46,7 +46,7 @@ def test_yaml_loads_classifier_model():
     cfg = load_config(ROOT / 'config/nest_clear.yaml').vision.small_hair_settings.objects
     assert not SmallObjectsConfig().classifier_enabled
     assert cfg.classifier_enabled and cfg.classifier_threshold == 0.55
-    path = ROOT / 'config/models/small_hair_rf_v1.npz'
+    path = ROOT / 'config/models/small_hair_rf_v2.npz'
     assert cfg.classifier_path() == path
     model = SmallObjectClassifier.load(path)
     assert len(model.feature_names) == 66
