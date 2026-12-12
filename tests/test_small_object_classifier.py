@@ -45,8 +45,8 @@ def test_rf_keeps_float64_split_thresholds():
 def test_yaml_loads_classifier_model():
     cfg = load_config(ROOT / 'config/nest_clear.yaml').vision.small_hair_settings.objects
     assert not SmallObjectsConfig().classifier_enabled
-    assert cfg.classifier_enabled and cfg.classifier_threshold == 0.55
-    path = ROOT / 'config/models/small_hair_rf_v2.npz'
+    assert cfg.classifier_enabled and cfg.classifier_threshold == 0.57
+    path = ROOT / 'config/models/small_hair_rf_v3.npz'
     assert cfg.classifier_path() == path
     model = SmallObjectClassifier.load(path)
     assert len(model.feature_names) == 66
