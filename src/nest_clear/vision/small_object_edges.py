@@ -62,7 +62,7 @@ def _normals(skeleton: np.ndarray, ys: np.ndarray, xs: np.ndarray, radius: int):
     return np.column_stack((-np.sin(theta), np.cos(theta))), count
 
 
-def _side_drops(gray, padded, skeleton, origin, scale, cfg):
+def _side_drops(gray, padded, skeleton, origin, scale, cfg, distance):
     ys, xs = np.nonzero(skeleton)
     ys, xs = ys[::cfg.edge_sample_stride], xs[::cfg.edge_sample_stride]
     if len(xs) < cfg.edge_min_samples:
@@ -70,8 +70,11 @@ def _side_drops(gray, padded, skeleton, origin, scale, cfg):
     normals, count = _normals(skeleton, ys, xs, round(cfg.edge_tangent_half_mm / scale))
     centers = np.column_stack((xs, ys)) + origin
     x, y = centers.T
-    distance = cv2.distanceTransform(np.pad(padded, 1), cv2.DIST_L2, 5)[y + 1, x + 1]
-    radii = distance[:, None] + np.asarray(cfg.edge_side_offsets_mm) / scale
+    if distance is None:
+        widths = cv2.distanceTransform(np.pad(padded, 1), cv2.DIST_L2, 5)[y + 1, x + 1]
+    else:
+        widths = distance[ys, xs]
+    radii = widths[:, None] + np.asarray(cfg.edge_side_offsets_mm) / scale
     offsets = normals[:, None, :] * radii[:, :, None]
     flanks = np.rint(centers[:, None, None, :] + offsets[:, None, :, :] * np.array([-1, 1])[None, :, None, None])
     valid = (((flanks >= 0) & (flanks < gray.shape[::-1])).all(axis=(1, 2, 3))
@@ -89,20 +92,22 @@ def edge_features(image: np.ndarray, padded: np.ndarray, skeleton: np.ndarray, o
 
 
 def edge_measurements(image: np.ndarray, padded: np.ndarray, skeleton: np.ndarray, origin: tuple[int, int],
-                      scale: float, cfg: SmallObjectsConfig, edge_feat: EdgeFeatures | None = None
+                      scale: float, cfg: SmallObjectsConfig, edge_feat: EdgeFeatures | None = None, *,
+                      distance: np.ndarray | None = None, ring: np.ndarray | None = None
                       ) -> tuple[EdgeFeatures | None, np.ndarray | None]:
     """共享两侧吸光采样，分类器还需要原始取样点的分位数。"""
     blurred = cv2.GaussianBlur(image, (0, 0), cfg.edge_blur_mm / scale)
     od = cv2.LUT(blurred, _OD)
     gray = od.mean(axis=2) if image.ndim == 3 else od
-    drops = _side_drops(gray, padded, skeleton, origin, scale, cfg)
+    drops = _side_drops(gray, padded, skeleton, origin, scale, cfg, distance)
     if drops is None or edge_feat is not None:
         return edge_feat, drops
     stronger, weaker = drops.max(axis=1), drops.min(axis=1)
-    inner = round(cfg.depth_ring_inner_mm / scale)
-    outer = max(inner + 1, round(cfg.depth_ring_outer_mm / scale))
-    ring = cv2.dilate(padded, np.ones((2 * outer + 1,) * 2, np.uint8)) > cv2.dilate(
-        padded, np.ones((2 * inner + 1,) * 2, np.uint8))
+    if ring is None:
+        inner = round(cfg.depth_ring_inner_mm / scale)
+        outer = max(inner + 1, round(cfg.depth_ring_outer_mm / scale))
+        ring = cv2.dilate(padded, np.ones((2 * outer + 1,) * 2, np.uint8)) > cv2.dilate(
+            padded, np.ones((2 * inner + 1,) * 2, np.uint8))
     if not ring.any():
         return None, drops
     ratio = np.median(weaker) / max(float(gray[ring].std()), cfg.edge_od_floor)

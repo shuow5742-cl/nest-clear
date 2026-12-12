@@ -213,6 +213,8 @@ def _colored(chroma: np.ndarray, absorbed: np.ndarray, transmitted: np.ndarray,
     for component in _components(closed, mm_per_px, config.min_length_mm):
         region, pixels = component.slices, component.pixels
         strength = float(np.percentile(chroma[region][pixels], _COLOR_PERCENTILE))
+        if strength < report_min:
+            continue
         median_darkness = float(np.median(darkness[region][pixels]))
         opposing_ratio = _color_edge_ratio(component, chroma)
         divisor = np.maximum(absorbed[region][pixels], _MIN_ABSORBANCE_DIVISOR)
@@ -229,8 +231,6 @@ def _colored(chroma: np.ndarray, absorbed: np.ndarray, transmitted: np.ndarray,
                 threshold = config.brown_strength_cluttered
         if relaxed:
             threshold = min(threshold, report_min)
-        if strength < report_min:
-            continue
         if (strength >= threshold and median_darkness >= config.min_darkness
                 and opposing_ratio < config.max_color_edge_ratio
                 and transmission_ratio < config.max_transmission_ratio):
@@ -292,9 +292,11 @@ def _color_features(obj: ForeignObject, chroma: np.ndarray, darkness: np.ndarray
     colored[box] = (signed_chroma[box] > 0.07) & (dark[box] > 0.05)
     if not colored.any():
         return None
-    _, labels = cv2.connectedComponents(((dark > 0.12) | colored).astype(np.uint8))
-    ids = np.unique(labels[colored])
-    connected = np.isin(labels, ids[ids > 0])
+    count, labels = cv2.connectedComponents(((dark > 0.12) | colored).astype(np.uint8))
+    touched = np.zeros(count, dtype=bool)
+    touched[labels[colored]] = True
+    touched[0] = False
+    connected = touched[labels]
     bounds = _region(obj.bbox)
     return _ColorFeatures(
         saturation=float(signed_chroma[connected].sum() / max(dark[connected].sum(), 1e-3)),

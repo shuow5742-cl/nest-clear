@@ -333,9 +333,16 @@ class SmallObjectCandidate(HairCandidate):
     depth: float = 0.
 
 
-def _pick_scores(mask: Mask, seed: Mask, a: np.ndarray, b: np.ndarray, cfg: HairDetectConfig) -> np.ndarray:
+def _distance_transform(pixels: np.ndarray) -> np.ndarray:
+    padded = cv2.copyMakeBorder(pixels, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    return cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+
+
+def _pick_scores(mask: Mask, seed: Mask, a: np.ndarray, b: np.ndarray, cfg: HairDetectConfig,
+                 distance: np.ndarray | None = None) -> np.ndarray:
     pixels = mask.pixels
-    distance = cv2.distanceTransform(np.pad(pixels, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    if distance is None:
+        distance = _distance_transform(pixels)
     y, x = np.nonzero(pixels)
     axis = b - a
     position = ((x - a[0]) * axis[0] + (y - a[1]) * axis[1]) / max(1., float(axis @ axis))
@@ -358,32 +365,58 @@ def clipped_pick(candidate: SmallObjectCandidate, pixels: np.ndarray, x: int, y:
     return x + int(u), y + int(v)
 
 
+@dataclass(frozen=True)
+class _Geometry:
+    contours: tuple[np.ndarray, ...]
+    span: float
+    a: np.ndarray
+    b: np.ndarray
+    skeleton: np.ndarray
+    length: float
+
+
+def _geometry(mask: Mask, scale: float) -> _Geometry:
+    contours, _ = cv2.findContours(mask.pixels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    span, a, b = diameter(np.concatenate(contours))
+    skeleton = skeletonize(mask.pixels != 0)
+    return _Geometry(contours, span * scale, a, b, skeleton, _skeleton_length(skeleton))
+
+
+def _classifier(cfg: SmallObjectsConfig):
+    model = cfg.classifier_path() if cfg.classifier_enabled else None
+    if model is None or not model.is_file():
+        return None
+    from .small_object_classifier import SmallObjectClassifier
+
+    return SmallObjectClassifier.load(model)
+
+
 def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, hair: HairDetectConfig,
              pose: tuple[float, float, float], calibration: Calibration, *, image: np.ndarray,
-             cfg: SmallObjectsConfig, fine_local: bool = False, depth: float = 0.) -> Observation:
+             cfg: SmallObjectsConfig, fine_local: bool = False, depth: float = 0.,
+             geometry: _Geometry | None = None, distance: np.ndarray | None = None,
+             probability: float | None = None) -> Observation:
     pixels = mask.pixels
-    contours, _ = cv2.findContours(pixels, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    span, a, b = diameter(np.concatenate(contours))
-    span *= scale
+    if geometry is None:
+        geometry = _geometry(mask, scale)
+    span = geometry.span
     reason = 'tiny' if span < min_span else 'pale' if not dark else None
-    skeleton = skeletonize(pixels != 0)
     if not fine_local:
-        model = cfg.classifier_path() if cfg.classifier_enabled else None
-        if model is not None and model.is_file():
-            from .small_object_classifier import SmallObjectClassifier
-
-            classifier = SmallObjectClassifier.load(model)
-            vector = classifier.extract_features(image, mask, span, scale, cfg, skeleton=skeleton)
-            prob = classifier.predict_proba(vector)[1]
-            if prob < cfg.classifier_threshold:
+        if probability is None and (classifier := _classifier(cfg)) is not None:
+            distance = _distance_transform(pixels)
+            vector = classifier.extract_features(image, mask, span, scale, cfg, skeleton=geometry.skeleton,
+                                                 skeleton_length=geometry.length, distance=distance)
+            probability = classifier.predict_proba(vector)[1]
+        if probability is not None:
+            if probability < cfg.classifier_threshold:
                 reason = 'not_foreign'
             else:
                 reason = 'tiny' if span < min_span else None
         elif span >= min_span and reason is None:
-            features = _edge_features(image, mask, scale, cfg, skeleton)
+            features = _edge_features(image, mask, scale, cfg, geometry.skeleton)
             if features is not None:
                 reason = features.coarse_rejection(cv2.countNonZero(pixels) * scale**2,
-                                                   int(np.count_nonzero(skeleton)), span, scale, cfg)
+                                                   int(np.count_nonzero(geometry.skeleton)), span, scale, cfg)
     if reason is None:
         # 扎点掩膜去掉外轮廓内封闭的亮背景，跨度和边缘判定仍用识别掩膜。
         inner = round(cfg.depth_ring_inner_mm / scale)
@@ -392,17 +425,20 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
         if absorbance is not None:
             minimum = cfg.fine_min_depth if fine_local else cfg.min_depth
             mask = _without_bright_holes(mask, absorbance, minimum)
-    scores = _pick_scores(mask, seed, a, b, hair)
+            if mask.pixels is not pixels:
+                distance = None
+    scores = _pick_scores(mask, seed, geometry.a, geometry.b, hair, distance)
     v, u = np.unravel_index(scores.argmax(), scores.shape)
     left, top = mask.box[:2]
     pick = float(u + left), float(v + top)
     x, y, right, bottom = seed.box
     anchor = (x + right) / 2, (y + bottom) / 2
     # 暴露判定仍使用候选轮廓。面积、精拍和扎点均使用完整掩膜，含断开的片段。
-    main = next(contour for contour in contours if cv2.pointPolygonTest(contour, (int(u), int(v)), False) >= 0)
+    main = next(contour for contour in geometry.contours
+                if cv2.pointPolygonTest(contour, (int(u), int(v)), False) >= 0)
     outline = tuple(map(tuple, (main.reshape(-1, 2) + [left, top]).tolist()))
     core = CoreMask(mask.box, mask.pixels.tobytes())
-    length = _skeleton_length(skeleton)
+    length = geometry.length
     area = cv2.countNonZero(mask.pixels)
     candidate = SmallObjectCandidate(pick, None, outline, mask.box, anchor, length, area,
                                      None, None, None, SOURCE, core, scores.tobytes(), depth)
@@ -442,6 +478,24 @@ def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.
     grown = extend(image, seeds, allowed, scale, cfg)
     # 颜色浅的重复轮廓不扩大可挑掩膜，也不在同一对象上另画黄框。
     pale = _merge([mask for mask in pale if not any(_overlap(mask, other) for other in grown)], gap, image.shape)
+    if near is None and (grown or pale) and (classifier := _classifier(cfg)) is not None:
+        # 粗拍先完成全部特征，按原顺序批量分类，然后应用挑取门和扎点计算。
+        entries = [(mask, seed, True) for mask, seed in zip(grown, seeds)]
+        entries.extend((mask, mask, False) for mask in pale)
+        measurements = []
+        vectors = np.empty((len(entries), len(classifier.feature_names)), np.float32)
+        for i, (mask, _, _) in enumerate(entries):
+            geometry = _geometry(mask, scale)
+            distance = _distance_transform(mask.pixels)
+            vectors[i] = classifier.extract_features(image, mask, geometry.span, scale, cfg,
+                                                     skeleton=geometry.skeleton, skeleton_length=geometry.length,
+                                                     distance=distance)
+            measurements.append((geometry, distance))
+        probabilities = classifier.predict_proba(vectors)[:, 1]
+        return [_measure(mask, seed, scale, cfg.pick_min_span_mm, dark, hair, pose, calibration,
+                         image=image, cfg=cfg, geometry=geometry, distance=distance, probability=probability)
+                for (mask, seed, dark), (geometry, distance), probability in
+                zip(entries, measurements, probabilities, strict=True)]
     result = []
     for mask, seed in zip(grown, seeds):
         if not near_mask(mask):

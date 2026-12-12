@@ -9,7 +9,7 @@ from skimage.morphology import skeletonize
 
 from nest_clear.config import SmallObjectsConfig
 from .small_object_edges import EdgeFeatures, edge_measurements
-from .small_objects import Mask, _expand, _kernel, _skeleton_length, _slice
+from .small_objects import Mask, _distance_transform, _expand, _kernel, _skeleton_length, _slice
 
 
 class SmallObjectClassifier:
@@ -34,8 +34,10 @@ class SmallObjectClassifier:
 
     def extract_features(self, image: np.ndarray, mask: Mask, span_mm: float, scale: float,
                          cfg: SmallObjectsConfig, skeleton: np.ndarray | None = None,
-                         edge_feat: EdgeFeatures | None = None) -> np.ndarray:
-        values = _object_features(image, mask, span_mm, scale, cfg, skeleton, edge_feat)
+                         edge_feat: EdgeFeatures | None = None, *, skeleton_length: float | None = None,
+                         distance: np.ndarray | None = None) -> np.ndarray:
+        values = _object_features(image, mask, span_mm, scale, cfg, skeleton, edge_feat,
+                                  skeleton_length=skeleton_length, distance=distance)
         vector = np.asarray([values[name] for name in self.feature_names], dtype=np.float32)
         return np.nan_to_num(vector, copy=False, posinf=0.0, neginf=0.0)
 
@@ -66,9 +68,29 @@ class SmallObjectClassifier:
         return probabilities[0] if single else probabilities
 
 
+def _percentiles(values: np.ndarray, *percentiles: int) -> tuple[np.floating, ...]:
+    """一次分区取多个分位点，保留 NumPy 标量线性插值的运算顺序与精度。"""
+    last = len(values) - 1
+    positions = [last * (q / 100) for q in percentiles]
+    lower = [int(position) for position in positions]
+    upper = [min(index + 1, last) for index in lower]
+    selected = np.partition(values, [*lower, *upper, last])
+    if np.isnan(selected[-1]):
+        return (selected[-1],) * len(percentiles)
+    result = []
+    for position, lo, hi in zip(positions, lower, upper):
+        left, right = selected[lo], selected[hi]
+        fraction = position - lo
+        difference = right - left
+        value = left + difference * fraction if fraction < 0.5 else right - difference * (1 - fraction)
+        result.append(value)
+    return tuple(result)
+
+
 def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float,
                      cfg: SmallObjectsConfig, skeleton: np.ndarray | None,
-                     edge_feat: EdgeFeatures | None) -> dict[str, float]:
+                     edge_feat: EdgeFeatures | None, *, skeleton_length: float | None = None,
+                     distance: np.ndarray | None = None) -> dict[str, float]:
     """复现 T209 features_v2 的 66 项测量。"""
     pixels = mask.pixels
     mask_bool = pixels != 0
@@ -81,17 +103,19 @@ def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float
     else:
         skeleton = np.asarray(skeleton, dtype=bool)
     skel_px = int(np.count_nonzero(skeleton))
-    skel_len_px = float(_skeleton_length(skeleton)) if skel_px > 0 else 0.0
-    skel_len_mm = skel_len_px * scale
+    if skeleton_length is None:
+        skeleton_length = float(_skeleton_length(skeleton)) if skel_px > 0 else 0.0
+    skel_len_mm = skeleton_length * scale
     span_safe = max(span_mm, 1e-4)
     fill = area_mm2 / (span_safe ** 2)
     tort = skel_len_mm / span_safe
 
-    dist = cv2.distanceTransform(np.pad(pixels, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
-    widths_mm = (dist[skeleton] if skel_px > 0 else dist[mask_bool]) * 2.0 * scale
+    if distance is None:
+        distance = _distance_transform(pixels)
+    widths_mm = (distance[skeleton] if skel_px > 0 else distance[mask_bool]) * 2.0 * scale
     width_mean_mm = float(widths_mm.mean())
     width_p50_mm = float(np.median(widths_mm))
-    width_p90_mm = float(np.percentile(widths_mm, 90))
+    width_p90_mm, = _percentiles(widths_mm, 90)
     width_cv = float(widths_mm.std()) / (width_mean_mm + 1e-6)
 
     pts = cv2.findNonZero(pixels)
@@ -124,8 +148,7 @@ def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float
     placed = mask.placed(box)
     seed_bool = placed != 0
 
-    ring = cv2.subtract(cv2.dilate(placed, _kernel(outer)), cv2.dilate(placed, _kernel(inner)))
-    ring_bool = ring != 0
+    ring_bool = cv2.dilate(placed, _kernel(outer)) > cv2.dilate(placed, _kernel(inner))
     gray_u8 = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
     if ring_bool.any():
@@ -135,43 +158,44 @@ def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float
         abs_mean_px = abs_bgr.mean(axis=1)
 
         abs_mean = float(abs_mean_px.mean())
-        abs_p25 = float(np.percentile(abs_mean_px, 25))
-        abs_p50 = float(np.percentile(abs_mean_px, 50))
-        abs_p80 = float(np.percentile(abs_mean_px, 80))
-        abs_p90 = float(np.percentile(abs_mean_px, 90))
+        abs_p25, abs_p50, abs_p80, abs_p90 = _percentiles(abs_mean_px, 25, 50, 80, 90)
         abs_std = float(abs_mean_px.std())
         abs_min = float(abs_mean_px.min())
         abs_dark_frac_008 = float(np.mean(abs_mean_px > 0.08))
         abs_dark_frac_015 = float(np.mean(abs_mean_px > 0.15))
 
-        abs_b_p50, abs_g_p50, abs_r_p50 = [float(np.percentile(abs_bgr[:, c], 50)) for c in range(3)]
-        abs_b_p80, abs_g_p80, abs_r_p80 = [float(np.percentile(abs_bgr[:, c], 80)) for c in range(3)]
-        abs_b_minus_r_p50 = float(np.percentile(abs_bgr[:, 0] - abs_bgr[:, 2], 50))
-        abs_b_minus_r_p80 = float(np.percentile(abs_bgr[:, 0] - abs_bgr[:, 2], 80))
-        abs_g_minus_r_p50 = float(np.percentile(abs_bgr[:, 1] - abs_bgr[:, 2], 50))
-        abs_g_minus_r_p80 = float(np.percentile(abs_bgr[:, 1] - abs_bgr[:, 2], 80))
+        b, g, r = abs_bgr.T
+        abs_b_p50, abs_b_p80 = _percentiles(b, 50, 80)
+        abs_g_p50, abs_g_p80 = _percentiles(g, 50, 80)
+        abs_r_p50, abs_r_p80 = _percentiles(r, 50, 80)
+        abs_b_minus_r_p50, abs_b_minus_r_p80 = _percentiles(b - r, 50, 80)
+        abs_g_minus_r_p50, abs_g_minus_r_p80 = _percentiles(g - r, 50, 80)
 
         lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
         bg_lab = np.median(lab[ring_bool], axis=0)
-        dlab = lab[seed_bool] - bg_lab[None, :]
-        dL_med = float(np.median(dlab[:, 0]))
-        da_med = float(np.median(dlab[:, 1]))
-        db_med = float(np.median(dlab[:, 2]))
+        core_lab = lab[seed_bool]
+        dlab = core_lab - bg_lab[None, :]
+        dL_med, da_med, db_med = np.median(dlab, axis=0)
         dchroma = np.hypot(dlab[:, 1], dlab[:, 2])
         dChroma_med = float(np.median(dchroma))
-        dChroma_p80 = float(np.percentile(dchroma, 80))
+        dChroma_p80, = _percentiles(dchroma, 80)
         ring_L_med = float(bg_lab[0])
-        core_L_p20 = float(np.percentile(lab[seed_bool, 0], 20))
-        core_L_med = float(np.median(lab[seed_bool, 0]))
+        core_L = core_lab[:, 0]
+        core_L_p20, = _percentiles(core_L, 20)
+        core_L_med = float(np.median(core_L))
 
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).astype(np.float32)
         bg_s = float(np.median(hsv[ring_bool, 1]))
-        dS_med = float(np.median(hsv[seed_bool, 1]) - bg_s)
-        dS_p80 = float(np.percentile(hsv[seed_bool, 1], 80) - bg_s)
-        core_S_p80 = float(np.percentile(hsv[seed_bool, 1], 80))
+        core_s = hsv[seed_bool, 1]
+        dS_med = float(np.median(core_s) - bg_s)
+        core_s_p80, = _percentiles(core_s, 80)
+        dS_p80 = float(core_s_p80 - bg_s)
+        core_S_p80 = float(core_s_p80)
 
-        ring_gray_std = float(gray_u8[ring_bool].std())
-        ring_gray_p90_minus_p10 = float(np.percentile(gray_u8[ring_bool], 90) - np.percentile(gray_u8[ring_bool], 10))
+        ring_gray = gray_u8[ring_bool]
+        ring_gray_std = float(ring_gray.std())
+        p10, p90 = _percentiles(ring_gray, 10, 90)
+        ring_gray_p90_minus_p10 = float(p90 - p10)
         inside_gray_std = float(gray_u8[seed_bool].std())
     else:
         abs_mean = abs_p25 = abs_p50 = abs_p80 = abs_p90 = abs_std = abs_min = 0.0
@@ -194,16 +218,18 @@ def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float
     if border_bool.any():
         bgrad = grad[border_bool]
         denom = max(ring_gray_std, 1.0)
-        border_grad_mean = float(bgrad.mean() / denom)
+        mean = bgrad.mean()
+        border_grad_mean = float(mean / denom)
         border_grad_std = float(bgrad.std() / denom)
-        border_grad_raw = float(bgrad.mean())
-        border_grad_p80 = float(np.percentile(bgrad, 80))
+        border_grad_raw = float(mean)
+        border_grad_p80, = _percentiles(bgrad, 80)
     else:
         border_grad_mean = border_grad_std = border_grad_raw = border_grad_p80 = 0.0
 
     # --- 4. 沿骨架双侧吸光差 ---
     origin = (mask.box[0] - box[0], mask.box[1] - box[1])
-    ef, drops = edge_measurements(patch, placed, skeleton, origin, scale, cfg, edge_feat)
+    ef, drops = edge_measurements(patch, placed, skeleton, origin, scale, cfg, edge_feat,
+                                  distance=distance, ring=ring_bool)
 
     if ef is not None and drops is not None:
         edge_valid = 1.0
@@ -214,8 +240,7 @@ def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float
         stronger = drops.max(axis=1)
         weaker = drops.min(axis=1)
         weaker_med = float(np.median(weaker))
-        weaker_p25 = float(np.percentile(weaker, 25))
-        weaker_p75 = float(np.percentile(weaker, 75))
+        weaker_p25, weaker_p75 = _percentiles(weaker, 25, 75)
         weaker_std = float(weaker.std())
         stronger_med = float(np.median(stronger))
         side_diff_med = float(np.median(stronger - weaker))
