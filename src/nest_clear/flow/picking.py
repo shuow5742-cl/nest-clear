@@ -147,6 +147,9 @@ def record_detection(ctx: FlowContext, bb: Any, cycle: WorkCycle, detection: dic
                           offset_mm=math.dist(coarse_target.target.xyz[:2], result.target_xyz[:2]) if coarse_target and result.target_xyz is not None else None,
                           failure_reason=None if result.status in ("ok", "fine_covered", "fine_hard")
                           else getattr(result, "reason", None) or result.status)
+            prior_diag = getattr(result, "prior_diagnostics", None)
+            if prior_diag is not None:
+                fields["fine_prior"] = prior_diag.as_dict()
         ctx.events.emit("detection", **fields)
     except Exception:
         logger.exception("检测事件记录失败")

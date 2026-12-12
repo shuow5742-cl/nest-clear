@@ -445,9 +445,13 @@ class WorkCycle:
         attempt["fine_result"] = result.status
         fine_distance = math.dist(coarse[:2], result.target_xyz[:2]) if result.target_xyz is not None else None
         source = getattr(getattr(result, "candidate", None), "source", None)
+        prior_diag = getattr(result, "prior_diagnostics", None)
+        prior_info = prior_diag.as_dict() if prior_diag is not None else None
+        fine_fields = {} if prior_info is None else {"fine_prior": prior_info}
         self.record("fine_result", attempt_id=attempt["attempt_id"], target_id=attempt["target_id"],
                     capture_id=attempt["capture_id"], task_id=attempt["task_id"], request_func=attempt["request_func"],
-                    xid=attempt["xid"], result=result.status, selected_source=source, offset_mm=fine_distance)
+                    xid=attempt["xid"], result=result.status, selected_source=source, offset_mm=fine_distance,
+                    **fine_fields)
         if fine is None:
             self._result(attempt, "not_sent", reason=getattr(result, "reason", None) or result.status)
         identity = tuple(getattr(self.current_target(), "identity", coarse))
@@ -458,7 +462,8 @@ class WorkCycle:
             self._attempts += 1
         event = {"type": "fine", "view_index": self._view_index, "reason": result.status,
                  "coarse_xyz": coarse, "fine_xyz": fine, "pose": pose,
-                 "offset_mm": math.dist(coarse[:2], fine[:2]) if fine is not None else None, "attempts": self._attempts}
+                 "offset_mm": math.dist(coarse[:2], fine[:2]) if fine is not None else None, "attempts": self._attempts,
+                 **fine_fields}
         if tools is not None:
             self._state = State.WAIT_PICK
             event.update(tool1_xyz=tools[0], tool2_xyz=tools[1])

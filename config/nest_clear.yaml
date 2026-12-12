@@ -195,6 +195,24 @@ vision:
     min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
   small_hair:  # 小毛候选提取、异物度量和精定位框。
     fine_box_half_mm: 4.0
+    fine_prior:
+      enabled: true
+      patch_half_mm: 4.0  # 粗拍灰度小图半宽
+      template_half_mm: 1.37  # 高通纹理相关模板半宽
+      search_mm: 1.0  # 精对齐每轴最大平移
+      highpass_sigma_mm: 0.105
+      peak_exclusion_mm: 0.16  # 比较次峰时排除主峰附近
+      min_texture_std: 1.0  # 模板高通灰度标准差
+      min_ncc: 0.30  # 52 帧分布：50 帧 >=0.334，2 帧低相关 <=0.189
+      min_peak_gap: 0.02
+      band_mm: 0.20
+      min_candidate_overlap: 0.60  # 交集占精拍候选的比例
+      min_prior_coverage: 0.20  # 交集占未膨胀先验的比例
+      min_depth: 0.08  # 只用于身份确认后的种子及引导暗脊
+      fragment_gap_mm: 0.30  # 同毛碎段之间允许的间隙
+      normal_window_mm: 0.20  # 骨架邻域内估计法向
+      background_offset_mm: 0.14  # 从膨胀带边界向外找双侧背景
+      guided_min_area_mm2: 0.0055  # 先验引导暗脊单段最小面积，滤除单像素噪声（约 8 px）
     objects:
       classifier_enabled: true  # 粗拍异物分类，精拍沿用吸光门
       classifier_model: models/small_hair_rf_v3.npz

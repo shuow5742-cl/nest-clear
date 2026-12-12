@@ -80,7 +80,8 @@ def enforce_window(frame: HairFrame, fine: FineResult) -> FineResult:
         fine.pick_uv is None or not frame.location.contains(fine.pick_uv)
     ):
         return FineResult("fine_rejected", fine.candidate, box_candidate_count=fine.box_candidate_count,
-                          reason="精定位扎点位于菲林内框识别范围外")
+                          reason="精定位扎点位于菲林内框识别范围外",
+                          prior_diagnostics=fine.prior_diagnostics)
     return fine
 
 

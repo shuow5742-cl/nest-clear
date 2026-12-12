@@ -195,10 +195,32 @@ class SmallObjectsConfig:
 
 
 @dataclass(frozen=True)
+class FinePriorConfig:
+    enabled: bool = False
+    patch_half_mm: float = 4.0
+    template_half_mm: float = 1.37
+    search_mm: float = 1.0
+    highpass_sigma_mm: float = 0.105
+    peak_exclusion_mm: float = 0.16
+    min_texture_std: float = 1.0
+    min_ncc: float = 0.30
+    min_peak_gap: float = 0.02
+    band_mm: float = 0.20
+    min_candidate_overlap: float = 0.60
+    min_prior_coverage: float = 0.20
+    min_depth: float = 0.08
+    fragment_gap_mm: float = 0.30
+    normal_window_mm: float = 0.20
+    background_offset_mm: float = 0.14
+    guided_min_area_mm2: float = 0.0055
+
+
+@dataclass(frozen=True)
 class SmallHairConfig:
     hair_detector: HairDetectConfig
     fine_box_half_mm: float
     objects: SmallObjectsConfig = field(default_factory=SmallObjectsConfig)
+    fine_prior: FinePriorConfig = field(default_factory=FinePriorConfig)
 
 
 @dataclass(frozen=True)
@@ -746,6 +768,30 @@ def _camera_calibration(data: Any) -> dict[str, Any]:
     if v["grid_half_mm"] > v["xy_limit_mm"] or v["z_outer_mm"] > v["z_limit_mm"] or v["z_inner_mm"] > v["z_outer_mm"]:
         _fail("camera_calibration", "标定网格或 Z 偏移超出相对行程限制")
     return parsed
+
+
+def _fine_prior_config(value: Any, objects: SmallObjectsConfig) -> FinePriorConfig:
+    path = "vision.small_hair.fine_prior"
+    defaults = FinePriorConfig()
+    keys = [item.name for item in fields(defaults)]
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        _fail(path, "应为字段名为字符串的映射")
+    data = _mapping({**{key: getattr(defaults, key) for key in keys}, **value}, path, keys)
+    enabled = data.pop("enabled")
+    if type(enabled) is not bool:
+        _fail(f"{path}.enabled", "应为布尔值")
+    parsed = {key: _number(value, f"{path}.{key}", True) for key, value in data.items()}
+    for key in ("min_ncc", "min_peak_gap", "min_candidate_overlap", "min_prior_coverage"):
+        if parsed[key] > 1:
+            _fail(f"{path}.{key}", "须不超过 1")
+    cfg = FinePriorConfig(enabled=enabled, **parsed)
+    if cfg.patch_half_mm < cfg.template_half_mm + 4 * cfg.highpass_sigma_mm:
+        _fail(f"{path}.patch_half_mm", "须覆盖模板及高通滤波边距")
+    if cfg.peak_exclusion_mm >= cfg.search_mm:
+        _fail(f"{path}.peak_exclusion_mm", "须小于 search_mm")
+    if cfg.enabled and cfg.min_depth > objects.fine_min_depth:
+        _fail(f"{path}.min_depth", "须不超过 objects.fine_min_depth")
+    return cfg
 
 
 def _small_objects_config(value: Any, config_dir: Path | None = None) -> SmallObjectsConfig:
@@ -1428,12 +1474,14 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
     small_hair = None
     if "small_hair" in v:
         value = v["small_hair"]
-        small = _mapping({"objects": {}, **value} if isinstance(value, dict) else value,
-                         "vision.small_hair", ["hair_detector", "fine_box_half_mm", "objects"])
+        small = _mapping({"objects": {}, "fine_prior": {}, **value} if isinstance(value, dict) else value,
+                         "vision.small_hair", ["hair_detector", "fine_box_half_mm", "objects", "fine_prior"])
+        objects = _small_objects_config(small["objects"], Path(path).resolve().parent)
         small_hair = SmallHairConfig(
             _hair_config(small["hair_detector"], "vision.small_hair.hair_detector"),
             _number(small["fine_box_half_mm"], "vision.small_hair.fine_box_half_mm", True),
-            _small_objects_config(small["objects"], Path(path).resolve().parent),
+            objects,
+            _fine_prior_config(small["fine_prior"], objects),
         )
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],

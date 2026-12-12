@@ -1,7 +1,7 @@
 """精定位坐标及工作面框内的候选挑选。"""
 from dataclasses import dataclass, replace
 import math
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 import cv2
 import numpy as np
@@ -10,6 +10,9 @@ from .geometry import Calibration, pixel_to_module
 from .foreign import contrast_pick_point
 from .hair import HairCandidate, HairDetectConfig
 from .hair.core import _hair_pick_point
+
+if TYPE_CHECKING:
+    from .fine_prior import PriorDiagnostics
 
 FINE_ROI_HALF_MM = 6.0
 
@@ -44,6 +47,7 @@ class FineResult:
     identity: tuple[float, float, float] | None = None
     box_candidate_count: int = 0
     reason: str | None = None
+    prior_diagnostics: "PriorDiagnostics | None" = None
 
 
 def fine_camera_xy(target_xyz: tuple[float, float, float], pose: tuple[float, float, float],
@@ -57,6 +61,13 @@ def fine_camera_xy(target_xyz: tuple[float, float, float], pose: tuple[float, fl
 def mask_pixel_xy(uv: np.ndarray, pose: tuple[float, float, float],
                   calibration: Calibration, *, calibrated_plane: bool = True):
     """批量去畸变并返回掩膜像素的工作面 XY 和有效性。"""
+    xyz, valid = mask_pixel_xyz(uv, pose, calibration, calibrated_plane=calibrated_plane)
+    return xyz[:, :2], valid
+
+
+def mask_pixel_xyz(uv: np.ndarray, pose: tuple[float, float, float],
+                   calibration: Calibration, *, calibrated_plane: bool = True):
+    """批量去畸变并与工作面求交。"""
     rays_xy = cv2.undistortPoints(uv, calibration.K, calibration.distortion).reshape(-1, 2)
     rays = np.column_stack((rays_xy, np.ones(len(uv)))) @ calibration.rotation.T
     origin = np.asarray(pose, dtype=float) + calibration.translation
@@ -67,9 +78,9 @@ def mask_pixel_xy(uv: np.ndarray, pose: tuple[float, float, float],
         else:
             denom = rays @ calibration.plane_normal
             distance = (calibration.plane_normal @ (calibration.plane_point - origin)) / denom
-        xy = origin[:2] + distance[:, None] * rays[:, :2]
-    valid = np.isfinite(xy).all(axis=1) & (distance > 0) & (np.abs(denom) >= 1e-12)
-    return xy, valid
+        xyz = origin + distance[:, None] * rays
+    valid = np.isfinite(xyz).all(axis=1) & (distance > 0) & (np.abs(denom) >= 1e-12)
+    return xyz, valid
 
 
 def nearest_mask_sq(xy: np.ndarray, xyz: tuple[float, float, float]) -> float:
@@ -86,7 +97,8 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        near: tuple[tuple[float, float, float], float] | None = None,
                        core_depth: Callable[[HairCandidate], float] | None = None,
                        core_pick: Callable[[HairCandidate, np.ndarray, int, int], tuple[int, int]] | None = None,
-                       foreign_attempted: Callable[[tuple[float, float, float]], bool] | None = None) -> FineResult:
+                       foreign_attempted: Callable[[tuple[float, float, float]], bool] | None = None,
+                       constrain_pick: Callable[[np.ndarray, int, int], np.ndarray] | None = None) -> FineResult:
     """按工作面方框裁剪候选，复认时优先选择毛芯最贴近粗拍扎点的候选。"""
     if not math.isfinite(box_half_mm) or box_half_mm < 0:
         raise ValueError("box_half_mm must be finite and nonnegative")
@@ -135,6 +147,10 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
             continue
         eligible = True
         mask[ys[~inside], xs[~inside]] = 0
+        if constrain_pick is not None:
+            mask = constrain_pick(mask, x0, y0)
+            if not mask.any():
+                continue
         if c.core_mask is not None:
             px, py = map(round, c.pick_uv)
             if not (x0 <= px < x1 and y0 <= py < y1 and mask[py - y0, px - x0]):

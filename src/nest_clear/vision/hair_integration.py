@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -16,6 +17,9 @@ from .film_window import LocateFrame, WindowLocation
 from .foreign import ForeignObject
 from .geometry import Calibration, pixel_to_module
 from .hair import HairCandidate, HairDetectConfig
+
+if TYPE_CHECKING:
+    from .fine_prior import FinePrior
 
 
 @dataclass
@@ -30,6 +34,7 @@ class Observation:
     reason: str | None  # 筛选拒绝原因；通过时为 None
     status: str = "eligible"
     rank_value: float | None = None  # 小异物按跨度排序；缺省保持面积排序
+    fine_prior: FinePrior | None = field(default=None, repr=False, compare=False)
 
 
 def observation_rank(obs: Observation) -> float:

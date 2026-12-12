@@ -395,7 +395,7 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
              pose: tuple[float, float, float], calibration: Calibration, *, image: np.ndarray,
              cfg: SmallObjectsConfig, fine_local: bool = False, depth: float = 0.,
              geometry: _Geometry | None = None, distance: np.ndarray | None = None,
-             probability: float | None = None) -> Observation:
+             probability: float | None = None, min_depth: float | None = None) -> Observation:
     pixels = mask.pixels
     if geometry is None:
         geometry = _geometry(mask, scale)
@@ -423,7 +423,7 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
         outer = max(inner + 1, round(cfg.depth_ring_outer_mm / scale))
         absorbance = _absorbance(image, mask, inner, outer)
         if absorbance is not None:
-            minimum = cfg.fine_min_depth if fine_local else cfg.min_depth
+            minimum = min_depth if min_depth is not None else (cfg.fine_min_depth if fine_local else cfg.min_depth)
             mask = _without_bright_holes(mask, absorbance, minimum)
             if mask.pixels is not pixels:
                 distance = None
@@ -447,9 +447,39 @@ def _measure(mask: Mask, seed: Mask, scale: float, min_span: float, dark: bool, 
                        length * scale, area * scale**2, reason, 'rejected' if reason else 'eligible', span)
 
 
+def measure_guided(image: np.ndarray, mask: Mask, depth: float, scale: float,
+                   cfg: SmallObjectsConfig, hair: HairDetectConfig,
+                   pose: tuple[float, float, float], calibration: Calibration,
+                   min_depth: float) -> Observation:
+    """用正常跨度和扎点口径度量先验引导提取的掩膜。"""
+    return _measure(mask, mask, scale, cfg.fine_min_span_mm, depth >= min_depth,
+                    hair, pose, calibration, image=image, cfg=cfg,
+                    fine_local=True, depth=depth, min_depth=min_depth)
+
+
+def _merge_groups(masks: list[Mask], gap: int, shape: tuple[int, ...]) -> list[tuple[Mask, list[int]]]:
+    if not masks:
+        return []
+    expanded = [mask.dilated(gap, shape, cv2.MORPH_ELLIPSE) for mask in masks]
+    groups = _clusters([m.box for m in expanded], lambda a, b: _overlap(expanded[a], expanded[b]))
+    result = []
+    for group in groups:
+        if len(group) == 1:
+            result.append((masks[group[0]], group))
+            continue
+        box = _bounds([masks[i].box for i in group])
+        pixels = _zeros(box)
+        for i in group:
+            mask = masks[i]
+            pixels[_slice(mask.box, box[:2])] |= mask.pixels
+        result.append((Mask(box, pixels), group))
+    return result
+
+
 def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.ndarray | None, scale: float,
             cfg: SmallObjectsConfig, hair: HairDetectConfig, pose: tuple[float, float, float],
-            calibration: Calibration, *, near: tuple[tuple[float, float, float], float] | None = None
+            calibration: Calibration, *, near: tuple[tuple[float, float, float], float] | None = None,
+            prior: tuple | None = None, relaxed_out: dict[int, tuple[str, ...]] | None = None
             ) -> list[Observation]:
     """先分出能接脊的种子，再按跨度决定是否可挑。"""
     inner = round(cfg.depth_ring_inner_mm / scale)
@@ -465,6 +495,105 @@ def observe(image: np.ndarray, candidates: list[tuple[Mask, bool]], allowed: np.
         uv = cv2.findNonZero(mask.pixels).astype(np.float64) + mask.box[:2]
         xy, valid = mask_pixel_xy(uv, pose, calibration)
         return nearest_mask_sq(xy[valid], near[0]) <= near[1] ** 2
+
+    reg, prior_cfg = prior if prior is not None else (None, None)
+    use_prior = (prior_cfg is not None and prior_cfg.enabled and reg is not None
+                 and reg.confident and reg.band is not None and reg.mask is not None)
+    if use_prior:
+        from .fine_prior import identity_overlap
+
+        confirmed_raw, other_dark, pale_items = [], [], []
+        for mask, colored in candidates:
+            depth = depth_of(mask)
+            ov = identity_overlap(mask, reg.band, reg.mask)
+            if ov.confirms(prior_cfg):
+                if depth >= prior_cfg.min_depth:
+                    confirmed_raw.append(mask)
+                elif colored or depth >= cfg.show_min_depth or near_mask(mask):
+                    pale_items.append((mask, ov))
+            else:
+                if depth >= cfg.min_depth or (depth >= cfg.fine_min_depth and near_mask(mask)):
+                    other_dark.append(mask)
+                elif colored or depth >= cfg.show_min_depth or near_mask(mask):
+                    pale_items.append((mask, ov))
+
+        fragment_gap = round(prior_cfg.fragment_gap_mm / scale)
+        confirmed_merged = _merge_groups(confirmed_raw, fragment_gap, image.shape)
+        confirmed_seeds = [m for m, _ in confirmed_merged]
+        confirmed_frag_counts = [len(g) for _, g in confirmed_merged]
+        other_seeds = _merge(other_dark, gap, image.shape)
+        all_grown = extend(image, confirmed_seeds + other_seeds, allowed, scale, cfg)
+        n_conf = len(confirmed_seeds)
+        confirmed_entries = [
+            (mask, seed, count > 1)
+            for mask, seed, count in zip(all_grown[:n_conf], confirmed_seeds, confirmed_frag_counts)
+        ]
+        other_entries = []
+        for mask, seed in zip(all_grown[n_conf:], other_seeds):
+            if identity_overlap(mask, reg.band, reg.mask).confirms(prior_cfg) and depth_of(seed) >= cfg.fine_min_depth:
+                confirmed_entries.append((mask, seed, False))
+            else:
+                other_entries.append((mask, seed))
+        if len(confirmed_entries) > 1:
+            regrouped = _merge_groups([m for m, _, _ in confirmed_entries], fragment_gap, image.shape)
+            merged_confirmed = []
+            for merged_mask, group in regrouped:
+                if len(group) == 1:
+                    merged_confirmed.append(confirmed_entries[group[0]])
+                else:
+                    sbox = _bounds([confirmed_entries[i][1].box for i in group])
+                    spixels = _zeros(sbox)
+                    for i in group:
+                        s = confirmed_entries[i][1]
+                        spixels[_slice(s.box, sbox[:2])] |= s.pixels
+                    merged_confirmed.append((merged_mask, Mask(sbox, spixels), True))
+            confirmed_entries = merged_confirmed
+
+        all_grown_masks = [m for m, _, _ in confirmed_entries] + [m for m, _ in other_entries]
+        kept_pale = []
+        for mask, ov_p in pale_items:
+            suppress = False
+            for other in all_grown_masks:
+                if _overlap(mask, other):
+                    ov_o = identity_overlap(other, reg.band, reg.mask)
+                    if not (ov_p.confirms(prior_cfg) and (ov_p.prior, ov_p.candidate) > (ov_o.prior, ov_o.candidate)):
+                        suppress = True
+                        break
+            if not suppress:
+                kept_pale.append(mask)
+        pale = _merge(kept_pale, gap, image.shape)
+
+        result = []
+        other_grown_masks = [m for m, _ in other_entries]
+        for mask, seed, frag_merged in confirmed_entries:
+            depth = depth_of(seed)
+            obs = _measure(mask, seed, scale, cfg.fine_min_span_mm, depth >= prior_cfg.min_depth,
+                           hair, pose, calibration, image=image, cfg=cfg, fine_local=True,
+                           depth=depth, min_depth=prior_cfg.min_depth)
+            if relaxed_out is not None:
+                tags = []
+                if depth < cfg.fine_min_depth:
+                    tags.append('depth')
+                if frag_merged:
+                    tags.append('fragment_merge')
+                if any(_overlap(mask, other) for other in other_grown_masks):
+                    tags.append('dedup')
+                relaxed_out[id(obs.candidate)] = tuple(tags)
+            result.append(obs)
+        for mask, seed in other_entries:
+            if not near_mask(mask):
+                result.append(_measure(mask, seed, scale, cfg.pick_min_span_mm, True, hair, pose, calibration,
+                                       image=image, cfg=cfg))
+                continue
+            depth = depth_of(seed)
+            result.append(_measure(mask, seed, scale, cfg.fine_min_span_mm, depth >= cfg.fine_min_depth,
+                                   hair, pose, calibration, image=image, cfg=cfg, fine_local=True, depth=depth))
+        for mask in pale:
+            fine_local = near_mask(mask)
+            span = cfg.fine_min_span_mm if fine_local else cfg.pick_min_span_mm
+            result.append(_measure(mask, mask, scale, span, False, hair, pose, calibration,
+                                   image=image, cfg=cfg, fine_local=fine_local))
+        return result
 
     dark, pale = [], []
     for mask, colored in candidates:
