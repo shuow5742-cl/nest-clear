@@ -1,4 +1,5 @@
 """小毛粗拍、精拍复认与颜色法放宽补检。"""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import math
 
@@ -61,6 +62,12 @@ class SmallHairMode:
         self.fine_box_half_mm = settings.fine_box_half_mm
         self.foreign = config.foreign_detector
         self.ignored_regions = config.ignore_regions_px
+        self._executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="small-hair-foreign")
+                          if settings.parallel_detect and self.foreign.enabled else None)
+
+    def shutdown(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown()
 
     def coarse(self, frame: HairFrame) -> dict:
         return self._process(frame, fine=False)
@@ -81,9 +88,7 @@ class SmallHairMode:
                     roi = fine_roi_box(xyz, frame.image.shape, frame.pose, frame.calibration, frame.scale())
                     near = (xyz, self.foreign.pick.fine_radius_mm)
                 result['fine_roi'] = {'bbox_px': roi, 'relaxed': False}
-        if frame.location is not None and self.foreign.enabled and (not fine or self.foreign.pick.enabled):
-            self._detect_foreign(frame, result, roi)
-        pixels = detect_legacy(frame) if roi is None else _detect_in_roi(frame, roi)
+        pixels = self._detect_pixels(frame, result, roi, fine=fine)
         candidates, stubs = self._legacy_masks(frame, pixels)
         colors = result.get('foreign', ())
         allowed = self._allowed(frame)
@@ -103,6 +108,23 @@ class SmallHairMode:
             result['foreign'] = tuple(obj for obj in result['foreign'] if obj.kind == 'blue')
         result['observations'] = observations
         return result
+
+    def _detect_pixels(self, frame, result, roi, *, fine):
+        future = None
+        if frame.location is not None and self.foreign.enabled and (not fine or self.foreign.pick.enabled):
+            if self._executor is None:
+                self._detect_foreign(frame, result, roi)
+            else:
+                colors = {}
+                future = self._executor.submit(self._detect_foreign, frame, colors, roi)
+        try:
+            pixels = detect_legacy(frame) if roi is None else _detect_in_roi(frame, roi)
+        finally:
+            # 旧线检测失败时也等待颜色法退出，避免在帧处理结束后继续访问图像。
+            if future is not None:
+                future.result()
+                result.update(colors)
+        return pixels
 
     @staticmethod
     def _legacy_masks(frame, pixels):

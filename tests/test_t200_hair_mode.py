@@ -163,6 +163,8 @@ def test_hair_mode_does_not_change_film_vision(config, scene, monkeypatch):
 
 
 @pytest.mark.parametrize(("section", "update", "error"), [
+    ("small_hair", {"parallel_detect": "true"}, r"vision\.small_hair\.parallel_detect"),
+    ("small_hair", {"parallel_detect": 1}, r"vision\.small_hair\.parallel_detect"),
     ("small_hair", {"fine_box_half_mm": False}, r"vision\.small_hair\.fine_box_half_mm"),
     ("small_hair", {"hair_detector": {"min_area_mm2": "bad"}}, r"vision\.small_hair\.hair_detector\.min_area_mm2"),
     ("big_foreign_detector", {"pick": {"enabled": True}}, r"(?s)pick.*vision\.big_foreign_detector"),
@@ -188,6 +190,7 @@ def test_legacy_configuration_keeps_small_hair_behavior(tmp_path):
     vision = load_config(path).vision
     assert vision.small_hair_settings.hair_detector.min_area_mm2 == 2.4
     assert vision.small_hair_settings.fine_box_half_mm == 3.5
+    assert vision.small_hair_settings.parallel_detect is False
     assert vision.foreign_detector.pick.enabled
     assert vision.big_foreign_detector.enabled
 

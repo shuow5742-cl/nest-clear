@@ -123,9 +123,12 @@ class VisionWorker(AsyncRequestWorker):
         self._film_calibration_token = object()
 
     def on_stop(self) -> None:
-        """关停影子进程池，不等待在途判别。"""
-        if self._shadow is not None:
-            with self._calibration_lock:
+        """关停小毛检测线程池和影子进程池。"""
+        with self._calibration_lock:
+            small = self._modes.get("small")
+            if isinstance(small, SmallHairMode):
+                small.shutdown()
+            if self._shadow is not None:
                 self._shadow.shutdown()
 
     def update_calibration(self, calibration: Calibration) -> None:

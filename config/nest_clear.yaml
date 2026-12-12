@@ -195,6 +195,7 @@ vision:
     min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
   small_hair:  # 小毛候选提取、异物度量和精定位框。
     fine_box_half_mm: 4.0
+    parallel_detect: true  # 并行执行旧线条检测和首轮颜色法检测
     objects:
       classifier_enabled: true  # 粗拍异物分类，精拍沿用吸光门
       classifier_model: models/small_hair_rf_v3.npz
