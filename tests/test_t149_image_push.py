@@ -386,7 +386,7 @@ def _config_path(tmp_path, options):
 def test_config_default_and_explicit(tmp_path):
     assert load_config(_config_path(tmp_path, None)).image_push == ImagePushConfig()
     assert load_config("config/nest_clear.yaml").image_push == replace(
-        ImagePushConfig(), enabled=True, url="http://192.168.10.99:8088/upload")
+        ImagePushConfig(), enabled=True, url="http://192.168.10.111:8088/upload")
     options = {"enabled": True, "url": "http://127.0.0.1:8088/upload", "queue_size": 3,
                "connect_timeout_s": .25, "retry": 1, "max_width": 800, "jpeg_quality": 100}
     config = load_config(_config_path(tmp_path, options)).image_push
