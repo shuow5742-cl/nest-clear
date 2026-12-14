@@ -1,6 +1,7 @@
 """目标账、结局和状态画面的回归测试，不依赖 PLC 网络。"""
 import json
 from dataclasses import replace
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -119,6 +120,7 @@ def test_finish_capture_archives_real_coarse_overlay(tmp_path, monkeypatch, fall
     import cv2
     from nest_clear.config import load_config
     from nest_clear.flow.context import FlowContext, RequestTracker
+    from nest_clear.flow.leaves import CommitReply
     from nest_clear.flow.picking import FinishCapture, WorkRequest
     import nest_clear.flow.picking as picking
     from nest_clear.record.images import ImageArchive
@@ -157,8 +159,15 @@ def test_finish_capture_archives_real_coarse_overlay(tmp_path, monkeypatch, fall
                       raw_path=raw_path, next_index=1)
     finish = FinishCapture(ctx)
     finish._blackboard = board
-    finish.perform()
-    archive.close()
+    commit = CommitReply(events, ctx)
+    commit._blackboard = board
+    try:
+        finish.perform()
+        assert board.read("reply_func") == 1
+        board.data.update(committed_func=1, started=time.monotonic())
+        commit.perform()
+    finally:
+        archive.close()
     path = tmp_path / raw_path.replace("_raw.png", "_ovl.jpg")
     overlay = cv2.imread(str(path))
     assert overlay is not None

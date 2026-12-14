@@ -616,6 +616,7 @@ class FinishCapture(Instant):
             raise ValueError(f"工作拍照处理收到未知阶段：{stage}")
         record_detection(self.ctx, bb, cycle, detection, stage, view, coarse_target)
         terminal = reply.func_code in (9, 10)
+        terminal_coarse = terminal and stage == "coarse"
         conclusion_queued = False
         tray = str(getattr(self.ctx.events, "tray_id", None) or cycle.tray)
         conclusion = f"盘{tray} {'菲林' if film else '挑毛'} {'完成' if reply.func_code == 9 else '需换针'}"
@@ -687,7 +688,6 @@ class FinishCapture(Instant):
                     tray_label = str(info["tray"] or cycle.tray)
                     label = "复检" if review else f"粗拍 第{reply.event['coarse_shots']}拍"
                     title = f"盘{tray_label} {label}"
-                    passed = reply.func_code == 9
 
                     def render_coarse_overlay():
                         return render(image_arr, obs_snap, selected,
@@ -701,39 +701,33 @@ class FinishCapture(Instant):
                                       film_window=film_window, coarse_boxes=coarse_boxes,
                                       exposure_gate=exposure_gate_enabled)
 
-                    def on_rendered(rendered_img):
-                        if terminal:
-                            publish_result(self.ctx, conclusion, tray_label, passed=passed, image=rendered_img)
-                        else:
+                    if terminal_coarse:
+                        # 先提交前序画面，保证结论图最后入队且早于 PLC 结盘应答。
+                        flush_render = getattr(archive, "flush_render", None)
+                        if flush_render is not None:
+                            flush_render()
+                        overlay = render_coarse_overlay()
+                    else:
+                        def on_rendered(rendered_img):
                             self.ctx.publisher.publish("main", rendered_img, title=title, batch_id=tray_label)
 
-                    def on_failed():
-                        if terminal and pushing:
+                        image_name = f"{stage}叠加图 {raw_path}"
+
+                        def submit_coarse_render():
                             try:
-                                publish_result(self.ctx, conclusion, tray_label, passed=passed)
+                                if archive:
+                                    archive.rendered_deferred(
+                                        render_coarse_overlay, scan_idx, task_id, raw_path,
+                                        preview_win, capture_id=capture_id,
+                                        image_name=image_name, fallback_fn=render_coarse_fallback,
+                                        fallback_name="粗拍信息栏", on_rendered=on_rendered if pushing else None,
+                                    )
+                                elif pushing:
+                                    on_rendered(render_coarse_overlay())
                             except Exception as exc:
-                                record_image_error(self.ctx.events, conclusion, exc, task_id)
+                                record_image_error(self.ctx.events, image_name, exc, task_id)
 
-                    image_name = f"{stage}叠加图 {raw_path}"
-
-                    def submit_coarse_render():
-                        try:
-                            if archive:
-                                archive.rendered_deferred(
-                                    render_coarse_overlay, scan_idx, task_id, raw_path,
-                                    preview_win, capture_id=capture_id,
-                                    image_name=image_name, fallback_fn=render_coarse_fallback,
-                                    fallback_name="粗拍信息栏", on_rendered=on_rendered if pushing else None,
-                                    on_failed=on_failed if terminal and pushing else None,
-                                )
-                            elif pushing:
-                                on_rendered(render_coarse_overlay())
-                        except Exception as exc:
-                            record_image_error(self.ctx.events, image_name, exc, task_id)
-                            on_failed()
-
-                    bb.write("coarse_render_submit", submit_coarse_render, self.name)
-                    conclusion_queued = terminal and pushing
+                        bb.write("coarse_render_submit", submit_coarse_render, self.name)
                 else:
                     import cv2
                     import numpy as np
@@ -765,16 +759,16 @@ class FinishCapture(Instant):
                                               bb.read("actual"), self.ctx.calibration, half_mm,
                                               info=info, coarse_uv=coarse_uv, film_window=film_window,
                                               foreign_display=foreign_display, foreign_boxes=foreign_boxes)
-                if pushing and film:
+                if pushing and (film or terminal_coarse):
                     tray = str(info["tray"] or cycle.tray)
-                    label = f"粗拍 第{reply.event['coarse_shots']}拍" if stage == "coarse" else "精拍"
-                    title = f"盘{tray} 菲林 {label}"
                     if terminal:
                         publish_result(self.ctx, conclusion, tray, passed=reply.func_code == 9, image=overlay)
                         conclusion_queued = True
                     else:
+                        label = f"粗拍 第{reply.event['coarse_shots']}拍" if stage == "coarse" else "精拍"
+                        title = f"盘{tray} 菲林 {label}"
                         self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray)
-                if archive and (film or (stage != "coarse" and run_directory is None)):
+                if archive and (film or terminal_coarse or (stage == "fine" and run_directory is None)):
                     archive.rendered(overlay, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),
                                      self.ctx.config.vision.preview_window,
                                      **({"capture_id": bb.read("capture_id")} if run_directory is not None else {}))

@@ -513,10 +513,11 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
     board.data.update(work_action="coarse", detection={"observations": [observation()]},
                       capture_id="review", task_id=4)
     finish.perform()
-    assert [row[0] for row in order] == (["publish", "archive"] if film else [])
+    assert board.read("reply_func") == 9
+    assert [row[0] for row in order] == ["publish", "archive"]
     board.data.update(committed_func=board.read("reply_func"), started=time.monotonic())
     commit.perform()
-    assert [row[0] for row in order] == (["publish", "archive", "reply"] if film else ["reply", "publish", "archive"])
+    assert [row[0] for row in order] == ["publish", "archive", "reply"]
     conclusion = next(row for row in order if row[0] == "publish")
     assert conclusion[4] == ("盘test 菲林 完成" if film else "盘test 挑毛 完成")
     assert np.array_equal(coarse[1], coarse[2]) and np.array_equal(fine[1], fine[2])
