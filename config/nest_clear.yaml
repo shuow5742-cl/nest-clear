@@ -199,6 +199,8 @@ vision:
     min_saturation: 0.15
     min_absorbance_b_minus_r: 0.02
     black_max_gray_ratio: 0.45
+    max_bg_gray_median: 210.0  # 环带背景中位灰上限，滤除高反光边暗影（正例 <=183，反光边 236）
+    min_edge_gradient_per_mm: null  # T227 提出 192（正例粗≥232/精≥209，只为排除 1 个暗纹样本），受对焦/高度影响、精拍余量仅 8%，Claude 定暂不启用
     hair_detector:
       min_area_mm2: 1.2  # 一代物理面积门，T225 换算：面积测量偏差 0.99×，沿用 1.2
       min_width_mm: 0.28  # 一代 0.35 × 新分辨率宽度测量偏差 0.77（T225：骨架测地线长偏长致等效宽偏小）≈0.28；0.28–0.30 在现有数据上结果相同
