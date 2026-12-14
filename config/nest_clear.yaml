@@ -33,7 +33,7 @@ scan:  # 模组坐标系下的扫描范围与步距，单位 mm
 arrival_tolerance_mm: 0.1  # 11-23 用户定：超差只记录 arrival_warning 不报错，公差保持 0.1
 arrival_settle:  # 11-23 用户定：采样间隔、稳定窗口样本数、逐轴极差及最长等待时间
   sample_interval_s: 0.05
-  settle_samples: 4
+  settle_samples: 3  # 12-13 用户定 4→3：109 次到位记录中第 2 读数起极差最大 0.0086 mm（容差 0.02），首读数常处减速末段；每次到位约省 0.1 s
   jitter_tol_mm: 0.02
   settle_timeout_s: 1.0
 pick_depth_z: -7.8  # 历史下针深度参考（mm）。主流程与菲林使用挑取精度标定结果。
