@@ -1,14 +1,99 @@
 """Gen1 hair detection primitives, ported from pluck-hair detect.py."""
 from __future__ import annotations
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 import heapq
 import math
+import os
 from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 from skimage.morphology import skeletonize
 HAIR_TYPE = "hair"
 CRUMB_TYPE = "crumb"
+
+_POOL: ThreadPoolExecutor | None = None
+_KERNEL_CACHE: dict[tuple[str, int], np.ndarray] = {}
+
+
+def _get_pool() -> ThreadPoolExecutor:
+    global _POOL
+    if _POOL is None:
+        workers = min(8, os.cpu_count() or 4)
+        _POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hair-core")
+        atexit.register(_POOL.shutdown, wait=False)
+    return _POOL
+
+
+def _parallel_map_chunks(fn, items: list, *, min_items: int = 16) -> list:
+    """将独立任务按块分派到线程池，按原顺序合并返回。"""
+    n = len(items)
+    if n < min_items:
+        return [fn(item) for item in items]
+    pool = _get_pool()
+    workers = min(pool._max_workers, n)
+    if workers <= 1:
+        return [fn(item) for item in items]
+    step = (n + workers - 1) // workers
+    futures = [pool.submit(lambda chunk: [fn(x) for x in chunk], items[i:i + step])
+               for i in range(0, n, step)]
+    out = []
+    for fut in futures:
+        out.extend(fut.result())
+    return out
+
+
+def _ones_kernel(k: int) -> np.ndarray:
+    key = ("ones", k)
+    ker = _KERNEL_CACHE.get(key)
+    if ker is None:
+        ker = np.ones((k, k), np.uint8)
+        _KERNEL_CACHE[key] = ker
+    return ker
+
+
+def _ellipse_kernel(k: int) -> np.ndarray:
+    key = ("ellipse", k)
+    ker = _KERNEL_CACHE.get(key)
+    if ker is None:
+        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        _KERNEL_CACHE[key] = ker
+    return ker
+
+
+def _percentile_u8(arr: np.ndarray, q: float) -> float:
+    """对 uint8 数组精确计算分位数，结果与 np.percentile 等价。"""
+    n = arr.size
+    if n == 0:
+        raise ValueError("empty array")
+    if n == 1:
+        return float(arr.flat[0])
+    pos = (q / 100.0) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    frac = pos - lo
+    if n < 256:
+        flat = arr.ravel()
+        if lo == hi:
+            return float(np.partition(flat, lo)[lo])
+        p = np.partition(flat, (lo, hi))
+        v_lo = float(p[lo])
+        return v_lo + (float(p[hi]) - v_lo) * frac
+    if not arr.flags.c_contiguous and arr.ndim == 2:
+        hist = cv2.calcHist([arr], [0], None, [256], [0, 256]).ravel().astype(np.int64)
+    else:
+        hist = np.bincount(arr.ravel(), minlength=256)
+    cs = np.cumsum(hist)
+    v_lo = int(np.searchsorted(cs, lo, side="right"))
+    if lo == hi:
+        return float(v_lo)
+    v_hi = int(np.searchsorted(cs, hi, side="right"))
+    return v_lo + (v_hi - v_lo) * frac
+
+
+def _median_u8(arr: np.ndarray) -> float:
+    return _percentile_u8(arr, 50.0)
 
 def clump_paleness(det, gray_full, *, cfg) -> tuple:
     """回 ``(中位灰/局部背景, 外接框内偏暗占比)``; 算不出来回 ``(None, None)``。
@@ -46,16 +131,16 @@ def clump_paleness(det, gray_full, *, cfg) -> tuple:
             inside = inside[::max(1, inside.size // cfg.pale_sample_max)]
         if outside.size > cfg.pale_sample_max:
             outside = outside[::max(1, outside.size // cfg.pale_sample_max)]
-        bg = float(np.median(outside))
+        bg = _median_u8(outside) if outside.dtype == np.uint8 else float(np.median(outside))
         if bg <= 1e-06:
             return (None, None, 'background is too dark')
-        ratio = float(np.median(inside.astype(np.float32))) / bg
+        ratio = (_median_u8(inside) if inside.dtype == np.uint8 else float(np.median(inside.astype(np.float32)))) / bg
         bx1, by1 = (max(0, x - x1), max(0, y - y1))
         bx2, by2 = (min(gray.shape[1], bx1 + bw), min(gray.shape[0], by1 + bh))
         dfrac = None
         if bx2 > bx1 + 2 and by2 > by1 + 2:
-            sub = gray[by1:by2, bx1:bx2].astype(np.float32)
-            dfrac = float((sub < bg - cfg.pale_dark_margin).mean())
+            thresh = bg - cfg.pale_dark_margin
+            dfrac = float((gray[by1:by2, bx1:bx2] < thresh).mean())
         return (ratio, dfrac, None if dfrac is not None else 'bounding box too small for dark fraction')
     except (ValueError, TypeError, OverflowError, FloatingPointError, ArithmeticError, cv2.error):
         return (None, None, 'numeric measurement error')
@@ -108,7 +193,8 @@ class HairClump:
     thick_radius: float = 0.0
     length_px: float = 0.0
 
-def _hair_pick_point(filled: np.ndarray, dist: np.ndarray | None=None, *, cfg) -> tuple[int, int, float, float]:
+def _hair_pick_point(filled: np.ndarray, dist: np.ndarray | None=None, *, cfg,
+                     coords: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[int, int, float, float]:
     """A grasp point ON the blob: the THICKEST pixel of the MID-LENGTH slice.
 
     The contour centroid lands in the concave bay of a C-curved hair (off the hair),
@@ -123,7 +209,7 @@ def _hair_pick_point(filled: np.ndarray, dist: np.ndarray | None=None, *, cfg) -
     """
     if dist is None:
         dist = cv2.distanceTransform(filled, cv2.DIST_L2, 5)
-    ys, xs = np.where(filled > 0)
+    ys, xs = np.nonzero(filled) if coords is None else coords
     pts = np.column_stack([xs, ys]).astype(np.float32)
     mean = pts.mean(axis=0)
     cen = pts - mean
@@ -132,7 +218,7 @@ def _hair_pick_point(filled: np.ndarray, dist: np.ndarray | None=None, *, cfg) -
     axis = vt[0]
     proj = cen @ axis
     span = float(proj.max() - proj.min()) or 1.0
-    band = np.abs(proj - np.median(proj)) <= cfg.hair_mid_band * span
+    band = np.abs(proj - float(np.median(proj))) <= cfg.hair_mid_band * span
     if not band.any():
         band = np.ones(len(proj), dtype=bool)
     cand = pts[band].astype(int)
@@ -161,36 +247,55 @@ def _line_hairs(gray: np.ndarray, covered: np.ndarray, dark: np.ndarray | None=N
     if dark is None:
         dark = cv2.subtract(cv2.GaussianBlur(gray, (0, 0), cfg.line_blur_sigma), gray)
     bg_cap = bg_ceiling if bg_ceiling is not None else cfg.line_dark_max
-    mask = ((dark >= cfg.line_contrast) & (gray < bg_cap)).astype(np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.line_close_k, cfg.line_close_k)))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.line_open_k, cfg.line_open_k)))
+    mask = cv2.compare(dark, cfg.line_contrast, cv2.CMP_GE)
+    cv2.bitwise_and(mask, cv2.compare(gray, bg_cap, cv2.CMP_LT), mask)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _ellipse_kernel(cfg.line_close_k))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _ellipse_kernel(cfg.line_open_k))
     n, lab, stats, _c = cv2.connectedComponentsWithStatsWithAlgorithm(mask, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
-    out: list[HairClump] = []
-    for i in range(1, n):
+    if n <= 1:
+        return []
+    valid_ids = [int(i) for i in (np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= cfg.line_min_area) + 1)]
+    if not valid_ids:
+        return []
+    dark_is_u8 = dark.dtype == np.uint8
+
+    def process(i: int) -> HairClump | None:
         area = int(stats[i, cv2.CC_STAT_AREA])
-        if area < cfg.line_min_area:
-            continue
-        x, y, w, h = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]), int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]))
+        x = int(stats[i, cv2.CC_STAT_LEFT])
+        y = int(stats[i, cv2.CC_STAT_TOP])
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h = int(stats[i, cv2.CC_STAT_HEIGHT])
         comp = lab[y:y + h, x:x + w] == i
-        if float(covered[y:y + h, x:x + w][comp].mean()) >= 0.5:
-            continue
-        if float(np.percentile(dark[y:y + h, x:x + w][comp], 90)) < cfg.comp_p90_min:
-            continue
-        skel_len = int(skeletonize(comp).sum())
+        # 先用 p90 快速淘汰约七成低对比噪点，再检查 covered，避免无效布尔掩膜开销。
+        dvals = dark[y:y + h, x:x + w][comp]
+        if dark_is_u8:
+            if int(dvals.max()) < cfg.comp_p90_min or _percentile_u8(dvals, 90) < cfg.comp_p90_min:
+                return None
+        elif float(np.percentile(dvals, 90)) < cfg.comp_p90_min:
+            return None
+        cov_sub = covered[y:y + h, x:x + w]
+        if cov_sub.any() and np.count_nonzero(cov_sub & comp) * 2 >= area:
+            return None
+        skel_len = int(np.count_nonzero(skeletonize(comp)))
         if skel_len < cfg.line_skel_min:
-            continue
+            return None
         if area / skel_len > cfg.line_width_max:
-            continue
+            return None
         sub = comp.astype(np.uint8) * 255
         dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
-        thick_radius = float(np.median(dist[sub > 0]))
-        lpx, lpy, _thick, angle = _hair_pick_point(sub, dist, cfg=cfg)
+        coords = np.nonzero(comp)
+        thick_radius = float(np.median(dist[coords]))
+        lpx, lpy, _thick, angle = _hair_pick_point(sub, dist, cfg=cfg, coords=coords)
         px, py = (float(lpx + x), float(lpy + y))
         cnts, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         poly = max(cnts, key=cv2.contourArea) if cnts else None
         polygon_xy = [(int(p[0][0]) + x, int(p[0][1]) + y) for p in poly] if poly is not None else []
-        out.append(HairClump(pick_point_xy=(px, py), bbox=_BBox(float(x), float(y), float(x + w), float(y + h)), polygon_xy=polygon_xy, confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=area, pick_angle_deg=angle, pick_method='cv-line', object_type=HAIR_TYPE, eligible_for_pick=True, reject_reason=None, thick_radius=thick_radius))
-    return out
+        return HairClump(pick_point_xy=(px, py), bbox=_BBox(float(x), float(y), float(x + w), float(y + h)),
+                         polygon_xy=polygon_xy, confidence=float(min(1.0, area / cfg.hair_area_norm)),
+                         mask_area=area, pick_angle_deg=angle, pick_method='cv-line',
+                         object_type=HAIR_TYPE, eligible_for_pick=True, reject_reason=None, thick_radius=thick_radius)
+
+    return [c for i in valid_ids if (c := process(i)) is not None]
 
 def _fiber_density_clumps(gray: np.ndarray, dark: np.ndarray, covered: np.ndarray, bg_ceiling: int | None=None, *, cfg) -> list[HairClump]:
     """Fiber-density pathway -> HairClump list for the radiating FEATHER SPRAY the dark-core and
@@ -218,43 +323,95 @@ def _fiber_density_clumps(gray: np.ndarray, dark: np.ndarray, covered: np.ndarra
     ds = cfg.fiber_ds
     hs, ws = (h // ds, w // ds)
     fine_cap = bg_ceiling if bg_ceiling is not None else cfg.fiber_fine_gray_max
-    fine = ((dark >= cfg.fiber_fine_dark) & (gray < fine_cap)).astype(np.float32)
-    fine_h = cv2.resize(fine, (ws, hs), interpolation=cv2.INTER_AREA)
-    dens = cv2.boxFilter(fine_h, -1, (cfg.fiber_dens_win_ds, cfg.fiber_dens_win_ds))
-    mask = (dens > cfg.fiber_dens_th).astype(np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.fiber_open_k, cfg.fiber_open_k)))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cfg.fiber_close_k_ds, cfg.fiber_close_k_ds)))
+    fine_bool = (dark >= cfg.fiber_fine_dark) & (gray < fine_cap)
+    k = cfg.fiber_dens_win_ds
+    area_k = k * k
+    same_res = (ds == 1 and hs == h and ws == w)
+    fine_u8 = fine_bool.astype(np.uint8)
+    dens = None
+    fine_sum = None
+    if same_res and area_k < 65535:
+        # 优先用 uint16 整数盒滤波避免整图 float32；仅当离散均值贴近阈值边界时回退 float32。
+        fine_sum = cv2.boxFilter(fine_u8, cv2.CV_16U, (k, k), normalize=False)
+        target = cfg.fiber_dens_th * area_k
+        nearest_int = int(round(target))
+        if abs(nearest_int / area_k - cfg.fiber_dens_th) > 1e-5:
+            min_pass = int(math.floor(target)) + 1
+            mask = cv2.compare(fine_sum, min_pass, cv2.CMP_GE)
+        else:
+            dens = cv2.boxFilter(fine_u8.astype(np.float32), -1, (k, k))
+            mask = (dens > cfg.fiber_dens_th).astype(np.uint8)
+    else:
+        fine = fine_u8.astype(np.float32)
+        fine_h = fine if same_res else cv2.resize(fine, (ws, hs), interpolation=cv2.INTER_AREA)
+        dens = cv2.boxFilter(fine_h, -1, (k, k))
+        mask = (dens > cfg.fiber_dens_th).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _ellipse_kernel(cfg.fiber_open_k))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _ellipse_kernel(cfg.fiber_close_k_ds))
     n, lab, stats, _c = cv2.connectedComponentsWithStatsWithAlgorithm(mask, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
-    out: list[HairClump] = []
-    for i in range(1, n):
-        if int(stats[i, cv2.CC_STAT_AREA]) * ds * ds < cfg.fiber_min_area:
-            continue
-        x, y, ww, hh = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]), int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]))
+    if n <= 1:
+        return []
+    valid_ids = [int(i) for i in (np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] * ds * ds >= cfg.fiber_min_area) + 1)]
+    if not valid_ids:
+        return []
+    dark_is_u8 = dark.dtype == np.uint8
+
+    def process(i: int) -> HairClump | None:
+        x = int(stats[i, cv2.CC_STAT_LEFT])
+        y = int(stats[i, cv2.CC_STAT_TOP])
+        ww = int(stats[i, cv2.CC_STAT_WIDTH])
+        hh = int(stats[i, cv2.CC_STAT_HEIGHT])
         comp = lab[y:y + hh, x:x + ww] == i
-        if float(dens[y:y + hh, x:x + ww][comp].mean()) < cfg.fiber_mean_dens_min:
-            continue
-        fx, fy, fww, fhh = (x * ds, y * ds, ww * ds, hh * ds)
-        sub = cv2.resize(comp.astype(np.uint8) * 255, (fww, fhh), interpolation=cv2.INTER_NEAREST)
-        m = sub > 0
-        if not m.any():
-            continue
-        if float(covered[fy:fy + fhh, fx:fx + fww][m].mean()) >= 0.5:
-            continue
-        fsub = (fine[fy:fy + fhh, fx:fx + fww] > 0) & m
+        if dens is not None:
+            if float(dens[y:y + hh, x:x + ww][comp].mean()) < cfg.fiber_mean_dens_min:
+                return None
+        else:
+            mean_d = float(fine_sum[y:y + hh, x:x + ww][comp].mean()) / area_k
+            if abs(mean_d - cfg.fiber_mean_dens_min) <= 1e-5:
+                pad = k // 2
+                py0, px0 = max(0, y - pad), max(0, x - pad)
+                py1, px1 = min(h, y + hh + pad), min(w, x + ww + pad)
+                local_d = cv2.boxFilter(fine_u8[py0:py1, px0:px1].astype(np.float32), -1, (k, k))
+                mean_d = float(local_d[y - py0:y - py0 + hh, x - px0:x - px0 + ww][comp].mean())
+            if mean_d < cfg.fiber_mean_dens_min:
+                return None
+        if ds == 1:
+            fx, fy, fww, fhh = x, y, ww, hh
+            m = comp
+            sub = comp.astype(np.uint8) * 255
+        else:
+            fx, fy, fww, fhh = (x * ds, y * ds, ww * ds, hh * ds)
+            sub = cv2.resize(comp.astype(np.uint8) * 255, (fww, fhh), interpolation=cv2.INTER_NEAREST)
+            m = sub > 0
+            if not m.any():
+                return None
+        area = int(np.count_nonzero(m))
+        cov_sub = covered[fy:fy + fhh, fx:fx + fww]
+        if cov_sub.any() and np.count_nonzero(cov_sub & m) * 2 >= area:
+            return None
+        fsub = (fine_u8[fy:fy + fhh, fx:fx + fww] > 0) & m
         if not fsub.any():
-            continue
-        if float(np.percentile(dark[fy:fy + fhh, fx:fx + fww][fsub], 90)) < cfg.comp_p90_min:
-            continue
-        area = int(m.sum())
+            return None
+        dvals = dark[fy:fy + fhh, fx:fx + fww][fsub]
+        if dark_is_u8:
+            if int(dvals.max()) < cfg.comp_p90_min or _percentile_u8(dvals, 90) < cfg.comp_p90_min:
+                return None
+        elif float(np.percentile(dvals, 90)) < cfg.comp_p90_min:
+            return None
         dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
-        thick_radius = float(np.median(dist[sub > 0]))
-        lpx, lpy, _thick, angle = _hair_pick_point(sub, dist, cfg=cfg)
+        coords = np.nonzero(m)
+        thick_radius = float(np.median(dist[coords]))
+        lpx, lpy, _thick, angle = _hair_pick_point(sub, dist, cfg=cfg, coords=coords)
         px, py = (float(lpx + fx), float(lpy + fy))
         cnts, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         poly = max(cnts, key=cv2.contourArea) if cnts else None
         polygon_xy = [(int(p[0][0]) + fx, int(p[0][1]) + fy) for p in poly] if poly is not None else []
-        out.append(HairClump(pick_point_xy=(px, py), bbox=_BBox(float(fx), float(fy), float(fx + fww), float(fy + fhh)), polygon_xy=polygon_xy, confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=area, pick_angle_deg=angle, pick_method='cv-fiber', eligible_for_pick=True, reject_reason=None, thick_radius=thick_radius))
-    return out
+        return HairClump(pick_point_xy=(px, py), bbox=_BBox(float(fx), float(fy), float(fx + fww), float(fy + fhh)),
+                         polygon_xy=polygon_xy, confidence=float(min(1.0, area / cfg.hair_area_norm)),
+                         mask_area=area, pick_angle_deg=angle, pick_method='cv-fiber',
+                         object_type=HAIR_TYPE, eligible_for_pick=True, reject_reason=None, thick_radius=thick_radius)
+
+    return [c for i in valid_ids if (c := process(i)) is not None]
 
 def _rebuild_merged_clumps(local: np.ndarray, members: list[HairClump], ox: int, oy: int, *, cfg) -> list[HairClump]:
     """Rebuild clumps from a fused LOCAL-crop mask of >=2 members (``ox,oy`` = crop origin in
@@ -365,24 +522,82 @@ def _merge_nearby_clumps(clumps: list[HairClump], shape: tuple[int, int], gap: i
         return clumps
     h, w = shape
     s = cfg.merge_group_scale
-    fill = np.zeros((h, w), np.uint8)
-    for _c, poly in polyd:
-        cv2.fillPoly(fill, [poly], 255)
-    small = (cv2.resize(fill, (w // s, h // s), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8)
-    hs, ws = small.shape
     r = max(1, gap // (2 * s))
-    grown = cv2.dilate(small, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2))
-    _n, comp = cv2.connectedComponentsWithAlgorithm(grown, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
     buckets: dict[int, list[HairClump]] = {}
-    for i, (c, poly) in enumerate(polyd):
-        cid = 0
-        sx, sy = (int(c.pick_point_xy[0]) // s, int(c.pick_point_xy[1]) // s)
-        for px, py in [(sx, sy), *((int(p[0]) // s, int(p[1]) // s) for p in poly)]:
-            if 0 <= py < hs and 0 <= px < ws and comp[py, px]:
-                cid = int(comp[py, px])
-                break
-        buckets.setdefault(cid if cid else -(i + 1), []).append(c)
-    out: list[HairClump] = []
+    if s == 1:
+        # 先按多边形外接框距离粗筛，互相不靠近的连通域直接原样透传，仅在局部裁片上做膨胀和 CCL。
+        pboxes = np.array([
+            (int(poly[:, 0].min()), int(poly[:, 1].min()), int(poly[:, 0].max()) + 1, int(poly[:, 1].max()) + 1)
+            for _c, poly in polyd
+        ], dtype=np.int32)
+        reach = 2 * r + 2
+        uf = _UnionFind(len(polyd))
+        for i in range(len(polyd) - 1):
+            tail = pboxes[i + 1:]
+            gap_xy = np.maximum(tail[:, :2] - pboxes[i, 2:], pboxes[i, :2] - tail[:, 2:])
+            for j in np.flatnonzero(np.all(gap_xy <= reach, axis=1)):
+                uf.union(i, i + 1 + int(j))
+        uf_groups: dict[int, list[int]] = {}
+        for i in range(len(polyd)):
+            uf_groups.setdefault(uf.find(i), []).append(i)
+        ordered_buckets: list[tuple[int, list[HairClump]]] = []
+        pad_c = r + 2
+        ker = _ellipse_kernel(2 * r + 1)
+        for idxs in uf_groups.values():
+            if len(idxs) == 1:
+                i0 = idxs[0]
+                ordered_buckets.append((i0, [polyd[i0][0]]))
+                continue
+            gx1 = max(0, int(pboxes[idxs, 0].min()) - pad_c)
+            gy1 = max(0, int(pboxes[idxs, 1].min()) - pad_c)
+            gx2 = min(w, int(pboxes[idxs, 2].max()) + pad_c)
+            gy2 = min(h, int(pboxes[idxs, 3].max()) + pad_c)
+            local_s = np.zeros((gy2 - gy1, gx2 - gx1), np.uint8)
+            for idx in idxs:
+                cv2.fillPoly(local_s, [polyd[idx][1] - (gx1, gy1)], 1)
+            grown = cv2.dilate(local_s, ker)
+            _n, comp = cv2.connectedComponentsWithAlgorithm(grown, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
+            l_h, l_w = comp.shape
+            local_buckets: dict[int, tuple[int, list[HairClump]]] = {}
+            for idx in idxs:
+                c, poly = polyd[idx]
+                cid = 0
+                sx, sy = int(c.pick_point_xy[0]) - gx1, int(c.pick_point_xy[1]) - gy1
+                if 0 <= sy < l_h and 0 <= sx < l_w and comp[sy, sx]:
+                    cid = int(comp[sy, sx])
+                else:
+                    for p in poly:
+                        px, py = int(p[0]) - gx1, int(p[1]) - gy1
+                        if 0 <= py < l_h and 0 <= px < l_w and comp[py, px]:
+                            cid = int(comp[py, px])
+                            break
+                key_b = cid if cid else -(idx + 1)
+                entry = local_buckets.get(key_b)
+                if entry is None:
+                    local_buckets[key_b] = (idx, [c])
+                else:
+                    entry[1].append(c)
+            ordered_buckets.extend(local_buckets.values())
+        ordered_buckets.sort(key=lambda item: item[0])
+        buckets = {idx: members for idx, members in ordered_buckets}
+        out: list[HairClump] = []
+    else:
+        fill = np.zeros((h, w), np.uint8)
+        for _c, poly in polyd:
+            cv2.fillPoly(fill, [poly], 255)
+        small = (cv2.resize(fill, (w // s, h // s), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8)
+        hs, ws = small.shape
+        grown = cv2.dilate(small, _ellipse_kernel(2 * r + 1))
+        _n, comp = cv2.connectedComponentsWithAlgorithm(grown, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
+        out = [c for c in clumps if not c.polygon_xy]
+        for i, (c, poly) in enumerate(polyd):
+            cid = 0
+            sx, sy = (int(c.pick_point_xy[0]) // s, int(c.pick_point_xy[1]) // s)
+            for px, py in [(sx, sy), *((int(p[0]) // s, int(p[1]) // s) for p in poly)]:
+                if 0 <= py < hs and 0 <= px < ws and comp[py, px]:
+                    cid = int(comp[py, px])
+                    break
+            buckets.setdefault(cid if cid else -(i + 1), []).append(c)
     for members in buckets.values():
         if len(members) == 1:
             out.append(members[0])
@@ -469,11 +684,15 @@ def _bridge_eval(p: np.ndarray, q: np.ndarray, g: np.ndarray, bg_cap: float, *, 
         X = np.clip(xs + off * d[0], 0, w - 1).astype(int)
         Y = np.clip(ys + off * d[1], 0, h - 1).astype(int)
         return g[Y, X]
+
     line = samp(0.0)
     over_cap = float(line.max()) > bg_cap
+    if over_cap:
+        return (0.0, True)
     flank = np.concatenate([samp(o) for W in cfg.bridge_flank_w for o in (W, -W)])
-    margin = float(np.median(flank)) - float(np.median(line))
-    return (margin, over_cap)
+    med_fn = _median_u8 if g.dtype == np.uint8 else lambda a: float(np.median(a))
+    margin = med_fn(flank) - med_fn(line)
+    return (margin, False)
 
 class _UnionFind:
 
@@ -510,32 +729,26 @@ def _bridge_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[
     passthrough = [c for c in clumps if not (c.polygon_xy and c.mask_area >= cfg.bridge_node_min_area)]
     if len(nodes) < 2:
         return clumps
-    bg_cap = (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60) + cfg.bridge_line_max_over_bg
+    bg_cap = (_percentile_u8(gray[::4, ::4], 60) if (bg60 is None and gray.dtype == np.uint8)
+              else (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60)) + cfg.bridge_line_max_over_bg
     @cache
     def geometry(i):
         node = nodes[i]
         return (_densify_poly(np.asarray(node.polygon_xy, np.float32), cfg=cfg),
                 _clump_axis_deg(node, cfg=cfg))
 
-    if bg60 is None:
-        for i in range(len(nodes)):
-            geometry(i)
     uf = _UnionFind(len(nodes))
     edges: list[tuple[int, int, np.ndarray, np.ndarray]] = []
-    if bg60 is not None:
-        bboxes = np.array([(c.bbox.x1, c.bbox.y1, c.bbox.x2, c.bbox.y2) for c in nodes])
+    bboxes = np.array([(c.bbox.x1, c.bbox.y1, c.bbox.x2, c.bbox.y2) for c in nodes])
     for i in range(len(nodes)):
-        if bg60 is None:
-            neighbors = range(i + 1, len(nodes))
-        else:
-            tail = bboxes[i + 1:]
-            gap = np.maximum(tail[:, :2] - bboxes[i, 2:], bboxes[i, :2] - tail[:, 2:])
-            neighbors = np.flatnonzero(np.all(gap <= cfg.bridge_max_hop, axis=1)) + i + 1
+        tail = bboxes[i + 1:]
+        if not len(tail):
+            break
+        gap = np.maximum(tail[:, :2] - bboxes[i, 2:], bboxes[i, :2] - tail[:, 2:])
+        neighbors = np.flatnonzero(np.all(gap <= cfg.bridge_max_hop, axis=1)) + i + 1
         for j in neighbors:
-            if _bbox_gap(nodes[i].bbox, nodes[j].bbox, cfg=cfg) > cfg.bridge_max_hop:
-                continue
             ai, axis_i = geometry(i)
-            aj, axis_j = geometry(j)
+            aj, axis_j = geometry(int(j))
             d2 = ((ai[:, None, :] - aj[None, :, :]) ** 2).sum(-1)
             fi, fj = np.unravel_index(int(np.argmin(d2)), d2.shape)
             p, q = (ai[fi], aj[fj])
@@ -552,14 +765,14 @@ def _bridge_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[
                 continue
             link = margin >= cfg.bridge_margin
             if not link:
-                both_dark = nodes[i].pick_method == 'cv-dark' and nodes[j].pick_method == 'cv-dark'
+                both_dark = nodes[i].pick_method == 'cv-dark' and nodes[int(j)].pick_method == 'cv-dark'
                 tight = collinear_gap is not None and collinear_gap <= cfg.bridge_chain_collinear_deg
                 short = float(np.hypot(*p - q)) <= cfg.bridge_chain_hop
                 link = both_dark and tight and short
             if not link:
                 continue
-            uf.union(i, j)
-            edges.append((i, j, p, q))
+            uf.union(i, int(j))
+            edges.append((i, int(j), p, q))
     if not edges:
         return clumps
     groups: dict[int, list[int]] = {}
@@ -601,36 +814,48 @@ def _linefit_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple
         return clumps
     P = np.array([[c[0], c[1]] for c in cand], float)
     labs = np.array([c[2] for c in cand])
-    bg_cap = (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60) + cfg.bridge_line_max_over_bg
+    bg_cap = (_percentile_u8(gray[::4, ::4], 60) if (bg60 is None and gray.dtype == np.uint8)
+              else (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60)) + cfg.bridge_line_max_over_bg
     used = np.zeros(len(cand), bool)
     accepted: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
+    search_radius = cfg.line_seed_max + 1.0 + cfg.line_band + 1e-6
     for _line in range(cfg.line_max_lines):
         avail = np.where(~used)[0]
         if len(avail) < cfg.line_n_min:
             break
         Pa = P[avail]
-        best_cnt, best_mask = (0, None)
+        best_cnt, best_pair = (0, None)
         for ii in range(len(avail)):
-            if bg60 is None:
-                neighbors = range(ii + 1, len(avail))
-            else:
-                delta = np.abs(Pa[ii + 1:] - Pa[ii])
-                neighbors = np.flatnonzero(np.all(delta <= cfg.line_seed_max, axis=1)) + ii + 1
+            delta = np.abs(Pa[ii + 1:] - Pa[ii])
+            neighbors = np.flatnonzero(np.all(delta <= cfg.line_seed_max, axis=1)) + ii + 1
+            if not len(neighbors):
+                continue
+            local_mask = np.all(np.abs(Pa - Pa[ii]) <= search_radius, axis=1)
+            Pa_loc = Pa[local_mask]
+            if len(Pa_loc) <= best_cnt:
+                continue
+            rel_loc = Pa_loc - Pa[ii]
             for jj in neighbors:
-                seg = Pa[jj] - Pa[ii]
+                seg = Pa[int(jj)] - Pa[ii]
                 L = float(np.hypot(seg[0], seg[1]))
                 if L < 1.0 or L > cfg.line_seed_max:
                     continue
                 d = seg / L
-                rel = Pa - Pa[ii]
-                proj = rel @ d
-                perp = np.abs(rel[:, 0] * -d[1] + rel[:, 1] * d[0])
-                m = (perp <= cfg.line_band) & (proj >= -1.0) & (proj <= L + 1.0)
-                cnt = int(m.sum())
+                proj = rel_loc @ d
+                perp = np.abs(rel_loc[:, 0] * -d[1] + rel_loc[:, 1] * d[0])
+                cnt = int(np.count_nonzero((perp <= cfg.line_band) & (proj >= -1.0) & (proj <= L + 1.0)))
                 if cnt > best_cnt:
-                    best_cnt, best_mask = (cnt, m)
-        if best_cnt < cfg.line_n_min:
+                    best_cnt, best_pair = (cnt, (ii, int(jj)))
+        if best_cnt < cfg.line_n_min or best_pair is None:
             break
+        ii, jj = best_pair
+        seg = Pa[jj] - Pa[ii]
+        L = float(np.hypot(seg[0], seg[1]))
+        d = seg / L
+        rel_full = Pa - Pa[ii]
+        proj_full = rel_full @ d
+        perp_full = np.abs(rel_full[:, 0] * -d[1] + rel_full[:, 1] * d[0])
+        best_mask = (perp_full <= cfg.line_band) & (proj_full >= -1.0) & (proj_full <= L + 1.0)
         inl = avail[best_mask]
         cen = P[inl].mean(0)
         _u, _s, vt = np.linalg.svd(P[inl] - cen, full_matrices=False)
@@ -698,20 +923,24 @@ def _suppress_contained(clumps: list[HairClump], overlap: float=None, *, cfg) ->
     if overlap is None:
         overlap = cfg.contain_overlap
     "Drop any clump with >= ``overlap`` of its bbox AREA inside a strictly-LARGER clump's bbox\n    (containment-NMS). Such a box is redundant: picking goes biggest-first, so a box (mostly) wrapped\n    inside a bigger one is never this round's target; if it's a genuinely separate object it reappears\n    once the big one is picked and the next recognize frame is taken — so this DEFERS, never\n    permanently loses. Strict area inequality means equal-area clumps don't mutually suppress."
+    n = len(clumps)
+    if n < 2:
+        return clumps
+    x1 = np.array([c.bbox.x1 for c in clumps], dtype=np.float64)
+    y1 = np.array([c.bbox.y1 for c in clumps], dtype=np.float64)
+    x2 = np.array([c.bbox.x2 for c in clumps], dtype=np.float64)
+    y2 = np.array([c.bbox.y2 for c in clumps], dtype=np.float64)
+    areas = np.array([c.mask_area for c in clumps], dtype=np.float64)
+    barea = np.maximum(1.0, (x2 - x1) * (y2 - y1))
     keep: list[HairClump] = []
-    for b in clumps:
-        barea = max(1.0, (b.bbox.x2 - b.bbox.x1) * (b.bbox.y2 - b.bbox.y1))
-        swallowed = False
-        for a in clumps:
-            if a is b or a.mask_area <= b.mask_area:
+    for i in range(n):
+        larger = areas > areas[i]
+        if larger.any():
+            ix = np.maximum(0.0, np.minimum(x2[i], x2[larger]) - np.maximum(x1[i], x1[larger]))
+            iy = np.maximum(0.0, np.minimum(y2[i], y2[larger]) - np.maximum(y1[i], y1[larger]))
+            if np.any(ix * iy >= overlap * barea[i]):
                 continue
-            ix = max(0.0, min(b.bbox.x2, a.bbox.x2) - max(b.bbox.x1, a.bbox.x1))
-            iy = max(0.0, min(b.bbox.y2, a.bbox.y2) - max(b.bbox.y1, a.bbox.y1))
-            if ix * iy >= overlap * barea:
-                swallowed = True
-                break
-        if not swallowed:
-            keep.append(b)
+        keep.append(clumps[i])
     return keep
 
 def _skeleton_geodesic_px(poly_xy: list, *, cfg) -> float:
@@ -803,43 +1032,107 @@ def _trace_ridge(gray: np.ndarray, start: np.ndarray, direction: np.ndarray, bg_
     the ridge fades (``_TRACE_MAX_MISS`` weak steps), bends past ``_TRACE_BEND_MAX``, or hits the step
     cap. Selective by construction: gel texture with no continuing bright-flanked ridge is not followed."""
     h, w = gray.shape
-    pos = np.asarray(start, float)
-    d = np.asarray(direction, float)
-    d /= np.linalg.norm(d) + 1e-09
+    pos_x, pos_y = float(start[0]), float(start[1])
+    d0, d1 = float(direction[0]), float(direction[1])
+    norm0 = math.hypot(d0, d1) + 1e-09
+    dx, dy = d0 / norm0, d1 / norm0
     pts: list[tuple[float, float]] = []
     misses = 0
-    ts = np.arange(-cfg.trace_half_win, cfg.trace_half_win + 1, dtype=float)
-    fs = np.array([s for s in cfg.trace_flank] + [-s for s in cfg.trace_flank], dtype=float)
+    hw = int(cfg.trace_half_win)
+    ts = [float(t) for t in range(-hw, hw + 1)]
+    flank = [float(s) for s in cfg.trace_flank]
+    n_flank = len(flank)
+    fs_pos = flank
+    fs_neg = [-s for s in flank]
+    w_lim, h_lim = w - 1, h - 1
+    fast_flank = (n_flank == 2)
+    trace_step = float(cfg.trace_step)
+    trace_margin = float(cfg.trace_margin)
+    trace_flank_min = float(cfg.trace_flank_min)
+    trace_ridge_max = float(cfg.trace_ridge_max)
+    trace_bend_max = float(cfg.trace_bend_max)
+    trace_adapt = float(cfg.trace_adapt)
+    trace_max_miss = int(cfg.trace_max_miss)
 
-    def sample(cx: np.ndarray, cy: np.ndarray) -> np.ndarray:
-        xs = np.clip(np.rint(cx), 0, w - 1).astype(np.intp)
-        ys = np.clip(np.rint(cy), 0, h - 1).astype(np.intp)
-        return gray[ys, xs]
     for _ in range(cfg.trace_max_steps):
-        center = pos + cfg.trace_step * d
-        perp = np.array([-d[1], d[0]])
-        vals = sample(center[0] + ts * perp[0], center[1] + ts * perp[1])
-        bi = int(np.argmin(vals))
-        best_v = int(vals[bi])
-        ridge = center + ts[bi] * perp
-        fv = sample(ridge[0] + fs * perp[0], ridge[1] + fs * perp[1])
-        fl = float(np.median(fv[:len(cfg.trace_flank)]))
-        fr = float(np.median(fv[len(cfg.trace_flank):]))
-        margin = float(min(fl, fr)) - best_v
-        step_vec = ridge - pos
-        nn = float(np.linalg.norm(step_vec))
-        bend = 999.0 if nn <= 1e-06 else float(np.degrees(np.arccos(np.clip(np.dot(step_vec / nn, d), -1.0, 1.0))))
-        ok = margin >= cfg.trace_margin and min(fl, fr) >= cfg.trace_flank_min and (best_v <= cfg.trace_ridge_max) and (best_v < bg_cap) and (bend <= cfg.trace_bend_max)
+        center_x = pos_x + trace_step * dx
+        center_y = pos_y + trace_step * dy
+        perp_x, perp_y = -dy, dx
+        best_v = 10**9
+        best_t = ts[0]
+        for t in ts:
+            ix = round(center_x + t * perp_x)
+            iy = round(center_y + t * perp_y)
+            if ix < 0:
+                ix = 0
+            elif ix > w_lim:
+                ix = w_lim
+            if iy < 0:
+                iy = 0
+            elif iy > h_lim:
+                iy = h_lim
+            v = int(gray[iy, ix])
+            if v < best_v:
+                best_v = v
+                best_t = t
+        ridge_x = center_x + best_t * perp_x
+        ridge_y = center_y + best_t * perp_y
+
+        def _sample_list(offs):
+            out_v = []
+            for s in offs:
+                ix = round(ridge_x + s * perp_x)
+                iy = round(ridge_y + s * perp_y)
+                if ix < 0:
+                    ix = 0
+                elif ix > w_lim:
+                    ix = w_lim
+                if iy < 0:
+                    iy = 0
+                elif iy > h_lim:
+                    iy = h_lim
+                out_v.append(int(gray[iy, ix]))
+            return out_v
+
+        if fast_flank:
+            vl = _sample_list(fs_pos)
+            vr = _sample_list(fs_neg)
+            fl = (vl[0] + vl[1]) * 0.5
+            fr = (vr[0] + vr[1]) * 0.5
+        else:
+            vl = sorted(_sample_list(fs_pos))
+            vr = sorted(_sample_list(fs_neg))
+            mid = n_flank // 2
+            fl = float(vl[mid]) if n_flank & 1 else (vl[mid - 1] + vl[mid]) * 0.5
+            fr = float(vr[mid]) if n_flank & 1 else (vr[mid - 1] + vr[mid]) * 0.5
+        fmin = fl if fl < fr else fr
+        margin = fmin - best_v
+        dx_step = ridge_x - pos_x
+        dy_step = ridge_y - pos_y
+        nn = math.hypot(dx_step, dy_step)
+        if nn <= 1e-06:
+            bend = 999.0
+        else:
+            dot = (dx_step * dx + dy_step * dy) / nn
+            if dot > 1.0:
+                dot = 1.0
+            elif dot < -1.0:
+                dot = -1.0
+            bend = math.degrees(math.acos(dot))
+        ok = (margin >= trace_margin and fmin >= trace_flank_min and
+              best_v <= trace_ridge_max and best_v < bg_cap and bend <= trace_bend_max)
         if ok:
-            pts.append((float(ridge[0]), float(ridge[1])))
-            d = (1.0 - cfg.trace_adapt) * d + cfg.trace_adapt * (step_vec / nn)
-            d /= np.linalg.norm(d) + 1e-09
-            pos = ridge
+            pts.append((float(ridge_x), float(ridge_y)))
+            nx = (1.0 - trace_adapt) * dx + trace_adapt * (dx_step / nn)
+            ny = (1.0 - trace_adapt) * dy + trace_adapt * (dy_step / nn)
+            norm = math.hypot(nx, ny) + 1e-09
+            dx, dy = nx / norm, ny / norm
+            pos_x, pos_y = ridge_x, ridge_y
             misses = 0
         else:
             misses += 1
-            pos = center
-            if misses > cfg.trace_max_miss:
+            pos_x, pos_y = center_x, center_y
+            if misses > trace_max_miss:
                 break
     return pts
 
@@ -885,9 +1178,10 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
         return clumps
     s = cfg.seed_grow_scale
     hs, ws = (max(1, int(round(h * s))), max(1, int(round(w * s))))
-    gray_s = gray_full if roi is not None and s == 1 else cv2.resize(
+    gray_s = gray_full if (s == 1 and hs == h and ws == w) else cv2.resize(
         gray_full, (ws, hs), interpolation=cv2.INTER_AREA)
-    bg60 = float(np.percentile(gray_s[::2, ::2], 60))
+    bg60 = (_percentile_u8(gray_s[::2, ::2], 60) if gray_s.dtype == np.uint8
+            else float(np.percentile(gray_s[::2, ::2], 60)))
     clip_at = min(255, round(bg60))
     if background is not None and s == 1 and cfg.line_blur_scale >= 1 and clip_at == background[0]:
         local_dark_s = background[1]
@@ -898,17 +1192,13 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
     loose = ((gray_s < loose_max) | (local_dark_s >= cfg.seed_grow_local)).astype(np.uint8)
     if cfg.seed_grow_close > 0:
         k = max(1, int(round(cfg.seed_grow_close * s)))
-        loose = cv2.morphologyEx(loose, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1,) * 2))
+        loose = cv2.morphologyEx(loose, cv2.MORPH_CLOSE, _ellipse_kernel(2 * k + 1))
     marker = gray_s < dark_max
-    if roi is None:
-        n, lab = cv2.connectedComponentsWithAlgorithm(loose, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
-    else:
-        n, lab, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(loose, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
+    n, lab, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(loose, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
     if n <= 1:
         return clumps
-    seed_labels = np.unique(lab[marker & (lab > 0)])
-    keep = np.zeros(n, np.uint8)
-    keep[seed_labels] = 1
+    keep = (np.bincount(lab[marker], minlength=n) > 0).astype(np.uint8)
+    keep[0] = 0
     sx, sy = (ws / w, hs / h)
     buckets: dict[int, list[HairClump]] = {}
     passthrough: list[HairClump] = [c for c in clumps if not _seedable(c)]
@@ -929,10 +1219,10 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
         else:
             buckets.setdefault(lbl, []).append(c)
     pad = cfg.seed_grow_pad
+    crops = {lbl: _growth_crop(tuple(map(int, stats[lbl, :4])), members, sx, sy, w, h, pad)
+             for lbl, members in buckets.items()}
     if roi is not None:
         # 整图标记保留连通性。只给与 ROI 或去重有关的生长团重建掩膜。
-        crops = {lbl: _growth_crop(tuple(map(int, stats[lbl, :4])), members, sx, sy, w, h, pad)
-                 for lbl, members in buckets.items()}
         bounds = [c.bbox for c in passthrough]
         for lbl, members in buckets.items():
             x0, y0, x1, y1 = crops[lbl]
@@ -945,44 +1235,44 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
                    if i in keep_indices}
         passthrough = [c for i, c in enumerate(passthrough) if i in keep_indices]
     out: list[HairClump] = list(passthrough)
-    for lbl, members in buckets.items():
-        if roi is None:
-            comp_s = (lab == lbl).astype(np.uint8)
-            fx0, fy0, fx1, fy1 = _growth_crop(cv2.boundingRect(comp_s), members, sx, sy, w, h, pad)
-        else:
-            fx0, fy0, fx1, fy1 = crops[lbl]
+    same_res = (s == 1 and ws == w and hs == h)
+
+    def grow_bucket(item: tuple[int, list[HairClump]]) -> list[HairClump]:
+        lbl, members = item
+        fx0, fy0, fx1, fy1 = crops[lbl]
         if fx1 <= fx0 or fy1 <= fy0:
-            out.extend(members)
-            continue
-        src_xs = np.minimum((np.arange(fx0, fx1) * sx).astype(np.intp), ws - 1)
-        src_ys = np.minimum((np.arange(fy0, fy1) * sy).astype(np.intp), hs - 1)
-        if roi is None:
-            comp = np.ascontiguousarray(comp_s[np.ix_(src_ys, src_xs)] * 255)
+            return members
+        if same_res:
+            comp = (lab[fy0:fy1, fx0:fx1] == lbl).astype(np.uint8) * 255
         else:
+            src_xs = np.minimum((np.arange(fx0, fx1) * sx).astype(np.intp), ws - 1)
+            src_ys = np.minimum((np.arange(fy0, fy1) * sy).astype(np.intp), hs - 1)
             comp = (lab[np.ix_(src_ys, src_xs)] == lbl).astype(np.uint8) * 255
         for m in members:
             cv2.fillPoly(comp, [np.asarray(m.polygon_xy, np.int32) - [fx0, fy0]], 255)
         if cfg.seed_grow_close > 0:
             k = max(1, cfg.seed_grow_close)
-            comp = cv2.morphologyEx(comp, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1,) * 2))
+            comp = cv2.morphologyEx(comp, cv2.MORPH_CLOSE, _ellipse_kernel(2 * k + 1))
         own_area = max((int(m.mask_area) for m in members))
         x, y, cw, ch = cv2.boundingRect(comp)
         cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         big = max(cnts, key=cv2.contourArea) if cnts else None
         new_area = int(cv2.contourArea(big)) if big is not None else 0
-        if big is None or new_area < own_area * cfg.seed_grow_min_growth:
-            out.extend(members)
-            continue
-        if new_area > cfg.seed_grow_max_area:
-            out.extend(members)
-            continue
+        if big is None or new_area < own_area * cfg.seed_grow_min_growth or new_area > cfg.seed_grow_max_area:
+            return members
         lead = max(members, key=lambda m: m.mask_area)
         sub = np.zeros((ch, cw), np.uint8)
         cv2.drawContours(sub, [big - [x, y]], -1, 255, -1)
         dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
         thick = float(np.median(dist[sub > 0])) if np.any(sub) else lead.thick_radius
         new_poly = [(int(p[0][0]) + fx0, int(p[0][1]) + fy0) for p in big]
-        out.append(replace(lead, polygon_xy=new_poly, bbox=_BBox(float(x + fx0), float(y + fy0), float(x + fx0 + cw), float(y + fy0 + ch)), confidence=float(min(1.0, new_area / cfg.hair_area_norm)), mask_area=new_area, thick_radius=thick, pick_method='cv-dark'))
+        return [replace(lead, polygon_xy=new_poly,
+                        bbox=_BBox(float(x + fx0), float(y + fy0), float(x + fx0 + cw), float(y + fy0 + ch)),
+                        confidence=float(min(1.0, new_area / cfg.hair_area_norm)),
+                        mask_area=new_area, thick_radius=thick, pick_method='cv-dark')]
+
+    for item in buckets.items():
+        out.extend(grow_bucket(item))
     return out
 
 def _axis_trace_extend(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], *,
@@ -993,14 +1283,19 @@ def _axis_trace_extend(clumps: list[HairClump], gray: np.ndarray, shape: tuple[i
     are rebuilt from its mask + the traced corridor; its pick point/angle are kept (still on the real
     core). Nothing is dropped."""
     h, w = shape
-    bg_cap = (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60) + cfg.bridge_line_max_over_bg
-    out: list[HairClump] = []
-    for c in clumps:
-        would_pick = _clump_length_px(c, cfg=cfg) >= round(cfg.min_length_mm * 1000.0 / cfg.um_per_px) and c.mask_area >= round(cfg.min_area_mm2 * (1000.0 / cfg.um_per_px) ** 2)
-        seedable = c.pick_method in ('cv-dark', 'cv-line') and c.pick_angle_deg is not None and (c.mask_area >= cfg.trace_seed_min_area) and (len(c.polygon_xy) >= 3)
-        if would_pick or not seedable:
-            out.append(c)
-            continue
+    bg_cap = (_percentile_u8(gray[::4, ::4], 60) if (bg60 is None and gray.dtype == np.uint8)
+              else (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60)) + cfg.bridge_line_max_over_bg
+    min_len_px = round(cfg.min_length_mm * 1000.0 / cfg.um_per_px)
+    min_area_px = round(cfg.min_area_mm2 * (1000.0 / cfg.um_per_px) ** 2)
+
+    def trace_one(c: HairClump) -> HairClump:
+        seedable = (c.pick_method in ('cv-dark', 'cv-line') and c.pick_angle_deg is not None
+                    and c.mask_area >= cfg.trace_seed_min_area and len(c.polygon_xy) >= 3)
+        if not seedable:
+            return c
+        clump_len = _clump_length_px(c, cfg=cfg) if c.mask_area >= min_area_px else None
+        if clump_len is not None and clump_len >= min_len_px:
+            return c
         poly = np.asarray(c.polygon_xy, float)
         cen = poly - poly.mean(axis=0)
         _u, _s, vt = np.linalg.svd(cen, full_matrices=False)
@@ -1010,9 +1305,8 @@ def _axis_trace_extend(clumps: list[HairClump], gray: np.ndarray, shape: tuple[i
         hi = poly[int(proj.argmax())]
         pts_hi = _trace_ridge(gray, hi, axis, bg_cap, cfg=cfg)
         pts_lo = _trace_ridge(gray, lo, -axis, bg_cap, cfg=cfg)
-        if not pts_hi and (not pts_lo):
-            out.append(c)
-            continue
+        if not pts_hi and not pts_lo:
+            return c
         allpts = np.vstack([poly, np.asarray(pts_hi + pts_lo, float)])
         x1 = max(0, int(allpts[:, 0].min()) - cfg.trace_crop_pad)
         y1 = max(0, int(allpts[:, 1].min()) - cfg.trace_crop_pad)
@@ -1023,20 +1317,22 @@ def _axis_trace_extend(clumps: list[HairClump], gray: np.ndarray, shape: tuple[i
         for seed, chain in ((hi, pts_hi), (lo, pts_lo)):
             path = [seed] + chain
             for a, b in zip(path[:-1], path[1:]):
-                cv2.line(local, (int(round(a[0])) - x1, int(round(a[1])) - y1), (int(round(b[0])) - x1, int(round(b[1])) - y1), 255, cfg.trace_corridor_th)
+                cv2.line(local, (int(round(a[0])) - x1, int(round(a[1])) - y1),
+                         (int(round(b[0])) - x1, int(round(b[1])) - y1), 255, cfg.trace_corridor_th)
         cnts, _ = cv2.findContours(local, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not cnts:
-            out.append(c)
-            continue
+            return c
         big = max(cnts, key=cv2.contourArea)
         new_poly = [(int(p[0][0]) + x1, int(p[0][1]) + y1) for p in big]
         _c, (rw, rh), _a = cv2.minAreaRect(np.asarray(new_poly, np.float32))
         new_len = float(max(rw, rh))
-        if new_len <= _clump_length_px(c, cfg=cfg):
-            out.append(c)
-            continue
-        out.append(replace(c, polygon_xy=new_poly, bbox=_BBox(float(x1), float(y1), float(x2), float(y2)), mask_area=int(cv2.contourArea(big)), length_px=new_len))
-    return out
+        orig_len = clump_len if clump_len is not None else _clump_length_px(c, cfg=cfg)
+        if new_len <= orig_len:
+            return c
+        return replace(c, polygon_xy=new_poly, bbox=_BBox(float(x1), float(y1), float(x2), float(y2)),
+                       mask_area=int(cv2.contourArea(big)), length_px=new_len)
+
+    return [trace_one(c) for c in clumps]
 
 def _refine_pick_points(clumps: list[HairClump], gray_full: np.ndarray, line_dark_full: np.ndarray, *, cfg) -> list[HairClump]:
     """Move each final clump's pick point to the DENSEST real-hair-evidence pixel inside its
@@ -1061,53 +1357,50 @@ def _refine_pick_points(clumps: list[HairClump], gray_full: np.ndarray, line_dar
         return clumps
     h, w = gray_full.shape[:2]
     pad = int(3 * cfg.pick_dens_sigma)
-    out: list[HairClump] = []
-    for c in clumps:
+    use_dens = cfg.dens_pow > 0
+    inv_span = 1.0 / float(cfg.fiber_fine_gray_max - cfg.hair_dark_max) if use_dens else 0.0
+
+    def refine_one(c: HairClump) -> HairClump:
         if not c.polygon_xy or len(c.polygon_xy) < 3:
-            out.append(c)
-            continue
+            return c
         x1 = max(0, int(c.bbox.x1) - pad)
         y1 = max(0, int(c.bbox.y1) - pad)
         x2 = min(w, int(c.bbox.x2) + pad)
         y2 = min(h, int(c.bbox.y2) + pad)
         if x2 <= x1 or y2 <= y1:
-            out.append(c)
-            continue
+            return c
         poly = np.zeros((y2 - y1, x2 - x1), np.uint8)
         cv2.fillPoly(poly, [np.asarray(c.polygon_xy, np.int32) - [x1, y1]], 255)
         g = gray_full[y1:y2, x1:x2]
         ld = line_dark_full[y1:y2, x1:x2]
         ev = ((g < cfg.hair_dark_max) | (ld >= cfg.fiber_fine_dark) & (g < cfg.fiber_fine_gray_max)) & (poly > 0)
         if int(np.count_nonzero(ev)) < cfg.pick_evidence_min:
-            out.append(c)
-            continue
-        wdark = np.where(ev, np.clip((cfg.fiber_fine_gray_max - g.astype(np.float32)) / float(cfg.fiber_fine_gray_max - cfg.hair_dark_max), 0.0, 1.0), 0.0).astype(np.float32)
-        dens = (cv2.GaussianBlur(wdark, (0, 0), cfg.pick_dens_sigma)
-                if cfg.dens_pow > 0 else None)
+            return c
+        dens = None
+        if use_dens:
+            wdark = np.where(ev, np.clip((cfg.fiber_fine_gray_max - g.astype(np.float32)) * inv_span, 0.0, 1.0), 0.0).astype(np.float32)
+            dens = cv2.GaussianBlur(wdark, (0, 0), cfg.pick_dens_sigma)
         thick = cv2.distanceTransform(ev.astype(np.uint8), cv2.DIST_L2, 5)
         dmax = float(thick.max())
         ys_e, xs_e = np.nonzero(ev)
         cxe, cye = (float(xs_e.mean()), float(ys_e.mean()))
-        yy, xx = np.mgrid[0:ev.shape[0], 0:ev.shape[1]]
-        rad = np.sqrt((xx - cxe) ** 2 + (yy - cye) ** 2).astype(np.float32)
-        rmax = max(1.0, float(rad[ev].max()))
-        central = np.clip(1.0 - rad / rmax, 0.0, 1.0)
-        tn = thick / max(1e-06, dmax)
-        score = (np.power(tn, cfg.thick_pow) * np.power(central, cfg.central_pow)).astype(np.float32)
-        if cfg.dens_pow > 0:
-            dn_ = dens / max(1e-06, float(dens.max()))
-            score = (score * np.power(dn_, cfg.dens_pow)).astype(np.float32)
-        cand = ev
-        score = np.asarray(score, np.float32)
-        score[~cand] = -1.0
-        py, px = np.unravel_index(int(np.argmax(score)), score.shape)
-        ys, xs = np.nonzero(ev)
-        pts = np.column_stack([xs, ys]).astype(np.float32)
+        rad_e = np.sqrt((xs_e.astype(np.float64) - cxe) ** 2 + (ys_e.astype(np.float64) - cye) ** 2).astype(np.float32)
+        rmax = max(1.0, float(rad_e.max()))
+        central_e = np.clip(np.float32(1.0) - rad_e / np.float32(rmax), np.float32(0.0), np.float32(1.0))
+        tn_e = thick[ys_e, xs_e] / np.float32(max(1e-06, dmax))
+        score_e = (np.power(tn_e, cfg.thick_pow) * np.power(central_e, cfg.central_pow)).astype(np.float32)
+        if use_dens:
+            dn_e = dens[ys_e, xs_e] / np.float32(max(1e-06, float(dens.max())))
+            score_e = (score_e * np.power(dn_e, cfg.dens_pow)).astype(np.float32)
+        best_idx = int(np.argmax(score_e))
+        py, px = int(ys_e[best_idx]), int(xs_e[best_idx])
+        pts = np.column_stack([xs_e, ys_e]).astype(np.float32)
         angle = c.pick_angle_deg
         if len(pts) >= 3:
             cen = pts - pts.mean(axis=0)
             svd_in = cen[::-(-len(cen) // cfg.geom_subsample_target)] if len(cen) > cfg.geom_subsample_over else cen
             _u, _s, vt = np.linalg.svd(svd_in, full_matrices=False)
             angle = float(np.degrees(np.arctan2(vt[0][1], vt[0][0])))
-        out.append(replace(c, pick_point_xy=(float(px + x1), float(py + y1)), pick_angle_deg=angle))
-    return out
+        return replace(c, pick_point_xy=(float(px + x1), float(py + y1)), pick_angle_deg=angle)
+
+    return [refine_one(c) for c in clumps]

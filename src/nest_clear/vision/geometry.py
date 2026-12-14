@@ -78,6 +78,32 @@ def pixel_to_module(u: float, v: float, pose: tuple[float, float, float], calibr
         raise GuardError("GEOMETRY-INTERSECTION", f"像素 {u}, {v} 换算失败：{exc}", f"拍照实时坐标 {pose}", "检查标定、相机方向、工作平面和检测输出。") from exc
 
 
+def pixels_to_module(points_uv: np.ndarray, pose: tuple[float, float, float], calibration: Calibration) -> np.ndarray:
+    """批量去畸变并将像素阵列投影到工作平面，与 pixel_to_module 数学等价。"""
+    pts = np.asarray(points_uv, dtype=np.float64)
+    if pts.size == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    try:
+        pts = pts.reshape(-1, 2)
+        if len(pose) != 3 or not np.isfinite(pose).all() or not np.isfinite(pts).all():
+            raise ValueError("像素或实时坐标不是有限数")
+        xy = cv2.undistortPoints(pts.reshape(-1, 1, 2), calibration.K, calibration.distortion).reshape(-1, 2)
+        rays = xy @ calibration.rotation[:, :2].T + calibration.rotation[:, 2]
+        origin = np.asarray(pose, dtype=float) + calibration.translation
+        denom = rays @ calibration.plane_normal
+        if np.any(np.abs(denom) < 1e-12):
+            raise ValueError("射线与工作平面平行")
+        distance = (calibration.plane_normal @ (calibration.plane_point - origin)) / denom
+        if np.any(distance <= 0):
+            raise ValueError(f"平面不在相机前方，最小射线参数 {float(distance.min())}")
+        result = origin + distance[:, None] * rays
+        if not np.isfinite(result).all():
+            raise ValueError("交点不是有限数")
+        return result
+    except (ValueError, TypeError, cv2.error) as exc:
+        raise GuardError("GEOMETRY-INTERSECTION", f"批量像素换算失败：{exc}", f"拍照实时坐标 {pose}", "检查标定、相机方向、工作平面和检测输出。") from exc
+
+
 def scale_um_per_px(calibration: Calibration, plane_z: float, camera_z: float) -> float:
     """主点处两条正交射线在工作平面的平均物方尺度。"""
     from dataclasses import replace

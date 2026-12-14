@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import math
+import os
 from typing import TYPE_CHECKING
 
 import cv2
@@ -41,6 +45,28 @@ _BLACK_SEED = 0.35
 _BLACK_PERCENTILE = 95
 _BLACK_REPORT_MIN = 0.6
 _BLACK_CLUTTER_DARKNESS = 0.12
+
+# uint8 前景与背景只有 256×256 种取值，预计算表与原 float32 对数逐位一致。
+_FG_U8 = np.arange(256, dtype=np.float32)[:, None] + _INTENSITY_OFFSET
+_BG_U8 = np.arange(256, dtype=np.float32)[None, :] + _INTENSITY_OFFSET
+_ABSORBANCE_LUT = -np.log(_FG_U8 / _BG_U8)
+_AB_GT_BLACK_LUT = _ABSORBANCE_LUT > _BLACK_SEED
+
+_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (_COLOR_CLOSE_PX, _COLOR_CLOSE_PX))
+_KERNEL_ONES = {
+    size: np.ones((size, size), np.uint8)
+    for size in (_COLOR_EDGE_KERNEL_PX, _CLUTTER_OUTER_PX, _BLACK_CLUTTER_INNER_PX)
+}
+_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_pool() -> ThreadPoolExecutor:
+    global _POOL
+    if _POOL is None:
+        workers = min(8, os.cpu_count() or 4)
+        _POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="big-foreign")
+        atexit.register(_POOL.shutdown, wait=False)
+    return _POOL
 
 
 @dataclass(frozen=True)
@@ -96,7 +122,10 @@ def _components(seeds: np.ndarray, mm_per_px: float, min_length_mm: float) -> It
 
 
 def _dilated(mask: np.ndarray, size: int) -> np.ndarray:
-    return cv2.dilate(mask, np.ones((size, size), np.uint8)) > 0
+    kernel = _KERNEL_ONES.get(size)
+    if kernel is None:
+        kernel = np.ones((size, size), np.uint8)
+    return cv2.dilate(mask, kernel) > 0
 
 
 def _clutter(component: _Component, clutter_pixels: np.ndarray, inner_px: int) -> float:
@@ -174,12 +203,261 @@ def _black(minimum: np.ndarray, darkness: np.ndarray, inside: np.ndarray, mm_per
             yield ForeignObject("black", component.bbox, component.length_mm, component.area_mm2, strength, strength)
 
 
+def _background_and_blur(image: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """计算高斯模糊前景图及内框低分辨率中值背景图。"""
+    blurred = cv2.GaussianBlur(image, (0, 0), _BLUR_SIGMA_PX)
+    small = cv2.resize(blurred, None, fx=_BACKGROUND_SCALE, fy=_BACKGROUND_SCALE, interpolation=cv2.INTER_AREA)
+    inside = cv2.resize(mask, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    channels = cv2.split(small)
+
+    def blur_channel(channel: np.ndarray) -> np.ndarray:
+        channel[~inside] = int(np.median(channel[inside]))
+        return cv2.medianBlur(channel, _BACKGROUND_MEDIAN_PX)
+
+    if len(channels) > 1 and image.size >= 400_000:
+        pool = _get_pool()
+        backgrounds = [f.result() for f in [pool.submit(blur_channel, ch) for ch in channels]]
+    else:
+        backgrounds = [blur_channel(ch) for ch in channels]
+    background = cv2.resize(cv2.merge(backgrounds), (image.shape[1], image.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return blurred, background
+
+
+def _local_abs_u8(blurred: np.ndarray, background: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    fg = blurred[y0:y1, x0:x1]
+    bg = background[y0:y1, x0:x1]
+    return (
+        _ABSORBANCE_LUT[fg[:, :, 0], bg[:, :, 0]],
+        _ABSORBANCE_LUT[fg[:, :, 1], bg[:, :, 1]],
+        _ABSORBANCE_LUT[fg[:, :, 2], bg[:, :, 2]],
+    )
+
+
+def _component_length_mm(pixels: np.ndarray, mm_per_px: float) -> float:
+    ys, xs = np.nonzero(pixels)
+    points = np.column_stack((xs, ys)).astype(np.float32)
+    _, sides, _ = cv2.minAreaRect(points)
+    return (max(sides) + 1) * mm_per_px
+
+
+def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
+                       config: BigForeignDetectorConfig) -> tuple[ForeignObject, ...]:
+    """用 uint8 查表和局部块计算替代整图 float32 分配，结果与原算法逐帧一致。"""
+    h, w = mask.shape[:2]
+    blurred, background = _background_and_blur(image, mask)
+    if blurred.dtype != np.uint8 or background.dtype != np.uint8:
+        blue, green, red = cv2.split(-np.log((blurred.astype(np.float32) + _INTENSITY_OFFSET)
+                                             / (background.astype(np.float32) + _INTENSITY_OFFSET)))
+        chroma = blue - red
+        darkness = (blue + green + red) / 3
+        inside = mask > 0
+        colored = (
+            *_colored(chroma, blue, red, darkness, inside, mm_per_px, "brown", config),
+            *_colored(-chroma, red, blue, darkness, inside, mm_per_px, "blue", config),
+        )
+        minimum = cv2.min(cv2.min(blue, green), red)
+        return (*colored, *_black(minimum, darkness, inside, mm_per_px, colored, config))
+
+    mx, my, mw, mh = cv2.boundingRect(mask)
+    if mw <= 0 or mh <= 0:
+        return ()
+
+    # 在掩膜外接矩形的基础上四边各扩 _COLOR_CLOSE_PX + 1，并将起点对齐到偶数像素，使超像素 CCL 顺序与整图一致。
+    pad_c = _COLOR_CLOSE_PX + 1
+    ox = max(0, mx - pad_c) & ~1
+    oy = max(0, my - pad_c) & ~1
+    ox2 = min(w, mx + mw + pad_c)
+    oy2 = min(h, my + mh + pad_c)
+    cw, ch_box = ox2 - ox, oy2 - oy
+    ix0, iy0 = mx - ox, my - oy
+    bx = mx & ~1
+    by = my & ~1
+    bw = mx + mw - bx
+    bh = my + mh - by
+
+    seeds_brown = np.zeros((ch_box, cw), np.uint8)
+    seeds_blue = np.zeros((ch_box, cw), np.uint8)
+    seeds_black = np.zeros((bh, bw), np.uint8)
+
+    def build_seeds(y0: int, y1: int) -> None:
+        ly0 = y0 - oy
+        ly1 = y1 - oy
+        by0 = y0 - by
+        by1 = y1 - by
+        f_s = blurred[y0:y1, mx:mx + mw]
+        b_s = background[y0:y1, mx:mx + mw]
+        m_s = mask[y0:y1, mx:mx + mw] > 0
+        bfg, gfg, rfg = f_s[:, :, 0], f_s[:, :, 1], f_s[:, :, 2]
+        bbg, gbg, rbg = b_s[:, :, 0], b_s[:, :, 1], b_s[:, :, 2]
+        bl = _ABSORBANCE_LUT[bfg, bbg]
+        rd = _ABSORBANCE_LUT[rfg, rbg]
+        ch = bl - rd
+        seeds_brown[ly0:ly1, ix0:ix0 + mw] = (ch > _COLOR_SEED) & (bl > _COLOR_SEED_LIGHT) & m_s
+        seeds_blue[ly0:ly1, ix0:ix0 + mw] = (-ch > _COLOR_SEED) & (rd > _COLOR_SEED_LIGHT) & m_s
+        seeds_black[by0:by1, mx - bx:bw] = (
+            _AB_GT_BLACK_LUT[bfg, bbg] & _AB_GT_BLACK_LUT[gfg, gbg] & _AB_GT_BLACK_LUT[rfg, rbg] & m_s
+        )
+
+    use_pool = (mw * mh) >= 400_000
+    pool = _get_pool() if use_pool else None
+    if pool is not None and mh >= 16:
+        step = max(1, (mh + 7) // 8)
+        for fut in [pool.submit(build_seeds, y, min(my + mh, y + step)) for y in range(my, my + mh, step)]:
+            fut.result()
+    else:
+        build_seeds(my, my + mh)
+
+    min_len_px_minus_1 = config.min_length_mm / mm_per_px - 1.0
+    k9 = _KERNEL_ONES[_COLOR_EDGE_KERNEL_PX]
+    k31 = _KERNEL_ONES[_CLUTTER_OUTER_PX]
+    k11 = _KERNEL_ONES[_BLACK_CLUTTER_INNER_PX]
+
+    def run_colored(seeds: np.ndarray, kind: ForeignKind) -> list[ForeignObject]:
+        closed = cv2.morphologyEx(seeds, cv2.MORPH_CLOSE, _CLOSE_KERNEL)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(closed)
+        if count <= 1:
+            return []
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        widths = stats[1:, cv2.CC_STAT_WIDTH]
+        heights = stats[1:, cv2.CC_STAT_HEIGHT]
+        valid = np.flatnonzero((areas >= _MIN_COMPONENT_AREA_PX) & (np.hypot(widths, heights) >= min_len_px_minus_1)) + 1
+        if not len(valid):
+            return []
+        threshold = config.blue_strength if kind != "brown" else None
+        strength_floor = max(_COLOR_REPORT_MIN, threshold) if threshold is not None else _COLOR_REPORT_MIN
+        out: list[ForeignObject] = []
+        for index in valid:
+            lx, ly, width, height, area = map(int, stats[int(index)])
+            gx, gy = lx + ox, ly + oy
+            pixels = labels[ly:ly + height, lx:lx + width] == int(index)
+            fg_sub = blurred[gy:gy + height, gx:gx + width]
+            bg_sub = background[gy:gy + height, gx:gx + width]
+            bl = _ABSORBANCE_LUT[fg_sub[:, :, 0], bg_sub[:, :, 0]]
+            rd = _ABSORBANCE_LUT[fg_sub[:, :, 2], bg_sub[:, :, 2]]
+            if kind == "brown":
+                ch, ab, tr = bl - rd, bl, rd
+            else:
+                ch, ab, tr = rd - bl, rd, bl
+            ch_vals = ch[pixels]
+            if float(ch_vals.max()) < strength_floor:
+                continue
+            strength = float(np.percentile(ch_vals, _COLOR_PERCENTILE))
+            if strength < strength_floor:
+                continue
+            length = _component_length_mm(pixels, mm_per_px)
+            if length < config.min_length_mm:
+                continue
+            gr = _ABSORBANCE_LUT[fg_sub[:, :, 1], bg_sub[:, :, 1]]
+            dk = (bl + gr + rd) / 3
+            median_darkness = float(np.median(dk[pixels]))
+            if median_darkness < config.min_darkness:
+                continue
+            divisor = np.maximum(ab[pixels], _MIN_ABSORBANCE_DIVISOR)
+            transmission_ratio = float(np.median(tr[pixels] / divisor))
+            if transmission_ratio >= config.max_transmission_ratio:
+                continue
+            cp = _CLUTTER_PADDING_PX
+            l_c, t_c = max(0, gx - cp), max(0, gy - cp)
+            r_c, b_c = min(w, gx + width + cp), min(h, gy + height + cp)
+            bl_c, gr_c, rd_c = _local_abs_u8(blurred, background, t_c, b_c, l_c, r_c)
+            ch_c = (bl_c - rd_c) if kind == "brown" else (rd_c - bl_c)
+            dk_c = (bl_c + gr_c + rd_c) / 3
+
+            ep = _COLOR_EDGE_PADDING_PX
+            l_e, t_e = max(0, gx - ep), max(0, gy - ep)
+            r_e, b_e = min(w, gx + width + ep), min(h, gy + height + ep)
+            patch_e = np.zeros((b_e - t_e, r_e - l_e), np.uint8)
+            patch_e[gy - t_e:gy + height - t_e, gx - l_e:gx + width - l_e] = pixels
+            nearby = ch_c[t_e - t_c:b_e - t_c, l_e - l_c:r_e - l_c][cv2.dilate(patch_e, k9) > 0]
+            opposing = -nearby[nearby < -_COLOR_EDGE_MIN].sum()
+            matching = nearby[nearby > _COLOR_EDGE_MIN].sum()
+            if float(opposing / max(matching, _MIN_COLOR_EDGE_SUM)) >= config.max_color_edge_ratio:
+                continue
+
+            patch_c = np.zeros((b_c - t_c, r_c - l_c), np.uint8)
+            patch_c[gy - t_c:gy + height - t_c, gx - l_c:gx + width - l_c] = pixels
+            ring = (cv2.dilate(patch_c, k31) > 0) & ~(cv2.dilate(patch_c, k9) > 0)
+            surrounding = ((dk_c > _COLOR_CLUTTER_DARKNESS) & (ch_c < _COLOR_SEED))[ring]
+            clutter = float(surrounding.mean()) if surrounding.size else float("nan")
+            if kind == "brown":
+                th = (config.brown_strength_clean if clutter < _CLEAN_CLUTTER else
+                      config.brown_strength_normal if clutter < _NORMAL_CLUTTER else
+                      config.brown_strength_cluttered)
+                if strength < th:
+                    continue
+            out.append(ForeignObject(kind, (gx, gy, gx + width, gy + height), length,
+                                     area * mm_per_px * mm_per_px, strength, median_darkness))
+        return out
+
+    def run_black() -> list[tuple[BBox, float, float, float]]:
+        count_b, labels_b, stats_b, _ = cv2.connectedComponentsWithStats(seeds_black)
+        if count_b <= 1:
+            return []
+        areas = stats_b[1:, cv2.CC_STAT_AREA]
+        widths = stats_b[1:, cv2.CC_STAT_WIDTH]
+        heights = stats_b[1:, cv2.CC_STAT_HEIGHT]
+        valid = np.flatnonzero((areas >= _MIN_COMPONENT_AREA_PX) & (np.hypot(widths, heights) >= min_len_px_minus_1)) + 1
+        if not len(valid):
+            return []
+        blacks: list[tuple[BBox, float, float, float]] = []
+        black_floor = max(_BLACK_REPORT_MIN, config.black_strength)
+        for index in valid:
+            lx, ly, width, height, area = map(int, stats_b[int(index)])
+            gx, gy = lx + bx, ly + by
+            pixels = labels_b[ly:ly + height, lx:lx + width] == int(index)
+            bl, gr, rd = _local_abs_u8(blurred, background, gy, gy + height, gx, gx + width)
+            mn = cv2.min(cv2.min(bl, gr), rd)
+            mn_vals = mn[pixels]
+            if float(mn_vals.max()) < black_floor:
+                continue
+            strength = float(np.percentile(mn_vals, _BLACK_PERCENTILE))
+            if strength < _BLACK_REPORT_MIN or strength <= config.black_strength:
+                continue
+            length = _component_length_mm(pixels, mm_per_px)
+            if length < config.min_length_mm or length >= config.black_max_length_mm:
+                continue
+            cp = _CLUTTER_PADDING_PX
+            l_c, t_c = max(0, gx - cp), max(0, gy - cp)
+            r_c, b_c = min(w, gx + width + cp), min(h, gy + height + cp)
+            bl_c, gr_c, rd_c = _local_abs_u8(blurred, background, t_c, b_c, l_c, r_c)
+            dk_c = (bl_c + gr_c + rd_c) / 3
+            patch_c = np.zeros((b_c - t_c, r_c - l_c), np.uint8)
+            patch_c[gy - t_c:gy + height - t_c, gx - l_c:gx + width - l_c] = pixels
+            ring = (cv2.dilate(patch_c, k31) > 0) & ~(cv2.dilate(patch_c, k11) > 0)
+            surrounding = (np.abs(dk_c) > _BLACK_CLUTTER_DARKNESS)[ring]
+            clutter = float(surrounding.mean()) if surrounding.size else float("nan")
+            if clutter >= config.black_max_clutter:
+                continue
+            blacks.append(((gx, gy, gx + width, gy + height), length, area * mm_per_px * mm_per_px, strength))
+        return blacks
+
+    if pool is not None:
+        fb = pool.submit(run_colored, seeds_brown, "brown")
+        fl = pool.submit(run_colored, seeds_blue, "blue")
+        fk = pool.submit(run_black)
+        colored = (*fb.result(), *fl.result())
+        black_candidates = fk.result()
+    else:
+        colored = (*run_colored(seeds_brown, "brown"), *run_colored(seeds_blue, "blue"))
+        black_candidates = run_black()
+
+    retained_boxes = [obj.bbox for obj in colored]
+    blacks: list[ForeignObject] = []
+    for bbox, length, area_mm2, strength in black_candidates:
+        if not any(_boxes_overlap(existing, bbox) for existing in retained_boxes):
+            retained_boxes.append(bbox)
+            blacks.append(ForeignObject("black", bbox, length, area_mm2, strength, strength))
+    return (*colored, *blacks)
+
+
 def detect_foreign(image: np.ndarray, mask: np.ndarray, um_per_px: float,
                    config: BigForeignDetectorConfig) -> tuple[ForeignObject, ...]:
     """在原图内框掩膜中识别彩色及孤立黑色异物，保留整图像素坐标。"""
     if image.ndim != 3 or image.shape[2] != 3 or not np.any(mask):
         return ()
     mm_per_px = um_per_px / 1000
+    if image.dtype == np.uint8:
+        return _detect_foreign_u8(image, mask, mm_per_px, config)
     blue, green, red = cv2.split(_absorbance(image, mask))
     chroma = blue - red
     darkness = (blue + green + red) / 3

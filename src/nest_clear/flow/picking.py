@@ -665,11 +665,65 @@ class FinishCapture(Instant):
                                                            exposure_gate=exposure_gate_enabled)
                         if cycle.targets:
                             selected = cycle.targets[0]
-                    overlay = render(bb.read("image"), detection["observations"], selected,
-                                     self.ctx.config.vision.ignore_regions_px, cycle.targets, info=info,
-                                     pick_region=self.ctx.config.vision.pick_region_mm, pose=bb.read("actual"),
-                                     calibration=self.ctx.calibration, film_window=film_window,
-                                     coarse_boxes=coarse_boxes, exposure_gate=exposure_gate_enabled)
+                    image_arr = bb.read("image")
+                    obs_snap = tuple(observations)
+                    targets_snap = tuple(cycle.targets)
+                    ignore_regions = self.ctx.config.vision.ignore_regions_px
+                    pick_region = self.ctx.config.vision.pick_region_mm
+                    pose_snap = bb.read("actual")
+                    cal_snap = self.ctx.calibration
+                    raw_path = bb.read("raw_path")
+                    task_id = bb.read("task_id")
+                    scan_idx = bb.read("next_index")
+                    capture_id = bb.read("capture_id") if run_directory is not None else None
+                    preview_win = self.ctx.config.vision.preview_window
+                    tray_label = str(info["tray"] or cycle.tray)
+                    label = "复检" if review else f"粗拍 第{reply.event['coarse_shots']}拍"
+                    title = f"盘{tray_label} {label}"
+                    passed = reply.func_code == 9
+
+                    def render_coarse_overlay():
+                        return render(image_arr, obs_snap, selected,
+                                      ignore_regions, targets_snap, info=info,
+                                      pick_region=pick_region, pose=pose_snap,
+                                      calibration=cal_snap, film_window=film_window,
+                                      coarse_boxes=coarse_boxes, exposure_gate=exposure_gate_enabled)
+
+                    def render_coarse_fallback():
+                        return render(image_arr, [], info=info,
+                                      film_window=film_window, coarse_boxes=coarse_boxes,
+                                      exposure_gate=exposure_gate_enabled)
+
+                    if archive:
+                        def on_rendered(rendered_img):
+                            if pushing:
+                                if terminal:
+                                    publish_result(self.ctx, conclusion, tray_label, passed=passed, image=rendered_img)
+                                else:
+                                    self.ctx.publisher.publish("main", rendered_img, title=title, batch_id=tray_label)
+
+                        def on_failed():
+                            if terminal and pushing:
+                                publish_result(self.ctx, conclusion, tray_label, passed=passed)
+
+                        archive.rendered_deferred(
+                            render_coarse_overlay, scan_idx, task_id, raw_path,
+                            preview_win, capture_id=capture_id,
+                            image_name=f"{stage}叠加图 {raw_path}",
+                            fallback_fn=render_coarse_fallback, fallback_name="粗拍信息栏",
+                            on_rendered=on_rendered if pushing else None,
+                            on_failed=on_failed if (terminal and pushing) else None,
+                        )
+                        if terminal and pushing:
+                            conclusion_queued = True
+                    else:
+                        overlay = render_coarse_overlay()
+                        if pushing:
+                            if terminal:
+                                publish_result(self.ctx, conclusion, tray_label, passed=passed, image=overlay)
+                                conclusion_queued = True
+                            else:
+                                self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray_label)
                 else:
                     import cv2
                     import numpy as np
@@ -701,19 +755,16 @@ class FinishCapture(Instant):
                                               bb.read("actual"), self.ctx.calibration, half_mm,
                                               info=info, coarse_uv=coarse_uv, film_window=film_window,
                                               foreign_display=foreign_display, foreign_boxes=foreign_boxes)
-                if pushing and (film or stage == "coarse"):
+                if pushing and film:
                     tray = str(info["tray"] or cycle.tray)
-                    if stage == "coarse":
-                        label = "复检" if review else f"粗拍 第{reply.event['coarse_shots']}拍"
-                    else:
-                        label = "精拍"
-                    title = f"盘{tray} {'菲林 ' if film else ''}{label}"
+                    label = "粗拍" if stage == "coarse" else "精拍"
+                    title = f"盘{tray} 菲林 {label}"
                     if terminal:
                         publish_result(self.ctx, conclusion, tray, passed=reply.func_code == 9, image=overlay)
                         conclusion_queued = True
                     else:
                         self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray)
-                if archive and (film or stage == "coarse" or run_directory is None):
+                if archive and (film or (stage != "coarse" and run_directory is None)):
                     archive.rendered(overlay, bb.read("next_index"), bb.read("task_id"), bb.read("raw_path"),
                                      self.ctx.config.vision.preview_window,
                                      **({"capture_id": bb.read("capture_id")} if run_directory is not None else {}))

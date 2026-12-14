@@ -55,6 +55,7 @@ class ImageArchive:
         self.image_format = image_format
         self.quality = quality
         self.executor = ThreadPoolExecutor(max_workers=1)
+        self.render_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-render")
         self.slots = threading.BoundedSemaphore(queue_size)
         self.preview_queue: Queue[np.ndarray | None] = Queue(maxsize=1)
         self.preview_thread: threading.Thread | None = None
@@ -113,6 +114,36 @@ class ImageArchive:
         self.executor.submit(self._write_live, image.copy())
         if preview:
             self._offer_preview(image)
+
+    def rendered_deferred(self, render_fn: Any, scan: int, task_id: int | None, raw_path: str | None,
+                          preview: bool = False, capture_id: str | None = None, *,
+                          image_name: str = "叠加图", fallback_fn: Any = None,
+                          fallback_name: str = "兜底画面", on_rendered: Any = None,
+                          on_failed: Any = None) -> None:
+        """在独立后台线程完成叠加图渲染后推送上位机并提交归档，避免阻塞 PLC 应答。"""
+        def run() -> None:
+            overlay = None
+            try:
+                overlay = render_fn()
+            except Exception as exc:
+                record_image_error(self.events, image_name, exc, task_id)
+                if fallback_fn is not None:
+                    try:
+                        overlay = fallback_fn()
+                    except Exception as fallback_exc:
+                        record_image_error(self.events, fallback_name, fallback_exc, task_id)
+            if overlay is None:
+                if on_failed is not None:
+                    on_failed()
+                return
+            if on_rendered is not None:
+                try:
+                    on_rendered(overlay)
+                except Exception as exc:
+                    record_image_error(self.events, image_name, exc, task_id)
+            self.rendered(overlay, scan, task_id, raw_path, preview=preview, capture_id=capture_id)
+
+        self.render_executor.submit(run)
 
     def _write_live(self, image: np.ndarray) -> None:
         """在归档线程原子替换最新画面，失败时只记录警告。"""
@@ -319,7 +350,8 @@ class ImageArchive:
             raise OSError(f"图像写入失败：{exc}") from exc
 
     def close(self) -> None:
-        """等待已提交的图像写完。"""
+        """等待已提交的图像渲染和写完。"""
+        self.render_executor.shutdown(wait=True)
         self.executor.shutdown(wait=True)
         if self.preview_thread is not None and self.preview_thread.is_alive():
             try:

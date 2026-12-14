@@ -721,17 +721,33 @@ class CommitReply(Instant):
                 if func != 3 and render_data["result"].status == "ok":
                     info["not_sent_reason"] = "reply_failed"
                 result = render_data["result"] if func == 3 else replace(render_data["result"], pick_uv=None, target_xyz=None)
-                overlay = render_fine(render_data["image"], render_data["observations"], result,
-                                      render_data["pose"], render_data["calibration"], render_data["half_mm"],
-                                      info=info, coarse_uv=render_data["coarse_uv"], film_window=render_data.get("film_window"),
-                                      foreign_display=render_data.get("foreign_display", False),
-                                      foreign_boxes=render_data.get("foreign_boxes"))
-                if self.ctx is not None:
-                    tray = str(info.get("tray") or cycle.tray)
-                    self.ctx.publisher.publish("main", overlay, title=f"盘{tray} 精定位", batch_id=tray)
+                tray_label = str(info.get("tray") or cycle.tray)
+                task_id = bb.read("task_id")
+
+                def render_fine_overlay():
+                    return render_fine(render_data["image"], render_data["observations"], result,
+                                       render_data["pose"], render_data["calibration"], render_data["half_mm"],
+                                       info=info, coarse_uv=render_data["coarse_uv"], film_window=render_data.get("film_window"),
+                                       foreign_display=render_data.get("foreign_display", False),
+                                       foreign_boxes=render_data.get("foreign_boxes"))
+
                 if archive and getattr(self.events, "run_directory", None) is not None:
-                    archive.rendered(overlay, render_data["scan"], bb.read("task_id"), render_data["raw_path"],
-                                     render_data["preview"], capture_id=render_data["capture_id"])
+                    ctx_ref = self.ctx
+
+                    def on_fine_rendered(overlay):
+                        if ctx_ref is not None:
+                            ctx_ref.publisher.publish("main", overlay, title=f"盘{tray_label} 精定位", batch_id=tray_label)
+
+                    archive.rendered_deferred(
+                        render_fine_overlay, render_data["scan"], task_id, render_data["raw_path"],
+                        render_data["preview"], capture_id=render_data["capture_id"],
+                        image_name="精定位已提交应答叠加图",
+                        on_rendered=on_fine_rendered if self.ctx is not None else None,
+                    )
+                else:
+                    overlay = render_fine_overlay()
+                    if self.ctx is not None:
+                        self.ctx.publisher.publish("main", overlay, title=f"盘{tray_label} 精定位", batch_id=tray_label)
             except Exception as exc:
                 record_image_error(self.events, "精定位已提交应答叠加图", exc, bb.read("task_id"))
             bb.write("fine_render_data", None, self.name)
