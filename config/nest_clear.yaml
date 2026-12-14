@@ -195,7 +195,7 @@ vision:
     max_gray_ratio: 0.70  # 暗度相对背景上限，零表示关闭
     min_dark_frac: 0.15  # 暗像素占比下限，零表示关闭
   big_review:  # 大毛模式专用：检测参数覆盖、轮廓内窗判据及物理门后颜色复核
-    enabled: false
+    enabled: true
     min_saturation: 0.15
     min_absorbance_b_minus_r: 0.02
     black_max_gray_ratio: 0.45
