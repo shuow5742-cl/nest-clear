@@ -536,12 +536,14 @@ class Picture(tk.Label):
         return top
 
 
-def resize_home_picture(container, body, picture):
+def resize_home_picture(container, body, picture, *, max_width=None):
     height = body.winfo_height()
     if height <= 1:
         return
     width, original_height = picture.image.size if picture.image is not None else (4024, 3036)
     target = round(height * width / original_height) + 24
+    if max_width is not None:
+        target = min(target, max_width)
     if abs(container.winfo_width() - target) >= 2:
         container.configure(width=target)
 
@@ -802,17 +804,19 @@ class App:
         self.film_button = tk.Button(film_controls, text='主流程测试模式（菲林片）', padx=5,
                                      command=self.toggle_film_mode)
         self.film_button.grid(row=0, column=2)
-        mode_controls = tk.Frame(pick.master, bg=WHITE)
-        mode_controls.grid(row=1, column=1, sticky='ne', padx=(0, 8), pady=(2, 0))
+        mode_controls = tk.Frame(pick, bg=WHITE)
+        mode_controls.grid(row=1, column=0, sticky='e', pady=(2, 0))
         self.exposure_gate_button = tk.Button(mode_controls, text='裸露筛选（层下/难挑不挑）：关',
                                          command=self.toggle_exposure_gate)
-        self.exposure_gate_button.grid(row=0, column=0, sticky='e')
+        self.exposure_gate_button.grid(row=0, column=1)
         self.hair_mode_button = tk.Button(mode_controls, text='当前：小毛', command=self.toggle_hair_mode)
-        self.hair_mode_button.grid(row=1, column=0, sticky='e')
-        self.film_reason = self.label(mode_controls, '', fg=MUTED)
-        self.film_reason.grid(row=2, column=0, sticky='e')
-        self.covered_count_label = self.label(mode_controls, '', fg=MUTED)
-        self.covered_count_label.grid(row=3, column=0, sticky='e')
+        self.hair_mode_button.grid(row=0, column=0, padx=(0, 4))
+        mode_notes = tk.Frame(pick, bg=WHITE)
+        mode_notes.grid(row=2, column=0, sticky='e')
+        self.film_reason = self.label(mode_notes, '', fg=MUTED)
+        self.film_reason.grid(row=0, column=0, sticky='w')
+        self.covered_count_label = self.label(mode_notes, '', fg=MUTED)
+        self.covered_count_label.grid(row=0, column=1, sticky='w', padx=(8, 0))
         reply = self.card(left, '最近应答', 2, 0, columnspan=2)
         self.reply_table = self.table_widget(reply, ('时间', 'Task_ID', '功能码', '原因'),
                                              (150, 65, 85, 120), stretch=('原因',), height=5)
@@ -826,7 +830,9 @@ class App:
         image = self.card(image_container, '最新标注图 · 点击放大', 0, 0)
         picture = self.home_picture = self.picture(image, 'latest')
         def resize_image(_event=None):
-            resize_home_picture(image_container, image, picture)
+            if self.home.winfo_width() > 1:
+                available = max(1, self.home.winfo_width() - left.winfo_reqwidth())
+                resize_home_picture(image_container, image, picture, max_width=available)
         image.bind('<Configure>', resize_image)
         picture.aspect_changed = resize_image
         logs = self.card(self.home, '异常日志 · 双击查看详情', 1, 0, columnspan=2)
@@ -857,7 +863,7 @@ class App:
             full_height = left.winfo_reqheight() + 4 * (
                 max(30, natural_row) - max(current_row, natural_row))
             shortage = max(0, full_height + log_height - self.home.winfo_height())
-            row_height = max(22, 30 - (shortage + 3) // 4)
+            row_height = 22 if small else max(22, 30 - (shortage + 3) // 4)
             if current_row != row_height:
                 for index in range(4): device_content.rowconfigure(index, minsize=row_height)
                 for index in range(4): pick_content.rowconfigure(index, minsize=row_height)
@@ -870,6 +876,7 @@ class App:
                 self.home.rowconfigure(0, weight=int(compact))
                 left.rowconfigure(0, weight=int(compact))
                 layout_state['compact'] = compact
+            resize_image()
         self.home.bind('<Configure>', resize_home)
         left.bind('<Configure>', resize_home)
         logs.master.bind('<Configure>', resize_home)
