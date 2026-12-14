@@ -27,12 +27,12 @@ def tray_number(tray: str | None) -> str:
 
 
 def record_image_error(events: EventRecorder, image_name: str, exc: Exception,
-                       task_id: int | None = None) -> None:
+                       task_id: int | None = None, **context: Any) -> None:
     """记录画面异常；事件记录失败也不能阻断业务应答。"""
     reason = f"{image_name}失败：{type(exc).__name__}: {exc}"
     logger.error("%s，Task_ID=%s", reason, task_id)
     try:
-        events.emit("error", operation="image", image=image_name, task_id=task_id, reason=reason)
+        events.emit("error", operation="image", image=image_name, task_id=task_id, reason=reason, **context)
     except Exception:
         logger.exception("图像错误事件记录失败：%s", image_name)
 
@@ -108,7 +108,8 @@ class ImageArchive:
         if self.events.run_directory is not None and raw_path is None:
             if self.enabled:
                 self.events.emit("image_dropped", task_id=task_id, capture_id=capture_id,
-                                 kind="overlay", reason="raw_image_unavailable")
+                                 kind="overlay", reason="raw_image_unavailable",
+                                 **self.capture_context.get(capture_id, {}))
         else:
             self._submit(image, [], scan, task_id, raw_path, capture_id=capture_id)
         self.executor.submit(self._write_live, image.copy())
@@ -120,28 +121,39 @@ class ImageArchive:
                           image_name: str = "叠加图", fallback_fn: Any = None,
                           fallback_name: str = "兜底画面", on_rendered: Any = None,
                           on_failed: Any = None) -> None:
-        """在独立后台线程完成叠加图渲染后推送上位机并提交归档，避免阻塞 PLC 应答。"""
+        """在后台渲染和推送叠加图，兜底画面仅供归档。"""
+        context = dict(self.capture_context.get(capture_id, {
+            "request_func": self.events.request_func, "xid": self.events.xid, "tray_id": self.events.tray_id,
+        }), capture_id=capture_id)
+
         def run() -> None:
             overlay = None
+            primary_ok = False
             try:
                 overlay = render_fn()
+                primary_ok = overlay is not None
             except Exception as exc:
-                record_image_error(self.events, image_name, exc, task_id)
+                record_image_error(self.events, image_name, exc, task_id, **context)
                 if fallback_fn is not None:
                     try:
                         overlay = fallback_fn()
                     except Exception as fallback_exc:
-                        record_image_error(self.events, fallback_name, fallback_exc, task_id)
-            if overlay is None:
-                if on_failed is not None:
-                    on_failed()
-                return
-            if on_rendered is not None:
+                        record_image_error(self.events, fallback_name, fallback_exc, task_id, **context)
+            if primary_ok and on_rendered is not None:
                 try:
                     on_rendered(overlay)
                 except Exception as exc:
-                    record_image_error(self.events, image_name, exc, task_id)
-            self.rendered(overlay, scan, task_id, raw_path, preview=preview, capture_id=capture_id)
+                    record_image_error(self.events, image_name, exc, task_id, **context)
+            if overlay is not None:
+                try:
+                    self.rendered(overlay, scan, task_id, raw_path, preview=preview, capture_id=capture_id)
+                except Exception as exc:
+                    record_image_error(self.events, image_name, exc, task_id, **context)
+            if not primary_ok and on_failed is not None:
+                try:
+                    on_failed()
+                except Exception as exc:
+                    record_image_error(self.events, image_name, exc, task_id, **context)
 
         self.render_executor.submit(run)
 
@@ -250,8 +262,9 @@ class ImageArchive:
         kind = "raw" if targets is None else "overlay"
         capture_id = capture_id or self.capture_paths.get(raw_path or "")
         if capture_id and capture_id not in self.capture_context:
-            self.capture_context[capture_id] = {"request_func": self.events.request_func, "xid": self.events.xid}
-        context = self.capture_context.get(capture_id, {})
+            self.capture_context[capture_id] = {"request_func": self.events.request_func, "xid": self.events.xid,
+                                                "tray_id": self.events.tray_id}
+        context = self.capture_context.get(capture_id, {"tray_id": self.events.tray_id})
         if self.events.run_directory is not None and (stem or raw_path):
             if raw_path:
                 relative = Path(raw_path).with_name(Path(raw_path).name.replace("_raw.png", "_ovl.jpg"))
@@ -278,12 +291,13 @@ class ImageArchive:
             )
             return None
         try:
+            submitted = threading.Event()
             future = self.executor.submit(
                 self._write_with_context,
                 self.events.directory / relative,
                 image.copy(),
                 None if targets is None else list(targets),
-                capture_id, task_id, context,
+                capture_id, task_id, context, submitted,
             )
             future.add_done_callback(lambda future: self.slots.release())
         except Exception as exc:
@@ -291,14 +305,18 @@ class ImageArchive:
             record_image_error(self.events, str(relative), exc, task_id)
             self.events.emit("image_dropped", kind=kind, path=str(relative), scan_index=scan, task_id=task_id, capture_id=capture_id, reason=str(exc), **context)
             return None
-        if capture_id:
-            self.capture_paths[str(relative)] = capture_id
-        self.events.emit("image_submitted", kind=kind, path=str(relative), scan_index=scan, task_id=task_id, capture_id=capture_id, **context)
+        try:
+            if capture_id:
+                self.capture_paths[str(relative)] = capture_id
+            self.events.emit("image_submitted", kind=kind, path=str(relative), scan_index=scan, task_id=task_id, capture_id=capture_id, **context)
+        finally:
+            submitted.set()
         return str(relative)
 
     def _write_with_context(self, path: Path, image: Any, targets: list[Any] | None,
                             capture_id: str | None, task_id: int | None,
-                            context: dict[str, Any]) -> None:
+                            context: dict[str, Any], submitted: threading.Event) -> None:
+        submitted.wait()
         try:
             self._write(path, image, targets)
             data = path.read_bytes()
@@ -306,7 +324,7 @@ class ImageArchive:
                              path=str(path.relative_to(self.events.directory)), bytes=len(data),
                              sha1=hashlib.sha1(data).hexdigest()[:12], **context)
         except Exception as exc:
-            record_image_error(self.events, str(path), exc, task_id)
+            record_image_error(self.events, str(path), exc, task_id, **context)
             self.events.emit("image_dropped", capture_id=capture_id, task_id=task_id,
                              path=str(path.relative_to(self.events.directory)), reason=str(exc), **context)
 
@@ -364,3 +382,7 @@ class ImageArchive:
                     pass
             # GUI 后端可能卡住；守护线程不能阻止主程序退出。
             self.preview_thread.join(timeout=0.1)
+
+    def flush_render(self) -> None:
+        """等待已排队的覆盖图完成渲染和提交，磁盘写入仍在后台进行。"""
+        self.render_executor.submit(lambda: None).result()

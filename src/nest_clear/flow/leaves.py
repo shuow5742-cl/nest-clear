@@ -244,6 +244,7 @@ class WaitRequest(CallWorker):
         self._blackboard.write("pickacc_tool_id", pickacc_tool_id, self.name)
         self._blackboard.write("raw_path", None, self.name)
         self._blackboard.write("fine_render_data", None, self.name)
+        self._blackboard.write("coarse_render_submit", None, self.name)
         self._blackboard.write("capture_id", None, self.name)
         self._blackboard.write("capture_sequence", None, self.name)
         self._blackboard.write("started", self.clock(), self.name)
@@ -709,6 +710,10 @@ class CommitReply(Instant):
         if bb.read("depth_request", False) and committed_depth:
             committed_depth(func, details)
         self.events.request_pending = False
+        submit_coarse_render = bb.read("coarse_render_submit", None)
+        if submit_coarse_render is not None:
+            bb.write("coarse_render_submit", None, self.name)
+            submit_coarse_render()
         render_data = bb.read("fine_render_data")
         archive = getattr(self.events, "archive", None)
         if render_data:

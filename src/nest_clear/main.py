@@ -496,12 +496,12 @@ class Application:
             logger.error("就绪位 40932 清零失败：%s", exc)
             self.events.emit("error", operation="clear_algorithm_ready", reason=str(exc))
         self.io.close()
+        self.archive.close()
         self.summary.finish("interrupted", self.events.clock().isoformat(), self.events.monotonic())
         publisher.close()
         if publisher is not NOOP_PUBLISHER:
             stats = publisher.stats
             logger.info("关键帧推送统计：成功 %d，失败 %d，丢弃 %d", stats.sent, stats.failed, stats.dropped)
-        self.archive.close()
         self.events.emit("process_stop")
 
 

@@ -1,5 +1,6 @@
 """T226 大毛提速改动的单测：批量投影、并行异物/连通域、LUT 一致性与后台渲染。"""
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 import cv2
@@ -222,21 +223,48 @@ def test_image_archive_rendered_deferred_writes_overlay_and_runs_callbacks(tmp_p
     rendered_calls = []
     failed_calls = []
 
-    archive.rendered_deferred(
-        lambda: np.full((60, 80, 3), 42, np.uint8),
-        1, 1, raw, capture_id="c1",
-        on_rendered=lambda img: rendered_calls.append(int(img[0, 0, 0])),
-    )
-    archive.rendered_deferred(
-        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
-        2, 2, None, capture_id="c2",
-        on_failed=lambda: failed_calls.append(True),
-    )
-    archive.close()
+    def fail_render():
+        raise RuntimeError("render failed")
 
-    assert rendered_calls == [42]
-    assert failed_calls == [True]
+    def fail_callback():
+        failed_calls.append(True)
+        raise RuntimeError("fallback notification failed")
+
+    archive.rendered_deferred(
+        fail_render,
+        1, 1, raw, capture_id="c1",
+        fallback_fn=lambda: np.full((60, 80, 3), 42, np.uint8),
+        on_rendered=lambda img: rendered_calls.append(int(img[0, 0, 0])),
+        on_failed=lambda: failed_calls.append("fallback"),
+    )
+    archive.rendered_deferred(
+        fail_render,
+        2, 2, None, capture_id="c2",
+        on_failed=fail_callback,
+    )
+    archive.flush_render()
+    events.emit("tray_end")
+    archive.executor.submit(lambda: None).result()
+    assert rendered_calls == []
+    assert failed_calls == ["fallback", True]
     ovl_path = tmp_path / raw.replace("_raw.png", "_ovl.jpg")
     assert ovl_path.exists()
     loaded = cv2.imread(str(ovl_path))
     assert loaded is not None and 38 <= int(loaded[0, 0, 0]) <= 46
+    events_path = events.run_directory / "events.jsonl"
+    rows = [json.loads(line) for line in events_path.read_text().splitlines()]
+    overlay_rows = [row for row in rows if row.get("path") == str(ovl_path.relative_to(tmp_path))]
+    assert [row["event"] for row in overlay_rows] == ["image_submitted", "image_written"]
+    assert all(row["tray_id"] == events.tray_id and row["xid"] == 1 for row in overlay_rows)
+    end = next(row for row in rows if row["event"] == "tray_end")
+    assert overlay_rows[0]["seq_event"] < end["seq_event"]
+    assert any(row["event"] == "error" and "fallback notification failed" in row["reason"] for row in rows)
+
+    archive.rendered_deferred(
+        lambda: np.full((60, 80, 3), 90, np.uint8),
+        1, 1, raw, capture_id="c1",
+        on_rendered=lambda img: rendered_calls.append(int(img[0, 0, 0])),
+    )
+    archive.close()
+    assert rendered_calls == [90]
+    assert int(cv2.imread(str(ovl_path))[0, 0, 0]) == 90

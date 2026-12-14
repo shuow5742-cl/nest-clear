@@ -80,6 +80,9 @@ class TraySummary:
         if self.data is None:
             return
         d = self.data
+        if event.startswith("image_") or (event == "error" and row.get("operation") == "image"):
+            if row["tray_id"] != d["tray_id"]:
+                return
         d["last_mono"] = row["mono"]
         d["last_ts"] = row["ts"]
         if event == "detection":

@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError, asdict, replace
 import json
 from pathlib import Path
 import pickle
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,6 +14,7 @@ import pytest
 import yaml
 
 from nest_clear.config import ForeignDetectorConfig, ForeignPickConfig, _foreign_detector_config, load_config
+from nest_clear.flow.leaves import CommitReply
 from nest_clear.flow.picking import FinishCapture
 from nest_clear.flow.work_cycle import WorkCycle
 from nest_clear.guard import GuardError
@@ -122,7 +124,7 @@ def _hair(x, y, width, height):
                          0.4, 0.8, None, "test")
 
 
-def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, monkeypatch, caplog):
+def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, monkeypatch, caplog, tmp_path):
     image, _ = scene
     cv2.circle(image, (125, 140), 5, (62, 120, 166), -1)
     # 第二个棕点仍在多边形内，腐蚀后应被排除。
@@ -146,11 +148,17 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
         bb = {"actual": pose, "capture_id": "capture", "task_id": 1, "request_func": 20,
               "work_cycle": cycle, "work_action": "coarse", "detection": result, "image": image}
         finish = FinishCapture(SimpleNamespace(events=events, publisher=publisher,
-                                               config=SimpleNamespace(vision=config), calibration=cal))
+                                               config=SimpleNamespace(vision=config, record_directory=tmp_path),
+                                               calibration=cal))
         finish._blackboard = SimpleNamespace(read=bb.get, write=lambda key, value, _: bb.__setitem__(key, value))
         finish.perform()
         (row,) = [call.kwargs for call in events.emit.call_args_list if call.args == ("detection",)]
         reply = (bb["reply_func"], bb["reply_coordinates"])
+        publisher.publish.assert_not_called()
+        bb["started"] = time.monotonic()
+        commit = CommitReply(events, finish.ctx)
+        commit._blackboard = finish._blackboard
+        commit.perform()
         publisher.publish.assert_called_once()
         if config.foreign_detector.enabled and "foreign_error" not in result:
             overlay = publisher.publish.call_args.args[1]

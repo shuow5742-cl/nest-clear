@@ -2,6 +2,7 @@
 import logging
 from collections import Counter
 from contextlib import contextmanager
+from copy import copy
 import math
 from datetime import datetime
 from pathlib import Path
@@ -168,6 +169,7 @@ def _reset_tray_blackboard(bb: Any, writer: str) -> None:
         "tool_index": 0,
         "last_action": 0,
         "fine_render_data": None,
+        "coarse_render_submit": None,
         "reply_coordinates": {},
         "reply_tool": None,
         "image": None,
@@ -183,10 +185,13 @@ def _reset_tray_blackboard(bb: Any, writer: str) -> None:
 
 def finish_tray(events: Any, bb: Any, cycle: WorkCycle | None, *, record_directory: Any = None) -> None:
     """幂等完成一盘收尾：结清待判挑取、清理菲林活动盘标记并发出一次 tray_end。"""
+    if cycle is not None and getattr(cycle, "tray_ended", False):
+        return
+    flush_render = getattr(getattr(events, "archive", None), "flush_render", None)
+    if flush_render is not None:
+        flush_render()
     directory = record_directory if record_directory is not None else getattr(events, "directory", None)
     if cycle is not None:
-        if getattr(cycle, "tray_ended", False):
-            return
         cycle.pending()
         from nest_clear.film_mode import end_tray
         try:
@@ -666,8 +671,10 @@ class FinishCapture(Instant):
                         if cycle.targets:
                             selected = cycle.targets[0]
                     image_arr = bb.read("image")
-                    obs_snap = tuple(observations)
-                    targets_snap = tuple(cycle.targets)
+                    snapshots = {id(obs): copy(obs) for obs in (*observations, *cycle.targets)}
+                    obs_snap = tuple(snapshots[id(obs)] for obs in observations)
+                    targets_snap = tuple(snapshots[id(obs)] for obs in cycle.targets)
+                    selected = snapshots[id(selected)] if selected is not None else None
                     ignore_regions = self.ctx.config.vision.ignore_regions_px
                     pick_region = self.ctx.config.vision.pick_region_mm
                     pose_snap = bb.read("actual")
@@ -694,36 +701,39 @@ class FinishCapture(Instant):
                                       film_window=film_window, coarse_boxes=coarse_boxes,
                                       exposure_gate=exposure_gate_enabled)
 
-                    if archive:
-                        def on_rendered(rendered_img):
-                            if pushing:
-                                if terminal:
-                                    publish_result(self.ctx, conclusion, tray_label, passed=passed, image=rendered_img)
-                                else:
-                                    self.ctx.publisher.publish("main", rendered_img, title=title, batch_id=tray_label)
+                    def on_rendered(rendered_img):
+                        if terminal:
+                            publish_result(self.ctx, conclusion, tray_label, passed=passed, image=rendered_img)
+                        else:
+                            self.ctx.publisher.publish("main", rendered_img, title=title, batch_id=tray_label)
 
-                        def on_failed():
-                            if terminal and pushing:
-                                publish_result(self.ctx, conclusion, tray_label, passed=passed)
-
-                        archive.rendered_deferred(
-                            render_coarse_overlay, scan_idx, task_id, raw_path,
-                            preview_win, capture_id=capture_id,
-                            image_name=f"{stage}叠加图 {raw_path}",
-                            fallback_fn=render_coarse_fallback, fallback_name="粗拍信息栏",
-                            on_rendered=on_rendered if pushing else None,
-                            on_failed=on_failed if (terminal and pushing) else None,
-                        )
+                    def on_failed():
                         if terminal and pushing:
-                            conclusion_queued = True
-                    else:
-                        overlay = render_coarse_overlay()
-                        if pushing:
-                            if terminal:
-                                publish_result(self.ctx, conclusion, tray_label, passed=passed, image=overlay)
-                                conclusion_queued = True
-                            else:
-                                self.ctx.publisher.publish("main", overlay, title=title, batch_id=tray_label)
+                            try:
+                                publish_result(self.ctx, conclusion, tray_label, passed=passed)
+                            except Exception as exc:
+                                record_image_error(self.ctx.events, conclusion, exc, task_id)
+
+                    image_name = f"{stage}叠加图 {raw_path}"
+
+                    def submit_coarse_render():
+                        try:
+                            if archive:
+                                archive.rendered_deferred(
+                                    render_coarse_overlay, scan_idx, task_id, raw_path,
+                                    preview_win, capture_id=capture_id,
+                                    image_name=image_name, fallback_fn=render_coarse_fallback,
+                                    fallback_name="粗拍信息栏", on_rendered=on_rendered if pushing else None,
+                                    on_failed=on_failed if terminal and pushing else None,
+                                )
+                            elif pushing:
+                                on_rendered(render_coarse_overlay())
+                        except Exception as exc:
+                            record_image_error(self.ctx.events, image_name, exc, task_id)
+                            on_failed()
+
+                    bb.write("coarse_render_submit", submit_coarse_render, self.name)
+                    conclusion_queued = terminal and pushing
                 else:
                     import cv2
                     import numpy as np
@@ -757,7 +767,7 @@ class FinishCapture(Instant):
                                               foreign_display=foreign_display, foreign_boxes=foreign_boxes)
                 if pushing and film:
                     tray = str(info["tray"] or cycle.tray)
-                    label = "粗拍" if stage == "coarse" else "精拍"
+                    label = f"粗拍 第{reply.event['coarse_shots']}拍" if stage == "coarse" else "精拍"
                     title = f"盘{tray} 菲林 {label}"
                     if terminal:
                         publish_result(self.ctx, conclusion, tray, passed=reply.func_code == 9, image=overlay)

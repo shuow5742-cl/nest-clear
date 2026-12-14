@@ -425,6 +425,12 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
         def rendered(self, image, *args, **kwargs):
             order.append(("archive", image))
 
+        def rendered_deferred(self, render_fn, *args, on_rendered=None, **kwargs):
+            image = render_fn()
+            if on_rendered is not None:
+                on_rendered(image)
+            self.rendered(image)
+
     class FlowEvents(Events):
         def emit(self, event, **kwargs):
             super().emit(event, **kwargs)
@@ -461,11 +467,15 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
     for leaf in (finish, commit):
         leaf._blackboard = board
     finish.perform()
-    assert [row[0] for row in order] == ["publish", "archive"]
-    coarse = order[0]
+    assert [row[0] for row in order] == (["publish", "archive"] if film else [])
+    board.data.update(committed_func=board.read("reply_func"), started=time.monotonic())
+    commit.perform()
+    assert [row[0] for row in order] == (["publish", "archive", "reply"] if film else ["reply", "publish", "archive"])
+    coarse = next(row for row in order if row[0] == "publish")
     assert coarse[3:] == ("main", f"盘test {'菲林 ' if film else ''}粗拍 第1拍", "test")
     assert not np.any(np.all(coarse[1] == FINE_VIEW_COLOR, axis=2))
-    assert coarse[1] is order[1][1] and not np.shares_memory(coarse[1], image)
+    assert coarse[1] is next(row[1] for row in order if row[0] == "archive")
+    assert not np.shares_memory(coarse[1], image)
 
     order.clear()
     cycle.begin_fine("fine", 2, 20)
@@ -489,10 +499,11 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
     if film:
         assert np.array_equal(fine[1][253, 334], (255, 255, 255))
     elif committed == 3:
-        assert np.array_equal(fine[1][265, 350], (255, 255, 0))
+        assert np.array_equal(fine[1][265, 358], (255, 255, 0))
+        assert np.array_equal(fine[1][265, 350], image[265, 350])
     else:
         assert order[0] == ("reply", 999)
-        assert not np.array_equal(fine[1][265, 350], (255, 255, 0))
+        assert not np.array_equal(fine[1][265, 358], (255, 255, 0))
         return
 
     cycle.mark_done(3, 0)
@@ -502,8 +513,12 @@ def test_work_and_film_capture_push(film, committed, tmp_path):
     board.data.update(work_action="coarse", detection={"observations": [observation()]},
                       capture_id="review", task_id=4)
     finish.perform()
-    assert [row[0] for row in order] == ["publish", "archive"]
-    assert order[0][4] == ("盘test 菲林 完成" if film else "盘test 挑毛 完成")
+    assert [row[0] for row in order] == (["publish", "archive"] if film else [])
+    board.data.update(committed_func=board.read("reply_func"), started=time.monotonic())
+    commit.perform()
+    assert [row[0] for row in order] == (["publish", "archive", "reply"] if film else ["reply", "publish", "archive"])
+    conclusion = next(row for row in order if row[0] == "publish")
+    assert conclusion[4] == ("盘test 菲林 完成" if film else "盘test 挑毛 完成")
     assert np.array_equal(coarse[1], coarse[2]) and np.array_equal(fine[1], fine[2])
     assert np.all(image == 160)
 
