@@ -182,7 +182,7 @@ def test_review_candidate_missing_background_fails_closed():
 def test_big_review_rejects_glare_bg_and_blurry_shadow_gradient(calibration, tmp_path):
     cfg = load_config(CONFIG, require_tools=False)
     assert cfg.vision.big_review.max_bg_gray_median == pytest.approx(210.0)
-    assert cfg.vision.big_review.min_edge_gradient_per_mm == pytest.approx(192.0)
+    assert cfg.vision.big_review.min_edge_gradient_per_mm is None  # 生产配置暂不启用梯度门
 
     # 1) Glare-adjacent shadow: bright surrounding ring (> 210) even when gray_ratio <= 0.45.
     glare = np.full((360, 480, 3), 240, np.uint8)
@@ -197,7 +197,9 @@ def test_big_review_rejects_glare_bg_and_blurry_shadow_gradient(calibration, tmp
     diffuse = cv2.GaussianBlur(diffuse, (0, 0), 12.0)
     diffuse_cand = _candidate(poly, gray_ratio=0.70, dark_frac=0.25)
     assert edge_normal_gradient_per_mm(diffuse, diffuse_cand, 0.0262) < 192.0
-    assert review_candidate(diffuse, diffuse_cand, 26.2, cfg.vision.big_review) == "big_review_edge_gradient"
+    assert review_candidate(diffuse, diffuse_cand, 26.2, cfg.vision.big_review) != "big_review_edge_gradient"
+    grad_on = replace(cfg.vision.big_review, min_edge_gradient_per_mm=192.0)
+    assert review_candidate(diffuse, diffuse_cand, 26.2, grad_on) == "big_review_edge_gradient"
 
     # 3) Config validation for the two new thresholds.
     data = yaml.safe_load(CONFIG.read_text())
