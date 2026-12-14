@@ -232,6 +232,8 @@ class BigReviewConfig:
     min_saturation: float = 0.15
     min_absorbance_b_minus_r: float = 0.02
     black_max_gray_ratio: float = 0.45
+    max_bg_gray_median: float | None = None
+    min_edge_gradient_per_mm: float | None = None
     hair_detector: HairDetectConfig | None = None
 
 
@@ -871,10 +873,13 @@ def _big_review_config(value: Any, base_hair: dict) -> BigReviewConfig:
         "min_saturation": defaults.min_saturation,
         "min_absorbance_b_minus_r": defaults.min_absorbance_b_minus_r,
         "black_max_gray_ratio": defaults.black_max_gray_ratio,
+        "max_bg_gray_median": defaults.max_bg_gray_median,
+        "min_edge_gradient_per_mm": defaults.min_edge_gradient_per_mm,
         "hair_detector": {},
         **value,
     } if isinstance(value, dict) else value,
-        path, ["enabled", "min_saturation", "min_absorbance_b_minus_r", "black_max_gray_ratio", "hair_detector"])
+        path, ["enabled", "min_saturation", "min_absorbance_b_minus_r", "black_max_gray_ratio",
+               "max_bg_gray_median", "min_edge_gradient_per_mm", "hair_detector"])
     if type(values["enabled"]) is not bool:
         _fail(path + ".enabled", "应为布尔值")
     saturation = _number(values["min_saturation"], path + ".min_saturation")
@@ -884,11 +889,19 @@ def _big_review_config(value: Any, base_hair: dict) -> BigReviewConfig:
     black_gray = _number(values["black_max_gray_ratio"], path + ".black_max_gray_ratio")
     if not 0 <= black_gray <= 1:
         _fail(path + ".black_max_gray_ratio", "应在 0 到 1 之间")
+    max_bg = values["max_bg_gray_median"]
+    if max_bg is not None:
+        max_bg = _number(max_bg, path + ".max_bg_gray_median")
+        if not 0 < max_bg <= 255:
+            _fail(path + ".max_bg_gray_median", "应在 0 到 255 之间")
+    min_grad = values["min_edge_gradient_per_mm"]
+    if min_grad is not None:
+        min_grad = _number(min_grad, path + ".min_edge_gradient_per_mm", True)
     overrides = values["hair_detector"]
     if not isinstance(overrides, dict):
         _fail(path + ".hair_detector", "应为映射")
     hair = _hair_config({**base_hair, **overrides}, path + ".hair_detector") if overrides else None
-    return BigReviewConfig(values["enabled"], saturation, absorbance, black_gray, hair)
+    return BigReviewConfig(values["enabled"], saturation, absorbance, black_gray, max_bg, min_grad, hair)
 
 
 def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:

@@ -17,6 +17,7 @@ from nest_clear.vision.modes.big import BigHairMode
 from nest_clear.vision.modes.big_review import (
     absorbance_b_minus_r,
     contour_in_window,
+    edge_normal_gradient_per_mm,
     review_candidate,
     saturation_median,
 )
@@ -176,3 +177,39 @@ def test_review_candidate_missing_background_fails_closed():
     cand = _candidate([(0, 0), (29, 0), (29, 29), (0, 29)], gray_ratio=0.70)
     cfg = BigReviewConfig(enabled=True, min_saturation=0.15, min_absorbance_b_minus_r=0.02, black_max_gray_ratio=0.45)
     assert review_candidate(image, cand, 26.2, cfg) == "big_review_absorbance"
+
+
+def test_big_review_rejects_glare_bg_and_blurry_shadow_gradient(calibration, tmp_path):
+    cfg = load_config(CONFIG, require_tools=False)
+    assert cfg.vision.big_review.max_bg_gray_median == pytest.approx(210.0)
+    assert cfg.vision.big_review.min_edge_gradient_per_mm == pytest.approx(192.0)
+
+    # 1) Glare-adjacent shadow: bright surrounding ring (> 210) even when gray_ratio <= 0.45.
+    glare = np.full((360, 480, 3), 240, np.uint8)
+    poly = [(140, 150), (300, 150), (300, 174), (140, 174)]
+    cv2.fillPoly(glare, [np.asarray(poly, np.int32)], (55, 80, 105))
+    glare_cand = _candidate(poly, gray_ratio=0.40, dark_frac=0.40)
+    assert review_candidate(glare, glare_cand, 26.2, cfg.vision.big_review) == "big_review_glare_bg"
+
+    # 2) Soft diffuse shadow: blurred boundary has low normal gradient (< 192 / mm).
+    diffuse = np.full((360, 480, 3), 140, np.uint8)
+    cv2.fillPoly(diffuse, [np.asarray(poly, np.int32)], (60, 90, 120))
+    diffuse = cv2.GaussianBlur(diffuse, (0, 0), 12.0)
+    diffuse_cand = _candidate(poly, gray_ratio=0.70, dark_frac=0.25)
+    assert edge_normal_gradient_per_mm(diffuse, diffuse_cand, 0.0262) < 192.0
+    assert review_candidate(diffuse, diffuse_cand, 26.2, cfg.vision.big_review) == "big_review_edge_gradient"
+
+    # 3) Config validation for the two new thresholds.
+    data = yaml.safe_load(CONFIG.read_text())
+    data["vision"]["big_review"]["max_bg_gray_median"] = 300.0
+    bad_bg = tmp_path / "bad_bg.yaml"
+    bad_bg.write_text(yaml.safe_dump(data))
+    with pytest.raises(GuardError, match="vision.big_review.max_bg_gray_median"):
+        load_config(bad_bg, require_tools=False)
+
+    data["vision"]["big_review"]["max_bg_gray_median"] = 210.0
+    data["vision"]["big_review"]["min_edge_gradient_per_mm"] = -1.0
+    bad_grad = tmp_path / "bad_grad.yaml"
+    bad_grad.write_text(yaml.safe_dump(data))
+    with pytest.raises(GuardError, match="vision.big_review.min_edge_gradient_per_mm"):
+        load_config(bad_grad, require_tools=False)

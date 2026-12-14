@@ -49,6 +49,8 @@ def gate_reason_text(reason: str | None, source: str) -> str | None:
     return {"short": "过短", "small": "面积过小", "thin": "过细", "pale": "颜色过浅",
             "big_review_saturation": "大毛复核饱和度不足",
             "big_review_absorbance": "大毛复核蓝红吸光不足",
+            "big_review_glare_bg": "大毛复核背景反光过亮",
+            "big_review_edge_gradient": "大毛复核边缘梯度不足",
             "covered": "层下", "hard": "难挑", "not_hair": "不是毛", "tiny": "太小不挑",
             "edge": "疑似燕窝边缘", "clump": "缩成一团", "not_foreign": "非异物"}.get(reason, reason)
 

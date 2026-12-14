@@ -41,7 +41,30 @@ def _polygon_roi(image: np.ndarray, candidate: HairCandidate, pad_px: int):
     pixels = roi[inside]
     if not len(pixels):
         return None
-    return roi, mask, pixels, (left, top, right, bottom)
+    return roi, mask, inside, pixels, (left, top, right, bottom)
+
+
+def _ring_region(image: np.ndarray, candidate: HairCandidate, scale_mm: float, *,
+                 film_mask: np.ndarray | None = None):
+    """提取候选 ROI、轮廓内像素与 0.2–0.8 mm 背景环带掩膜。"""
+    if not math.isfinite(scale_mm) or scale_mm <= 0:
+        return None
+    pad_px = math.ceil(0.8 / scale_mm) + 3
+    region = _polygon_roi(image, candidate, pad_px)
+    if region is None:
+        return None
+    roi, mask, inside, pixels, (left, top, right, bottom) = region
+    bg_dist = cv2.distanceTransform(1 - mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1] * scale_mm
+    ring = (bg_dist > 0.2) & (bg_dist <= 0.8)
+    if film_mask is not None:
+        ring &= film_mask[top:bottom, left:right] != 0
+    return roi, inside, pixels, ring, (left, top, right, bottom)
+
+
+def _saturation_from_pixels(pixels: np.ndarray) -> float:
+    peak = pixels.max(axis=1)
+    saturation = np.divide(peak - pixels.min(axis=1), peak, out=np.zeros(len(peak)), where=peak != 0)
+    return float(np.median(saturation))
 
 
 def saturation_median(image: np.ndarray, candidate: HairCandidate) -> float | None:
@@ -49,26 +72,50 @@ def saturation_median(image: np.ndarray, candidate: HairCandidate) -> float | No
     region = _polygon_roi(image, candidate, 0)
     if region is None:
         return None
-    _, _, pixels, _ = region
-    peak = pixels.max(axis=1)
-    saturation = np.divide(peak - pixels.min(axis=1), peak, out=np.zeros(len(peak)), where=peak != 0)
-    return float(np.median(saturation))
+    _, _, _, pixels, _ = region
+    return _saturation_from_pixels(pixels)
+
+
+def _edge_gradient_from_roi(gray_roi: np.ndarray, inside: np.ndarray, scale_mm: float,
+                            bounds: tuple[int, int, int, int], image_shape: tuple[int, ...]) -> float | None:
+    left, top, _, _ = bounds
+    gx = cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3, scale=1 / 8)
+    gy = cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3, scale=1 / 8)
+    contours, _ = cv2.findContours(inside.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    strengths = []
+    for contour in contours:
+        xy = contour[:, 0, :]
+        tangent = np.roll(xy, -2, axis=0) - np.roll(xy, 2, axis=0)
+        norm = np.linalg.norm(tangent, axis=1)
+        valid = ((norm > 0) & (xy[:, 0] + left > 0) & (xy[:, 0] + left < image_shape[1] - 1)
+                 & (xy[:, 1] + top > 0) & (xy[:, 1] + top < image_shape[0] - 1))
+        x, y = xy[valid].T
+        tx, ty = tangent[valid].T
+        if len(x):
+            strengths.append(np.abs(-ty * gx[y, x] + tx * gy[y, x]) / norm[valid])
+    if not strengths:
+        return None
+    return float(np.median(np.concatenate(strengths)) / scale_mm)
+
+
+def edge_normal_gradient_per_mm(image: np.ndarray, candidate: HairCandidate, scale_mm: float) -> float | None:
+    """按候选轮廓法向梯度中位数（灰度/mm）衡量边缘清晰度，滤除模糊暗影。"""
+    if not math.isfinite(scale_mm) or scale_mm <= 0:
+        return None
+    region = _polygon_roi(image, candidate, 2)
+    if region is None:
+        return None
+    roi, _, inside, _, bounds = region
+    return _edge_gradient_from_roi(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), inside, scale_mm, bounds, image.shape)
 
 
 def absorbance_b_minus_r(image: np.ndarray, candidate: HairCandidate, scale_mm: float, *,
                          film_mask: np.ndarray | None = None) -> float | None:
     """比较候选轮廓与周围环带背景的蓝红吸光差 A_B - A_R。"""
-    if not math.isfinite(scale_mm) or scale_mm <= 0:
-        return None
-    pad_px = math.ceil(0.8 / scale_mm) + 3
-    region = _polygon_roi(image, candidate, pad_px)
+    region = _ring_region(image, candidate, scale_mm, film_mask=film_mask)
     if region is None:
         return None
-    roi, mask, pixels, (left, top, right, bottom) = region
-    bg_dist = cv2.distanceTransform(1 - mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1] * scale_mm
-    ring = (bg_dist > 0.2) & (bg_dist <= 0.8)
-    if film_mask is not None:
-        ring &= film_mask[top:bottom, left:right] != 0
+    roi, _, pixels, ring, _ = region
     bg = roi[ring]
     if not len(bg):
         return None
@@ -80,13 +127,47 @@ def absorbance_b_minus_r(image: np.ndarray, candidate: HairCandidate, scale_mm: 
 
 def review_candidate(image: np.ndarray, candidate: HairCandidate, scale_um_per_px: float,
                      review: BigReviewConfig, *, film_mask: np.ndarray | None = None) -> str | None:
-    """以饱和度主门、蓝红吸光差及极暗黑毛旁路复核候选，返回拒绝原因或 None。"""
-    saturation = saturation_median(image, candidate)
-    if saturation is None or saturation < review.min_saturation:
+    """以饱和度、反光背景、边缘梯度及蓝红吸光差（极暗黑毛旁路）复核候选，返回拒绝原因或 None。"""
+    scale_mm = scale_um_per_px / 1000.0
+    need_ring = (review.max_bg_gray_median is not None
+                 or review.min_edge_gradient_per_mm is not None
+                 or candidate.gray_ratio is None
+                 or candidate.gray_ratio > review.black_max_gray_ratio)
+    if not need_ring:
+        sat = saturation_median(image, candidate)
+        return "big_review_saturation" if sat is None or sat < review.min_saturation else None
+    region = _ring_region(image, candidate, scale_mm, film_mask=film_mask)
+    if region is None:
+        sat = saturation_median(image, candidate)
+        if sat is None or sat < review.min_saturation:
+            return "big_review_saturation"
+        if review.min_edge_gradient_per_mm is not None:
+            return "big_review_edge_gradient"
+        if review.max_bg_gray_median is not None:
+            return "big_review_glare_bg"
+        return "big_review_absorbance"
+    roi, inside, pixels, ring, bounds = region
+    if _saturation_from_pixels(pixels) < review.min_saturation:
         return "big_review_saturation"
+    if review.min_edge_gradient_per_mm is not None:
+        grad = _edge_gradient_from_roi(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), inside, scale_mm, bounds, image.shape)
+        if grad is None or grad < review.min_edge_gradient_per_mm:
+            return "big_review_edge_gradient"
+    bg = roi[ring]
+    if review.max_bg_gray_median is not None:
+        if not len(bg):
+            return "big_review_glare_bg"
+        gray_bg = cv2.cvtColor(bg.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).ravel()
+        if float(np.median(gray_bg)) > review.max_bg_gray_median:
+            return "big_review_glare_bg"
     if candidate.gray_ratio is not None and candidate.gray_ratio <= review.black_max_gray_ratio:
         return None
-    absorbance = absorbance_b_minus_r(image, candidate, scale_um_per_px / 1000.0, film_mask=film_mask)
-    if absorbance is None or absorbance < review.min_absorbance_b_minus_r:
+    if not len(bg):
+        return "big_review_absorbance"
+    med_px = np.median(pixels, axis=0)
+    med_bg = np.median(bg, axis=0)
+    absorbance = float(math.log((med_bg[0] + 2.0) / (med_px[0] + 2.0))
+                       - math.log((med_bg[2] + 2.0) / (med_px[2] + 2.0)))
+    if absorbance < review.min_absorbance_b_minus_r:
         return "big_review_absorbance"
     return None
