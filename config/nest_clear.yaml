@@ -200,8 +200,8 @@ vision:
     min_absorbance_b_minus_r: 0.02
     black_max_gray_ratio: 0.45
     hair_detector:
-      min_area_mm2: 1.2  # 12-13 临时：回到一代面积门（T224 标注数据得 1.23，T225 正式换算前先用）
-      min_width_mm: 0.30  # 12-13 临时：T224 标注数据正负例中点 0.30（一代 0.35）
+      min_area_mm2: 1.2  # 一代物理面积门，T225 换算：面积测量偏差 0.99×，沿用 1.2
+      min_width_mm: 0.28  # 一代 0.35 × 新分辨率宽度测量偏差 0.77（T225：骨架测地线长偏长致等效宽偏小）≈0.28；0.28–0.30 在现有数据上结果相同
       max_gray_ratio: 0.90
       min_dark_frac: 0.04
       hair_dark_max: 60

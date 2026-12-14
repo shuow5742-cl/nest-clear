@@ -64,7 +64,8 @@ def signature(results):
 
 
 def test_big_hair_golden(config, scene):
-    coarse, fine = capture(config, scene, "big")
+    legacy = replace(config, vision=replace(config.vision, big_review=replace(config.vision.big_review, enabled=False)))
+    coarse, fine = capture(legacy, scene, "big")
     expected = [
         ((235., 228., 394., 253.), "cv-dark", (314., 240.), (-.1572, 0., 26.2), "eligible", None),
         ((558., 181., 610., 335.), "cv-dark", (584., 258.), (6.9168, .4716, 26.2), "eligible", None),
@@ -86,9 +87,10 @@ def test_big_fine_roi_null_preserves_full_detection(config, scene):
     image, _ = scene
     # The selected contour extends past the ROI while a separate hair stays outside it.
     cv2.line(image, (90, 234), (250, 238), (15, 15, 15), 19)
-    full = replace(config, vision=replace(config.vision, big_fine_roi_mm=None))
-    off = replace(config, vision=replace(config.vision, big_fine_roi_mm=0))
-    local = replace(config, vision=replace(config.vision, big_fine_roi_mm=4))
+    legacy = replace(config, vision=replace(config.vision, big_review=replace(config.vision.big_review, enabled=False)))
+    full = replace(legacy, vision=replace(legacy.vision, big_fine_roi_mm=None))
+    off = replace(legacy, vision=replace(legacy.vision, big_fine_roi_mm=0))
+    local = replace(legacy, vision=replace(legacy.vision, big_fine_roi_mm=4))
     full_results = capture(full, scene, "big")
     coarse, fine = full_results
     assert signature(capture(off, scene, "big")) == signature(full_results)
@@ -217,7 +219,8 @@ def test_legacy_configuration_keeps_small_hair_behavior(tmp_path):
 
 def test_fine_render_keeps_pick_center_clear(config, scene):
     image, cal = scene
-    _, fine = capture(config, scene, "big")
+    legacy = replace(config, vision=replace(config.vision, big_review=replace(config.vision.big_review, enabled=False)))
+    _, fine = capture(legacy, scene, "big")
     result = fine["fine_result"]
     x, y = map(round, result.pick_uv)
     output = render_fine(image, fine["observations"], result, POSE, cal, 4., coarse_uv=(x + 6, y))

@@ -81,6 +81,8 @@ def _frame(image, calibration, candidates, *, crop=None, location=None):
 
 def test_big_review_disabled_preserves_legacy_behavior(calibration):
     cfg = load_config(CONFIG, require_tools=False)
+    # 生产配置已打开 big_review；这里显式关闭，检验关闭时与原链路一致。
+    cfg = replace(cfg, vision=replace(cfg.vision, big_review=replace(cfg.vision.big_review, enabled=False)))
     assert cfg.vision.big_review.enabled is False
     assert cfg.vision.big_hair_detector == cfg.vision.hair_detector
 
