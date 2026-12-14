@@ -91,6 +91,11 @@ class HairDetector:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         return detect_candidates(image, self.config)
 
+    def detect_roi(self, image: np.ndarray, roi: tuple[int, int, int, int]) -> list[HairCandidate]:
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        return detect_candidates(image, self.config, roi=roi)
+
 
 class VisionWorker(AsyncRequestWorker):
     """为每帧计算物理门、挑后结果和已尝试过滤，不阻塞行为树 tick。"""
@@ -233,8 +238,9 @@ class VisionWorker(AsyncRequestWorker):
         def assign_responsibility(observations):
             self._assign_responsibility(observations, payload)
 
+        detect_roi = detector.detect_roi if stage == "fine" and isinstance(mode, BigHairMode) and isinstance(detector, HairDetector) else None
         frame = HairFrame(image, pose, self.calibration, crop, location, detector.detect, scaled_config,
-                          frame_scale, self._ignored, assign_responsibility, apply_exposure, cycle)
+                          frame_scale, self._ignored, assign_responsibility, apply_exposure, cycle, detect_roi)
         result = mode.coarse(frame) if stage == "coarse" else mode.fine(frame)
         if location is not None:
             result.update(film_window=window_event, film_window_outline=location)

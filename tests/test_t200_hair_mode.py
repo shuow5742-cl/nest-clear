@@ -82,6 +82,26 @@ def test_big_hair_golden(config, scene):
     assert selected.target_xyz == (-.7598, -.0262, 26.2)
 
 
+def test_big_fine_roi_null_preserves_full_detection(config, scene):
+    image, _ = scene
+    # The selected contour extends past the ROI while a separate hair stays outside it.
+    cv2.line(image, (90, 234), (250, 238), (15, 15, 15), 19)
+    full = replace(config, vision=replace(config.vision, big_fine_roi_mm=None))
+    off = replace(config, vision=replace(config.vision, big_fine_roi_mm=0))
+    local = replace(config, vision=replace(config.vision, big_fine_roi_mm=4))
+    full_results = capture(full, scene, "big")
+    coarse, fine = full_results
+    assert signature(capture(off, scene, "big")) == signature(full_results)
+    assert "fine_roi" not in fine
+    assert fine["observations"] == coarse["observations"]
+    local_results = capture(local, scene, "big")
+    local_fine = local_results[1]
+    assert signature(local_results)[0] == signature(full_results)[0]
+    assert local_fine["fine_result"] == fine["fine_result"]
+    assert len(local_fine["observations"]) < len(fine["observations"])
+    assert fine["fine_result"].candidate.bbox[0] < local_fine["fine_roi"]["bbox_px"][0]
+
+
 def test_mode_parameters_are_independent(config, scene):
     vision = config.vision
     small = vision.small_hair

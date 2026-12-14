@@ -3,9 +3,10 @@ from dataclasses import replace
 from functools import partial
 
 from nest_clear.config import VisionConfig
+from ..film_window import candidate_in_window, restore_candidate
 from ..hair import HairCandidate
 from ..hair_integration import measure
-from .big_fine import select_fine_target
+from .big_fine import roi_bounds, select_fine_target
 from .big_foreign import INSET_EROSION_PX, detect_foreign
 from .frame import HairFrame, detect_legacy, enforce_window, project_foreign, stub_observation
 
@@ -15,16 +16,17 @@ class BigHairMode:
         self.hair = config.hair_detector
         self.foreign = config.big_foreign_detector
         self.fine_box_half_mm = config.fine_box_half_mm
+        self.fine_roi_mm = config.big_fine_roi_mm
 
-    def _observations(self, frame: HairFrame):
+    def _observations(self, frame: HairFrame, pixels):
         return [
             measure(pixel, frame.pose, frame.calibration, self.hair)
             if isinstance(pixel, HairCandidate) else stub_observation(pixel, frame.pose, frame.calibration)
-            for pixel in detect_legacy(frame) if not frame.ignored(pixel)
+            for pixel in pixels if not frame.ignored(pixel)
         ]
 
     def coarse(self, frame: HairFrame) -> dict:
-        observations = self._observations(frame)
+        observations = self._observations(frame, detect_legacy(frame))
         frame.assign_responsibility(observations)
         result = {"observations": observations}
         frame.apply_exposure(observations, result)
@@ -33,9 +35,27 @@ class BigHairMode:
         return result
 
     def fine(self, frame: HairFrame) -> dict:
-        observations = self._observations(frame)
+        roi = None
+        if frame.detect_roi is not None and self.fine_roi_mm and self.fine_roi_mm >= self.fine_box_half_mm:
+            roi = roi_bounds(frame.image.shape, frame.pose, frame.calibration, self.fine_roi_mm)
+        if roi is None:
+            pixels = detect_legacy(frame)
+        elif frame.crop is None:
+            pixels = frame.detect_roi(frame.image, roi)
+        elif frame.crop.image is None:
+            pixels = []
+        else:
+            x, y = frame.crop.offset
+            height, width = frame.crop.image.shape[:2]
+            x0, y0, x1, y1 = roi
+            local = (max(0, x0 - x), max(0, y0 - y), min(width, x1 - x), min(height, y1 - y))
+            pixels = [original for candidate in frame.detect_roi(frame.crop.image, local)
+                      if candidate_in_window(original := restore_candidate(candidate, frame.crop.offset), frame.location)]
+        observations = self._observations(frame, pixels)
         result = {"observations": observations, "fine_box_half_mm": self.fine_box_half_mm,
                   "foreign_display": frame.location is not None and self.foreign.enabled}
+        if roi is not None and roi != (0, 0, frame.image.shape[1], frame.image.shape[0]):
+            result["fine_roi"] = {"bbox_px": roi, "relaxed": False}
         frame.apply_exposure(observations, result)
         by_candidate = {id(obs.candidate): obs for obs in observations}
         covered_in_box = False

@@ -69,8 +69,16 @@ def gen1_pixel_gates(c: HairCandidate, cfg: HairDetectConfig) -> tuple[bool, str
 
 def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
                       timings_ms: dict[str, float] | None = None,
-                      stage_callback=None) -> list[HairCandidate]:
-    """Detect with an already scaled config; optionally collect stage timings."""
+                      stage_callback=None,
+                      roi: tuple[int, int, int, int] | None = None) -> list[HairCandidate]:
+    """Detect with an already scaled config, optionally limiting output to candidates touching an ROI.
+
+    Keep the whole input for luminance, links, line-fit competition and component labels.
+    A candidate's complete geometry is needed even when only part of it crosses the ROI.
+    """
+    if roi is not None and (roi[0] >= roi[2] or roi[1] >= roi[3]):
+        return []
+    region = core._BBox(*roi) if roi is not None else None
     started = perf_counter() if timings_ms is not None else 0.0
     def mark(name):
         nonlocal started
@@ -107,7 +115,8 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
             polygon_xy=[(int(pt[0][0]), int(pt[0][1])) for pt in contour],
             confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=int(area),
             pick_angle_deg=angle, object_type=core.HAIR_TYPE, thick_radius=radius))
-    clipped = np.minimum(gray, np.uint8(min(255, round(bg60))))
+    clip_at = min(255, round(bg60))
+    clipped = np.minimum(gray, np.uint8(clip_at))
     line_dark = cv2.subtract(core._blur_background(clipped, cfg=cfg), gray)
     mark("dark_core")
     covered = np.zeros(gray.shape, np.uint8)
@@ -124,20 +133,27 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     clumps.extend(core._fiber_density_clumps(gray, line_dark, covered_bool, bg_ceiling=int(bg60), cfg=cfg))
     mark("fiber")
     shape = image_bgr.shape[:2]
-    clumps = core._bridge_link_clumps(clumps, gray, shape, cfg=cfg)
+    global_bg = bg60 if roi is not None else None
+    clumps = core._bridge_link_clumps(clumps, gray, shape, cfg=cfg, bg60=global_bg)
     mark("bridge")
-    clumps = core._linefit_link_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg)
+    clumps = core._linefit_link_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, bg60=global_bg)
     mark("linefit")
     clumps = core._merge_nearby_clumps(clumps, shape, cfg=cfg)
     mark("merge")
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_before")
-    clumps = core._seed_grow_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg)
+    clumps = core._seed_grow_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, roi=region,
+                                  background=(clip_at, line_dark) if region is not None else None)
     mark("seed_grow")
-    clumps = core._axis_trace_extend(clumps, gray, shape, cfg=cfg)
+    if region is not None:
+        context = core._trace_context_indices([c.bbox for c in clumps], region, cfg=cfg)
+        clumps = [clumps[i] for i in context]
+    clumps = core._axis_trace_extend(clumps, gray, shape, cfg=cfg, bg60=global_bg)
     mark("axis_trace")
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_after")
+    if region is not None:
+        clumps = [c for c in clumps if c.bbox.intersects(region)]
     clumps = core._refine_pick_points(clumps, gray, line_dark, cfg=cfg)
     mark("refine")
     clumps.sort(key=lambda c: -c.mask_area)

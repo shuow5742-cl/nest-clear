@@ -256,6 +256,7 @@ class VisionConfig:
     tool_check_enabled: bool = True
     small_hair: SmallHairConfig | None = None
     big_foreign_detector: BigForeignDetectorConfig = field(default_factory=BigForeignDetectorConfig)
+    big_fine_roi_mm: float | None = 12.0
 
     @property
     def small_hair_settings(self) -> SmallHairConfig:
@@ -1362,11 +1363,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         vision_data.setdefault("film_window", {})
         vision_data.setdefault("foreign_detector", {})
         vision_data.setdefault("big_foreign_detector", {})
+        vision_data.setdefault("big_fine_roi_mm", 12.0)
         vision_data.setdefault("tool_check_enabled", True)
     v = _mapping(
         vision_data,
         "vision",
         ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_enabled", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector", "big_foreign_detector"]
+        + ["big_fine_roi_mm"]
         + (["small_hair"] if isinstance(vision_data, dict) and "small_hair" in vision_data else []),
     )
     film_window = _film_window_config(v["film_window"], path)
@@ -1489,6 +1492,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             _fine_prior_config(small["fine_prior"], objects),
             parallel_detect=small["parallel_detect"],
         )
+    big_fine_roi = v["big_fine_roi_mm"]
+    if big_fine_roi is not None:
+        big_fine_roi = _number(big_fine_roi, "vision.big_fine_roi_mm")
+        if big_fine_roi < 0:
+            _fail("vision.big_fine_roi_mm", "须为非负数或 null")
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],
         _hair_config(v["hair_detector"]), v["detector"], v["allow_placeholder_calibration"],
@@ -1501,6 +1509,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         tool_check_enabled=v["tool_check_enabled"],
         small_hair=small_hair,
         big_foreign_detector=_foreign_detector_config(v["big_foreign_detector"], big=True),
+        big_fine_roi_mm=big_fine_roi,
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))

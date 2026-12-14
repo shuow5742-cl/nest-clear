@@ -32,6 +32,7 @@ class HairFrame:
     assign_responsibility: Callable[[list[Observation]], None]
     apply_exposure: Callable[[list[Observation], dict], None]
     cycle: Any
+    detect_roi: Callable[[np.ndarray, tuple[int, int, int, int]], list[HairCandidate]] | None = None
 
 
 class HairMode(Protocol):
