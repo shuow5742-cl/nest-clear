@@ -1,6 +1,8 @@
 """Gen1 hair detection primitives, ported from pluck-hair detect.py."""
 from __future__ import annotations
+from functools import cache
 import heapq
+import math
 from dataclasses import dataclass, replace
 import cv2
 import numpy as np
@@ -78,6 +80,12 @@ class _BBox:
     y1: float
     x2: float
     y2: float
+
+    def intersects(self, other: _BBox) -> bool:
+        return self.x1 < other.x2 and self.y1 < other.y2 and self.x2 > other.x1 and self.y2 > other.y1
+
+    def padded(self, pad: float) -> _BBox:
+        return _BBox(self.x1 - pad, self.y1 - pad, self.x2 + pad, self.y2 + pad)
 
 @dataclass(frozen=True)
 class HairClump:
@@ -481,7 +489,8 @@ class _UnionFind:
     def union(self, i: int, j: int) -> None:
         self.p[self.find(i)] = self.find(j)
 
-def _bridge_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], *, cfg) -> list[HairClump]:
+def _bridge_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], *,
+                        cfg, bg60: float | None = None) -> list[HairClump]:
     """Link dark cores that lie along one darker-than-flanking hair trail into single clumps.
 
     Nodes = clumps with a polygon and area >= ``_BRIDGE_NODE_MIN_AREA`` (small crumb cores INCLUDED
@@ -501,23 +510,39 @@ def _bridge_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[
     passthrough = [c for c in clumps if not (c.polygon_xy and c.mask_area >= cfg.bridge_node_min_area)]
     if len(nodes) < 2:
         return clumps
-    bg_cap = float(np.percentile(gray[::4, ::4], 60)) + cfg.bridge_line_max_over_bg
-    peri = [_densify_poly(np.asarray(c.polygon_xy, np.float32), cfg=cfg) for c in nodes]
-    axes = [_clump_axis_deg(c, cfg=cfg) for c in nodes]
+    bg_cap = (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60) + cfg.bridge_line_max_over_bg
+    @cache
+    def geometry(i):
+        node = nodes[i]
+        return (_densify_poly(np.asarray(node.polygon_xy, np.float32), cfg=cfg),
+                _clump_axis_deg(node, cfg=cfg))
+
+    if bg60 is None:
+        for i in range(len(nodes)):
+            geometry(i)
     uf = _UnionFind(len(nodes))
     edges: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    if bg60 is not None:
+        bboxes = np.array([(c.bbox.x1, c.bbox.y1, c.bbox.x2, c.bbox.y2) for c in nodes])
     for i in range(len(nodes)):
-        for j in range(i + 1, len(nodes)):
+        if bg60 is None:
+            neighbors = range(i + 1, len(nodes))
+        else:
+            tail = bboxes[i + 1:]
+            gap = np.maximum(tail[:, :2] - bboxes[i, 2:], bboxes[i, :2] - tail[:, 2:])
+            neighbors = np.flatnonzero(np.all(gap <= cfg.bridge_max_hop, axis=1)) + i + 1
+        for j in neighbors:
             if _bbox_gap(nodes[i].bbox, nodes[j].bbox, cfg=cfg) > cfg.bridge_max_hop:
                 continue
-            ai, aj = (peri[i], peri[j])
+            ai, axis_i = geometry(i)
+            aj, axis_j = geometry(j)
             d2 = ((ai[:, None, :] - aj[None, :, :]) ** 2).sum(-1)
             fi, fj = np.unravel_index(int(np.argmin(d2)), d2.shape)
             p, q = (ai[fi], aj[fj])
             if float(np.hypot(*p - q)) > cfg.bridge_max_hop:
                 continue
             hop_deg = float(np.degrees(np.arctan2(q[1] - p[1], q[0] - p[0])))
-            ends = [a for a in (axes[i], axes[j]) if a is not None]
+            ends = [a for a in (axis_i, axis_j) if a is not None]
             collinear_gap = min((_angle_gap_deg(hop_deg, a, cfg=cfg) for a in ends)) if ends else None
             margin, over_cap = _bridge_eval(p, q, gray, bg_cap, cfg=cfg)
             if over_cap:
@@ -563,7 +588,8 @@ def _bridge_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[
         out.extend(rebuilt if rebuilt else members)
     return out
 
-def _linefit_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], dark_max: int=None, *, cfg) -> list[HairClump]:
+def _linefit_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], dark_max: int=None, *,
+                         cfg, bg60: float | None = None) -> list[HairClump]:
     if dark_max is None:
         dark_max = cfg.hair_dark_max
     "Fuse a dense collinear STRING of tiny dark cores (each below the bridge node floor) into one\n    hair clump. Candidate points = centroids of every ``gray < _HAIR_DARK_MAX`` connected component\n    with area >= ``_LINE_CC_MIN_AREA``. RANSAC-fit lines; accept one only with >= ``_LINE_N_MIN``\n    inliers that SPREAD over >= ``_LINE_MIN_SPAN`` with no gap > ``_LINE_MAX_GAP`` and no bright-\n    highlight crossing between consecutive cores. Each accepted line's core pixels + a thin corridor\n    (extended ``_LINE_EXT_PX`` past the ends, clipped at highlights) + any existing clump the corridor\n    overlaps are unioned and rebuilt into one clump. No accepted line -> input returned UNCHANGED."
@@ -575,7 +601,7 @@ def _linefit_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple
         return clumps
     P = np.array([[c[0], c[1]] for c in cand], float)
     labs = np.array([c[2] for c in cand])
-    bg_cap = float(np.percentile(gray[::4, ::4], 60)) + cfg.bridge_line_max_over_bg
+    bg_cap = (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60) + cfg.bridge_line_max_over_bg
     used = np.zeros(len(cand), bool)
     accepted: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = []
     for _line in range(cfg.line_max_lines):
@@ -585,7 +611,12 @@ def _linefit_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple
         Pa = P[avail]
         best_cnt, best_mask = (0, None)
         for ii in range(len(avail)):
-            for jj in range(ii + 1, len(avail)):
+            if bg60 is None:
+                neighbors = range(ii + 1, len(avail))
+            else:
+                delta = np.abs(Pa[ii + 1:] - Pa[ii])
+                neighbors = np.flatnonzero(np.all(delta <= cfg.line_seed_max, axis=1)) + ii + 1
+            for jj in neighbors:
                 seg = Pa[jj] - Pa[ii]
                 L = float(np.hypot(seg[0], seg[1]))
                 if L < 1.0 or L > cfg.line_seed_max:
@@ -812,7 +843,34 @@ def _trace_ridge(gray: np.ndarray, start: np.ndarray, direction: np.ndarray, bg_
                 break
     return pts
 
-def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tuple[int, int], dark_max: int=None, *, cfg) -> list[HairClump]:
+def _trace_context_indices(bounds: list[_BBox], roi: _BBox, *, cfg) -> list[int]:
+    """保留可能追踪进入 ROI 的团，以及可能在最终包含去重时压掉这些团的外部团。"""
+    if cfg.contain_overlap <= 0:
+        return list(range(len(bounds)))
+    step = math.hypot(cfg.trace_step, cfg.trace_half_win)
+    pad = cfg.trace_max_steps * step + cfg.trace_crop_pad + cfg.trace_corridor_th + 2
+    expanded = [box.padded(pad) for box in bounds]
+    local = [box for box in expanded if box.intersects(roi)]
+    return [i for i, box in enumerate(expanded) if any(box.intersects(target) for target in local)]
+
+
+def _growth_crop(component_box, members, sx, sy, w, h, pad):
+    dx, dy, dcw, dch = component_box
+    x0 = max(0, int(dx / sx) - pad)
+    y0 = max(0, int(dy / sy) - pad)
+    x1 = min(w, int(np.ceil((dx + dcw) / sx)) + pad)
+    y1 = min(h, int(np.ceil((dy + dch) / sy)) + pad)
+    for member in members:
+        poly = np.asarray(member.polygon_xy, np.int32)
+        x0 = min(x0, max(0, int(poly[:, 0].min()) - pad))
+        y0 = min(y0, max(0, int(poly[:, 1].min()) - pad))
+        x1 = max(x1, min(w, int(poly[:, 0].max()) + pad))
+        y1 = max(y1, min(h, int(poly[:, 1].max()) + pad))
+    return x0, y0, x1, y1
+
+
+def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tuple[int, int], dark_max: int=None, *,
+                      cfg, roi: _BBox | None = None, background=None) -> list[HairClump]:
     if dark_max is None:
         dark_max = cfg.hair_dark_max
     'Extend confident dark-core clumps to their seed-connected loose-dark reconstruction (feather\n    barbs attached to the core), without flooding gel. See the block comment above for the method.\n\n    marker = gray_full < _HAIR_DARK_MAX ; mask = (gray_full < _SEED_GROW_LOOSE) | (local-dark >= _SEED_\n    GROW_LOCAL). reconstructed = the loose-mask components that contain >=1 marker (seed) pixel. Each\n    cv-dark/cv-line clump is mapped to the reconstructed component covering it; same-component seeds fuse\n    into ONE rebuilt clump (grown polygon/bbox/area/length; pick kept from the largest seed member). Other\n    clumps and any component that fails the growth floor pass through unchanged. Nothing is dropped.'
@@ -827,17 +885,25 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
         return clumps
     s = cfg.seed_grow_scale
     hs, ws = (max(1, int(round(h * s))), max(1, int(round(w * s))))
-    gray_s = cv2.resize(gray_full, (ws, hs), interpolation=cv2.INTER_AREA)
+    gray_s = gray_full if roi is not None and s == 1 else cv2.resize(
+        gray_full, (ws, hs), interpolation=cv2.INTER_AREA)
     bg60 = float(np.percentile(gray_s[::2, ::2], 60))
-    clipped_s = np.minimum(gray_s, np.uint8(min(255, round(bg60))))
-    local_dark_s = cv2.subtract(cv2.GaussianBlur(clipped_s, (0, 0), cfg.line_blur_sigma * s), gray_s)
+    clip_at = min(255, round(bg60))
+    if background is not None and s == 1 and cfg.line_blur_scale >= 1 and clip_at == background[0]:
+        local_dark_s = background[1]
+    else:
+        clipped_s = np.minimum(gray_s, np.uint8(clip_at))
+        local_dark_s = cv2.subtract(cv2.GaussianBlur(clipped_s, (0, 0), cfg.line_blur_sigma * s), gray_s)
     loose_max = bg60 - cfg.seed_grow_bg_margin
     loose = ((gray_s < loose_max) | (local_dark_s >= cfg.seed_grow_local)).astype(np.uint8)
     if cfg.seed_grow_close > 0:
         k = max(1, int(round(cfg.seed_grow_close * s)))
         loose = cv2.morphologyEx(loose, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1,) * 2))
     marker = gray_s < dark_max
-    n, lab = cv2.connectedComponentsWithAlgorithm(loose, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
+    if roi is None:
+        n, lab = cv2.connectedComponentsWithAlgorithm(loose, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
+    else:
+        n, lab, stats, _ = cv2.connectedComponentsWithStatsWithAlgorithm(loose, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
     if n <= 1:
         return clumps
     seed_labels = np.unique(lab[marker & (lab > 0)])
@@ -862,27 +928,38 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
             passthrough.append(c)
         else:
             buckets.setdefault(lbl, []).append(c)
+    pad = cfg.seed_grow_pad
+    if roi is not None:
+        # 整图标记保留连通性。只给与 ROI 或去重有关的生长团重建掩膜。
+        crops = {lbl: _growth_crop(tuple(map(int, stats[lbl, :4])), members, sx, sy, w, h, pad)
+                 for lbl, members in buckets.items()}
+        bounds = [c.bbox for c in passthrough]
+        for lbl, members in buckets.items():
+            x0, y0, x1, y1 = crops[lbl]
+            bounds.append(_BBox(min(x0, *(c.bbox.x1 for c in members)),
+                                min(y0, *(c.bbox.y1 for c in members)),
+                                max(x1, *(c.bbox.x2 for c in members)),
+                                max(y1, *(c.bbox.y2 for c in members))))
+        keep_indices = set(_trace_context_indices(bounds, roi, cfg=cfg))
+        buckets = {lbl: members for i, (lbl, members) in enumerate(buckets.items(), len(passthrough))
+                   if i in keep_indices}
+        passthrough = [c for i, c in enumerate(passthrough) if i in keep_indices]
     out: list[HairClump] = list(passthrough)
     for lbl, members in buckets.items():
-        comp_s = (lab == lbl).astype(np.uint8)
-        dx, dy, dcw, dch = cv2.boundingRect(comp_s)
-        pad = cfg.seed_grow_pad
-        fx0 = max(0, int(dx / sx) - pad)
-        fy0 = max(0, int(dy / sy) - pad)
-        fx1 = min(w, int(np.ceil((dx + dcw) / sx)) + pad)
-        fy1 = min(h, int(np.ceil((dy + dch) / sy)) + pad)
-        for m in members:
-            mp = np.asarray(m.polygon_xy, np.int32)
-            fx0 = min(fx0, max(0, int(mp[:, 0].min()) - pad))
-            fy0 = min(fy0, max(0, int(mp[:, 1].min()) - pad))
-            fx1 = max(fx1, min(w, int(mp[:, 0].max()) + pad))
-            fy1 = max(fy1, min(h, int(mp[:, 1].max()) + pad))
+        if roi is None:
+            comp_s = (lab == lbl).astype(np.uint8)
+            fx0, fy0, fx1, fy1 = _growth_crop(cv2.boundingRect(comp_s), members, sx, sy, w, h, pad)
+        else:
+            fx0, fy0, fx1, fy1 = crops[lbl]
         if fx1 <= fx0 or fy1 <= fy0:
             out.extend(members)
             continue
         src_xs = np.minimum((np.arange(fx0, fx1) * sx).astype(np.intp), ws - 1)
         src_ys = np.minimum((np.arange(fy0, fy1) * sy).astype(np.intp), hs - 1)
-        comp = np.ascontiguousarray(comp_s[np.ix_(src_ys, src_xs)] * 255)
+        if roi is None:
+            comp = np.ascontiguousarray(comp_s[np.ix_(src_ys, src_xs)] * 255)
+        else:
+            comp = (lab[np.ix_(src_ys, src_xs)] == lbl).astype(np.uint8) * 255
         for m in members:
             cv2.fillPoly(comp, [np.asarray(m.polygon_xy, np.int32) - [fx0, fy0]], 255)
         if cfg.seed_grow_close > 0:
@@ -908,14 +985,15 @@ def _seed_grow_clumps(clumps: list[HairClump], gray_full: np.ndarray, shape: tup
         out.append(replace(lead, polygon_xy=new_poly, bbox=_BBox(float(x + fx0), float(y + fy0), float(x + fx0 + cw), float(y + fy0 + ch)), confidence=float(min(1.0, new_area / cfg.hair_area_norm)), mask_area=new_area, thick_radius=thick, pick_method='cv-dark'))
     return out
 
-def _axis_trace_extend(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], *, cfg) -> list[HairClump]:
+def _axis_trace_extend(clumps: list[HairClump], gray: np.ndarray, shape: tuple[int, int], *,
+                       cfg, bg60: float | None = None) -> list[HairClump]:
     """Grow each would-be-SKIPPED fragment along its own axis by tracing the faint continuation
     (see the block comment). Already-pluckable clumps (>=2mm AND bulky) and non-CV / tiny clumps are
     returned UNCHANGED, so no existing target is touched. A traced fragment's polygon/bbox/area/length
     are rebuilt from its mask + the traced corridor; its pick point/angle are kept (still on the real
     core). Nothing is dropped."""
     h, w = shape
-    bg_cap = float(np.percentile(gray[::4, ::4], 60)) + cfg.bridge_line_max_over_bg
+    bg_cap = (float(np.percentile(gray[::4, ::4], 60)) if bg60 is None else bg60) + cfg.bridge_line_max_over_bg
     out: list[HairClump] = []
     for c in clumps:
         would_pick = _clump_length_px(c, cfg=cfg) >= round(cfg.min_length_mm * 1000.0 / cfg.um_per_px) and c.mask_area >= round(cfg.min_area_mm2 * (1000.0 / cfg.um_per_px) ** 2)

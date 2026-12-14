@@ -141,6 +141,7 @@ vision:
     easy_bias: 2.211
   max_fine_targets: 10  # 每轮粗拍选出的精定位目标数
   fine_box_half_mm: 4.0  # 大毛及菲林的精定位框半宽，mm
+  big_fine_roi_mm: 12.0  # 大毛精拍候选检测半宽，mm。null 或 0 恢复整图
   cap_ratio: 1.2  # 首次可去数量对应的尝试次数比例
   tool_check_enabled: false  # 12-10 用户定：挑取率低，暂时不因失败过半让 PLC 换工具（不回 10），先跑完整盘；恢复改为 true
   tool_check_min_attempts: 3  # 换工具判定所需最少尝试次数

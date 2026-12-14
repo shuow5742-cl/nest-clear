@@ -12,6 +12,48 @@ from ..hair import HairCandidate, HairDetectConfig
 from ..hair.core import _hair_pick_point
 
 
+def roi_bounds(shape, pose, calibration: Calibration, half_mm: float):
+    """包住选点使用的固定 Z 平面方框，坐标为原图的半开像素区间。"""
+    distortion = calibration.distortion.ravel()
+    if len(distortion) not in (4, 5):
+        return None
+    k1, k2, p1, p2, k3 = np.abs(np.pad(distortion, (0, 5 - len(distortion))))
+    fx, fy = calibration.K[[0, 1], [0, 1]]
+    principal = calibration.K[:2, 2]
+    h, w = shape[:2]
+    sensor = np.maximum(abs(principal), abs(np.array([w - 1, h - 1]) - principal)) / [fx, fy]
+    # undistortPoints 的默认 5 次迭代。用全传感器范围约束每次
+    # 迭代的径向、切向项，再由最后一次迭代反推出输入像素的外界。
+    extent = sensor
+    for _ in range(5):
+        x, y = extent
+        r2 = x*x + y*y
+        radial = r2 * (k1 + r2 * (k2 + r2 * k3))
+        tangent = np.array([2*p1*x*y + p2*(r2 + 2*x*x),
+                            2*p2*x*y + p1*(r2 + 2*y*y)])
+        if not np.isfinite(radial) or radial >= 1:
+            return None
+        extent = (sensor + tangent) / (1 - radial)
+    center = pixel_to_module(*principal, pose, calibration)
+    offsets = np.array([[-half_mm, -half_mm, 0], [-half_mm, half_mm, 0],
+                        [half_mm, -half_mm, 0], [half_mm, half_mm, 0]])
+    plane = np.array([*center[:2], calibration.plane_z]) + offsets
+    camera = (plane - np.asarray(pose) - calibration.translation) @ calibration.rotation
+    if not np.isfinite(camera).all() or np.any(camera[:, 2] <= 0):
+        return None
+    rays = camera[:, :2] / camera[:, 2, None]
+    # 正深度的平面方框在归一化图像上的坐标极值都在四角。
+    low, high = rays.min(axis=0), rays.max(axis=0)
+    error = np.maximum(abs(low), abs(high)) * radial + tangent
+    lo = np.floor((low - error) * [fx, fy] + principal - 1)
+    hi = np.ceil((high + error) * [fx, fy] + principal + 2)
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        return None
+    x0, y0 = np.clip(lo, 0, [w, h]).astype(int)
+    x1, y1 = np.clip(hi, 0, [w, h]).astype(int)
+    return int(x0), int(y0), int(x1), int(y1)
+
+
 def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
                        pose: tuple[float, float, float], calibration: Calibration, *,
                        box_half_mm: float, is_attempted: Callable[[HairCandidate], bool],
