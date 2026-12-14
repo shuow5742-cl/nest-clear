@@ -87,6 +87,14 @@ def _percentiles(values: np.ndarray, *percentiles: int) -> tuple[np.floating, ..
     return tuple(result)
 
 
+def _aligned_float32(shape: tuple[int, int]) -> np.ndarray:
+    """固定 IPP 梯度幅值的向量起点，避免内存地址改变分类特征的末位。"""
+    size = math.prod(shape) * np.dtype(np.float32).itemsize
+    buffer = np.empty(size + 63, dtype=np.uint8)
+    offset = (-buffer.ctypes.data) % 64
+    return buffer[offset:offset + size].view(np.float32).reshape(shape)
+
+
 def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float,
                      cfg: SmallObjectsConfig, skeleton: np.ndarray | None,
                      edge_feat: EdgeFeatures | None, *, skeleton_length: float | None = None,
@@ -210,9 +218,9 @@ def _object_features(image: np.ndarray, mask: Mask, span_mm: float, scale: float
         inside_gray_std = float(gray_u8[seed_bool].std())
 
     # --- 3. 边界锐度 ---
-    gx = cv2.Sobel(gray_u8, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray_u8, cv2.CV_32F, 0, 1, ksize=3)
-    grad = cv2.magnitude(gx, gy)
+    gx = cv2.Sobel(gray_u8, cv2.CV_32F, 1, 0, dst=_aligned_float32(gray_u8.shape), ksize=3)
+    gy = cv2.Sobel(gray_u8, cv2.CV_32F, 0, 1, dst=_aligned_float32(gray_u8.shape), ksize=3)
+    grad = cv2.magnitude(gx, gy, _aligned_float32(gray_u8.shape))
     border = cv2.subtract(cv2.dilate(placed, _kernel(1)), cv2.erode(placed, _kernel(1)))
     border_bool = border != 0
     if border_bool.any():

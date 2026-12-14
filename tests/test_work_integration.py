@@ -146,12 +146,15 @@ def test_finish_capture_image_exception_keeps_reply(stage, monkeypatch, caplog, 
     """画图抛错只记录错误，不改变状态机已产生的应答。"""
     import logging
     import nest_clear.flow.picking as picking
+    from types import SimpleNamespace
 
     config = legacy_work_config()
     config = replace(config, travel=((-100, 100),) * 3)
     calibration = Calibration(np.eye(3), np.zeros(5), np.eye(3), np.zeros(3), 1)
     events = Events()
-    events.archive = object()
+    def render_deferred(render_fn, *args, **kwargs):
+        render_fn()
+    events.archive = SimpleNamespace(rendered_deferred=render_deferred)
     ctx = FlowContext(None, config, [(0, 0, 0)], RequestTracker(0), events, calibration)
     bb = Board(work_cycle=None, request_func=1, task_id=7, image=np.zeros((30, 30), np.uint8),
                actual=(0, 0, 0), raw_path="capture.png", next_index=1)
@@ -173,6 +176,8 @@ def test_finish_capture_image_exception_keeps_reply(stage, monkeypatch, caplog, 
     finish._blackboard = bb
     with caplog.at_level(logging.ERROR):
         finish.perform()
+        if stage == "coarse":
+            bb.read("coarse_render_submit")()
     assert bb.read("reply_func") == (3 if stage == "fine" else 1)
     assert bb.read("work_cycle").state.value == ("WAIT_PICK" if stage == "fine" else "WAIT_FINE")
     assert any(event == "error" and stage in row["image"] and "RuntimeError: 画图坏了" in row["reason"]

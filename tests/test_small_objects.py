@@ -80,6 +80,18 @@ def test_shared_ridge_is_split_and_stays_in_windows():
     assert left.box[0] - a.box[0] <= round(cfg.ridge_window_mm / SCALE)
 
 
+def test_shared_ridge_ties_use_claimant_order():
+    ridge = small_objects.Mask((4, 4, 5, 5), np.array([[255]], np.uint8))
+    seeds = [
+        small_objects.Mask((1, 0, 2, 1), np.array([[255]], np.uint8)),
+        small_objects.Mask((0, 1, 1, 2), np.array([[255]], np.uint8)),
+    ]
+    windows = [(0, 0, 5, 5), (0, 0, 8, 8)]
+    for order in ([0, 1], [1, 0]):
+        (owner, mask), = small_objects._split_ridge(ridge, order, seeds, windows)
+        assert owner == order[0] and mask.box == ridge.box
+
+
 def test_tiny_seed_does_not_claim_fold():
     image = blank()
     cv2.line(image, (30, 85), (185, 85), (115, 115, 115), 3)

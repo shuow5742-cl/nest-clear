@@ -15,7 +15,7 @@ from nest_clear.guard import GuardError
 from .detector import ModuleTarget, PixelTarget
 from .film_window import LocateFrame, WindowLocation
 from .foreign import ForeignObject
-from .geometry import Calibration, pixel_to_module
+from .geometry import Calibration, pixel_to_module, pixels_to_module
 from .hair import HairCandidate, HairDetectConfig
 
 if TYPE_CHECKING:
@@ -53,24 +53,25 @@ def gate_reason_text(reason: str | None, source: str) -> str | None:
             "edge": "疑似燕窝边缘", "clump": "缩成一团", "not_foreign": "非异物"}.get(reason, reason)
 
 
-def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Calibration,
-            cfg: HairDetectConfig, *, foreign_reason: str | None = None) -> Observation:
-    """将像素几何换算成物理尺寸，按候选来源应用门槛。"""
-    def project(point: tuple[float, float]) -> tuple[float, float, float]:
-        """用拍照时实时模组坐标把一个像素投影到工作平面。"""
-        return pixel_to_module(*point, pose, calibration)
-
-    center = project(c.identity_uv)
-    x = project((c.identity_uv[0] + 1, c.identity_uv[1]))
-    y = project((c.identity_uv[0], c.identity_uv[1] + 1))
-    scale = (math.dist(center[:2], x[:2]) + math.dist(center[:2], y[:2])) / 2
+def _observation_from_projected(c: HairCandidate, center_xyz: tuple[float, float, float],
+                                x_xyz: tuple[float, float, float], y_xyz: tuple[float, float, float],
+                                pick_xyz: tuple[float, float, float], poly_xyz: np.ndarray | None,
+                                cfg: HairDetectConfig, foreign_reason: str | None = None) -> Observation:
+    scale = (math.dist(center_xyz[:2], x_xyz[:2]) + math.dist(center_xyz[:2], y_xyz[:2])) / 2
     length = c.length_px * scale
     if c.source == "foreign":
         area = c.area_px * scale**2
         reason = foreign_reason
     else:
-        points = [project(p) for p in c.polygon]
-        area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(points, points[1:] + points[:1]))) / 2
+        if poly_xyz is not None and len(poly_xyz) >= 3:
+            xs, ys = poly_xyz[:, 0], poly_xyz[:, 1]
+            cross = float(np.sum(xs[:-1] * ys[1:] - xs[1:] * ys[:-1])) + (xs[-1] * ys[0] - xs[0] * ys[-1])
+            area = abs(cross) / 2
+        elif poly_xyz is not None and len(poly_xyz) > 0:
+            pts = poly_xyz.tolist()
+            area = abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))) / 2
+        else:
+            area = 0.0
         width = area / length if length > 0 else 0
         reason = ("short" if length < cfg.min_length_mm else
                   "small" if area < cfg.min_area_mm2 else
@@ -78,8 +79,56 @@ def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Cal
                   "pale" if (c.gray_ratio is not None and c.dark_frac is not None and
                              (c.gray_ratio > cfg.max_gray_ratio or c.dark_frac < cfg.min_dark_frac)) else None)
     pixel = PixelTarget(*c.pick_uv, 1.0, c)
-    return Observation(ModuleTarget(pixel, project(c.pick_uv)), center, c, length, area, reason,
+    return Observation(ModuleTarget(pixel, pick_xyz), center_xyz, c, length, area, reason,
                        "rejected" if reason else "eligible")
+
+
+def measure_batch(candidates: Sequence[HairCandidate], pose: tuple[float, float, float],
+                  calibration: Calibration, cfg: HairDetectConfig) -> list[Observation]:
+    """一次批量去畸变投影全部候选点及轮廓顶点，输出与逐个调用 measure 等价。"""
+    if not candidates:
+        return []
+    points_uv: list[tuple[float, float]] = []
+    spans: list[tuple[int, int]] = []
+    for c in candidates:
+        start = len(points_uv)
+        points_uv.append(c.identity_uv)
+        points_uv.append((c.identity_uv[0] + 1, c.identity_uv[1]))
+        points_uv.append((c.identity_uv[0], c.identity_uv[1] + 1))
+        points_uv.append(c.pick_uv)
+        if c.source != "foreign" and c.polygon:
+            points_uv.extend(c.polygon)
+        spans.append((start, len(points_uv)))
+    projected = pixels_to_module(np.asarray(points_uv, dtype=np.float64), pose, calibration)
+    observations: list[Observation] = []
+    for c, (start, end) in zip(candidates, spans):
+        center_xyz = tuple(float(v) for v in projected[start])
+        x_xyz = tuple(float(v) for v in projected[start + 1])
+        y_xyz = tuple(float(v) for v in projected[start + 2])
+        pick_xyz = tuple(float(v) for v in projected[start + 3])
+        poly_xyz = projected[start + 4:end] if c.source != "foreign" else None
+        observations.append(_observation_from_projected(c, center_xyz, x_xyz, y_xyz, pick_xyz, poly_xyz, cfg))
+    return observations
+
+
+def measure(c: HairCandidate, pose: tuple[float, float, float], calibration: Calibration,
+            cfg: HairDetectConfig, *, foreign_reason: str | None = None) -> Observation:
+    """将像素几何换算成物理尺寸，按候选来源应用门槛。"""
+    points_uv = [
+        c.identity_uv,
+        (c.identity_uv[0] + 1, c.identity_uv[1]),
+        (c.identity_uv[0], c.identity_uv[1] + 1),
+        c.pick_uv,
+    ]
+    if c.source != "foreign" and c.polygon:
+        points_uv.extend(c.polygon)
+    projected = pixels_to_module(np.asarray(points_uv, dtype=np.float64), pose, calibration)
+    center_xyz = tuple(float(v) for v in projected[0])
+    x_xyz = tuple(float(v) for v in projected[1])
+    y_xyz = tuple(float(v) for v in projected[2])
+    pick_xyz = tuple(float(v) for v in projected[3])
+    poly_xyz = projected[4:] if c.source != "foreign" else None
+    return _observation_from_projected(c, center_xyz, x_xyz, y_xyz, pick_xyz, poly_xyz, cfg, foreign_reason)
 
 
 # OpenCV BGR：绿=要挑，黄=物理门拒绝，红=挑取失败；青=曾判成功但又出现（仍跳过并告警）。

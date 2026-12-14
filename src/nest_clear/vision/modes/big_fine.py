@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from ..fine import FineResult
-from ..geometry import Calibration, pixel_to_module
+from ..geometry import Calibration, pixel_to_module, pixels_to_module
 from ..hair import HairCandidate, HairDetectConfig
 from ..hair.core import _hair_pick_point
 
@@ -112,9 +112,10 @@ def select_fine_target(image: np.ndarray, candidates: list[HairCandidate],
         xyz = pixel_to_module(*uv_pick, pose, calibration)
         if abs(xyz[0] - center[0]) > box_half_mm or abs(xyz[1] - center[1]) > box_half_mm:
             continue
-        points = [pixel_to_module(*p, pose, calibration) for p in c.polygon]
-        area = abs(sum(a[0] * b[1] - b[0] * a[1]
-                       for a, b in zip(points, points[1:] + points[:1]))) / 2
+        pts = pixels_to_module(np.asarray(c.polygon, dtype=np.float64), pose, calibration)
+        xs, ys = pts[:, 0], pts[:, 1]
+        cross = float(np.sum(xs[:-1] * ys[1:] - xs[1:] * ys[:-1])) + (xs[-1] * ys[0] - xs[0] * ys[-1])
+        area = abs(cross) / 2
         original = pixel_to_module(*c.pick_uv, pose, calibration)
         result = FineResult("ok", c, uv_pick, xyz, math.dist(xyz[:2], original[:2]), pixel_to_module(*c.identity_uv, pose, calibration))
         if best is None or area > best[0]:

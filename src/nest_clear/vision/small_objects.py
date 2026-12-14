@@ -4,6 +4,7 @@ import math
 
 import cv2
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial.distance import pdist
 from skimage.morphology import skeletonize
 
@@ -235,14 +236,15 @@ def _split_ridge(ridge: Mask, claimants: list[int], seeds: list[Mask], windows: 
     if len(claimants) == 1:
         yield claimants[0], ridge
         return
-    best = np.full(ridge.pixels.shape, np.inf, np.float32)
+    best = np.full(ridge.pixels.shape, np.inf)
     owner = np.full(ridge.pixels.shape, -1, np.int32)
     for i in claimants:
         allowed = _intersection(ridge.box, windows[i])
         if allowed is None:
             continue
         box = _bounds([allowed, seeds[i].box])
-        distance = cv2.distanceTransform(255 - seeds[i].placed(box), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        # 精确距离的同距像素由先到的种子保留。用 float64 保持这个规则。
+        distance = distance_transform_edt(seeds[i].placed(box) == 0)
         distance = distance[_slice(allowed, box[:2])]
         section = _slice(allowed, ridge.box[:2])
         closer = distance < best[section]

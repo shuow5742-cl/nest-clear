@@ -88,7 +88,7 @@ class EventRecorder:
         }
         if self.before_emit:
             self.before_emit(row)
-            row["tray_id"] = self.tray_id
+            row["tray_id"] = fields.get("tray_id", self.tray_id)
         path = (self.run_directory / "events.jsonl" if self.run_directory else
                 daily_file(self.directory, "events.jsonl", now.date()))
         line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode()

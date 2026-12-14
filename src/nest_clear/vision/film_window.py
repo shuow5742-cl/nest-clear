@@ -1,5 +1,7 @@
 """定位料盘菲林内框并生成正常挑毛所用的图像窗口。"""
 
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from importlib.resources import files
 from itertools import combinations
@@ -430,37 +432,72 @@ class FilmWindow:
         raise WindowError(f"{reason}，检出标记 {len(frame.markers)} 个，残差 {residual_text}")
 
 
+_HIST_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_hist_pool() -> ThreadPoolExecutor:
+    global _HIST_POOL
+    if _HIST_POOL is None:
+        _HIST_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="fw-hist")
+        atexit.register(_HIST_POOL.shutdown, wait=False)
+    return _HIST_POOL
+
+
 def _median(image, mask, area):
     """按通道求掩膜内中位数，八位图使用直方图避免复制前景。"""
     if image.dtype != np.uint8:
         return np.median(image[mask != 0], axis=0)
     channels = 1 if image.ndim == 2 else image.shape[2]
     middle = [(area - 1) // 2, area // 2]
-    return np.array([
-        np.searchsorted(cv2.calcHist([image], [channel], mask, [256], [0, 256]).cumsum(), middle, side="right").mean()
-        for channel in range(channels)
-    ], dtype=image.dtype)
+
+    def channel_median(channel: int):
+        hist = cv2.calcHist([image], [channel], mask, [256], [0, 256]).cumsum()
+        return np.searchsorted(hist, middle, side="right").mean()
+
+    if channels > 1 and area >= 100_000:
+        vals = [f.result() for f in [_get_hist_pool().submit(channel_median, c) for c in range(channels)]]
+    else:
+        vals = [channel_median(c) for c in range(channels)]
+    return np.array(vals, dtype=image.dtype)
 
 
 def crop_window(image: np.ndarray, location: WindowLocation) -> WindowCrop:
     """裁剪掩膜外接矩形，并以框内中位数填充框外像素。"""
-    mask = np.zeros(image.shape[:2], np.uint8)
+    h_img, w_img = image.shape[:2]
+    mask = np.zeros((h_img, w_img), np.uint8)
+    sub = None
+    px0 = py0 = area = x = y = w = h = rx = ry = 0
     if len(location.inset) >= 3:
-        cv2.fillPoly(mask, [np.rint(location.inset * 256).astype(np.int32)], 255, shift=8)
-        # 去除多边形栅格化时四舍五入到边界外的一圈像素。
-        mask = cv2.erode(mask, np.ones((3, 3), np.uint8))
-    area = cv2.countNonZero(mask)
-    x, y, w, h = cv2.boundingRect(mask)
+        inset = np.asarray(location.inset)
+        min_xy = np.floor(inset.min(axis=0)).astype(int)
+        max_xy = np.ceil(inset.max(axis=0)).astype(int) + 1
+        px0 = max(0, int(min_xy[0]) - 2)
+        py0 = max(0, int(min_xy[1]) - 2)
+        px1 = min(w_img, int(max_xy[0]) + 2)
+        py1 = min(h_img, int(max_xy[1]) + 2)
+        if px0 < px1 and py0 < py1:
+            sub = np.zeros((py1 - py0, px1 - px0), np.uint8)
+            pts = np.rint(inset * 256).astype(np.int32) - (px0 * 256, py0 * 256)
+            cv2.fillPoly(sub, [pts], 255, shift=8)
+            # 去除多边形栅格化时四舍五入到边界外的一圈像素。
+            sub = cv2.erode(sub, _ERODE_3X3)
+            area = cv2.countNonZero(sub)
+            if area:
+                rx, ry, w, h = cv2.boundingRect(sub)
+                x, y = rx + px0, ry + py0
+                mask[py0:py1, px0:px1] = sub
     if area < 16 or min(w, h) < 3:
         return WindowCrop(None, mask, (x, y), area / mask.size)
-    selection = np.s_[y:y+h, x:x+w]
-    crop = image[selection].copy()
+    crop = image[y:y + h, x:x + w].copy()
     fill = None
     if area < mask.size:
-        local_mask = mask[selection]
+        local_mask = np.ascontiguousarray(sub[ry:ry + h, rx:rx + w]) if sub is not None else mask[y:y + h, x:x + w]
         fill = _median(crop, local_mask, area)
         crop[local_mask == 0] = fill
     return WindowCrop(crop, mask, (x, y), area / mask.size, fill)
+
+
+_ERODE_3X3 = np.ones((3, 3), np.uint8)
 
 
 def restore_candidate(candidate: HairCandidate, offset: tuple[int, int]) -> HairCandidate:

@@ -1,11 +1,15 @@
 """大毛粗拍、物理门和精定位。"""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
+import os
+
+import cv2
 
 from nest_clear.config import VisionConfig
 from ..film_window import candidate_in_window, restore_candidate
 from ..hair import HairCandidate
-from ..hair_integration import measure
+from ..hair_integration import measure_batch
 from .big_fine import roi_bounds, select_fine_target
 from .big_foreign import INSET_EROSION_PX, detect_foreign
 from .big_review import contour_in_window, review_candidate
@@ -20,12 +24,22 @@ class BigHairMode:
         self.foreign = config.big_foreign_detector
         self.fine_box_half_mm = config.fine_box_half_mm
         self.fine_roi_mm = config.big_fine_roi_mm
+        self._executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="big-hair-foreign")
+                          if self.foreign.enabled else None)
+
+    def shutdown(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown()
 
     def _observations(self, frame: HairFrame, pixels):
+        visible = [pixel for pixel in pixels if not frame.ignored(pixel)]
+        hair_cands = [pixel for pixel in visible if isinstance(pixel, HairCandidate)]
+        hair_obs = measure_batch(hair_cands, frame.pose, frame.calibration, self.hair)
+        hair_iter = iter(hair_obs)
         observations = [
-            measure(pixel, frame.pose, frame.calibration, self.hair)
-            if isinstance(pixel, HairCandidate) else stub_observation(pixel, frame.pose, frame.calibration)
-            for pixel in pixels if not frame.ignored(pixel)
+            next(hair_iter) if isinstance(pixel, HairCandidate)
+            else stub_observation(pixel, frame.pose, frame.calibration)
+            for pixel in visible
         ]
         if self.review.enabled:
             scale_um_per_px = frame.scale()
@@ -51,11 +65,30 @@ class BigHairMode:
         return detect_legacy(frame)
 
     def coarse(self, frame: HairFrame) -> dict:
-        observations = self._observations(frame, self._detect(frame))
-        frame.assign_responsibility(observations)
-        result = {"observations": observations}
-        frame.apply_exposure(observations, result)
-        if frame.location is not None and self.foreign.enabled:
+        future = None
+        foreign_result: dict = {}
+        prev_threads = None
+        if frame.location is not None and self.foreign.enabled and self._executor is not None:
+            # 并行阶段收敛 OpenCV 内部线程数，避免与异物线程竞争 CPU。
+            prev_threads = cv2.getNumThreads()
+            cv2.setNumThreads(max(2, min(4, (os.cpu_count() or 4) // 2)))
+            frame.scale()
+            future = self._executor.submit(
+                project_foreign, frame, foreign_result, partial(detect_foreign, config=self.foreign), INSET_EROSION_PX
+            )
+        try:
+            observations = self._observations(frame, self._detect(frame))
+            frame.assign_responsibility(observations)
+            result = {"observations": observations}
+            frame.apply_exposure(observations, result)
+        finally:
+            if future is not None:
+                future.result()
+            if prev_threads is not None:
+                cv2.setNumThreads(prev_threads)
+        if future is not None:
+            result.update(foreign_result)
+        elif frame.location is not None and self.foreign.enabled:
             project_foreign(frame, result, partial(detect_foreign, config=self.foreign), INSET_EROSION_PX)
         return result
 

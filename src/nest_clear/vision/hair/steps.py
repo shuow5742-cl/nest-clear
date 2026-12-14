@@ -89,12 +89,19 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
             timings_ms[name] = (now - started) * 1000.0
             started = now
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    bg60 = float(np.percentile(gray[::4, ::4], 60))
+    bg60 = (core._percentile_u8(gray[::4, ::4], 60) if gray.dtype == np.uint8
+            else float(np.percentile(gray[::4, ::4], 60)))
     dark_max = int(max(35, min(cfg.hair_dark_max, bg60 - cfg.core_bg_margin)))
-    mask = (gray < dark_max).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((cfg.dark_open_k, cfg.dark_open_k), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((cfg.dark_close_k, cfg.dark_close_k), np.uint8))
+    mask = (cv2.threshold(gray, dark_max - 1, 255, cv2.THRESH_BINARY_INV)[1]
+            if dark_max > 0 else np.zeros_like(gray))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, core._ones_kernel(cfg.dark_open_k))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, core._ones_kernel(cfg.dark_close_k))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    clip_at = min(255, round(bg60))
+    blur_future = None
+    if len(contours) >= 16:
+        clipped = np.minimum(gray, np.uint8(clip_at))
+        blur_future = core._get_pool().submit(lambda: cv2.subtract(core._blur_background(clipped, cfg=cfg), gray))
     clumps = []
     for contour in contours:
         area = float(cv2.contourArea(contour))
@@ -103,33 +110,42 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
             continue
         sub = np.zeros((h, w), np.uint8)
         cv2.drawContours(sub, [contour - [x, y]], -1, 255, -1)
-        if not np.any(sub):
+        coords = np.nonzero(sub)
+        if not len(coords[0]):
             continue
         dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
         # Gen1 also overflows the float32 median on solid contours that fill
         # their bounding box: OpenCV returns float32 max for every distance.
-        radius = float(np.median(dist[sub > 0]))
-        px, py, _, angle = core._hair_pick_point(sub, dist, cfg=cfg)
+        radius = float(np.median(dist[coords]))
+        px, py, _, angle = core._hair_pick_point(sub, dist, cfg=cfg, coords=coords)
         clumps.append(core.HairClump(pick_point_xy=(float(px + x), float(py + y)),
             bbox=core._BBox(float(x), float(y), float(x + w), float(y + h)),
             polygon_xy=[(int(pt[0][0]), int(pt[0][1])) for pt in contour],
             confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=int(area),
             pick_angle_deg=angle, object_type=core.HAIR_TYPE, thick_radius=radius))
-    clip_at = min(255, round(bg60))
-    clipped = np.minimum(gray, np.uint8(clip_at))
-    line_dark = cv2.subtract(core._blur_background(clipped, cfg=cfg), gray)
+    if blur_future is not None:
+        line_dark = blur_future.result()
+    else:
+        clipped = np.minimum(gray, np.uint8(clip_at))
+        line_dark = cv2.subtract(core._blur_background(clipped, cfg=cfg), gray)
     mark("dark_core")
     covered = np.zeros(gray.shape, np.uint8)
     for det in clumps:
         if det.polygon_xy:
             cv2.fillPoly(covered, [np.asarray(det.polygon_xy, np.int32)], 255)
-    covered_bool = cv2.dilate(covered, np.ones((cfg.covered_dilate_k, cfg.covered_dilate_k), np.uint8)) > 0
+    dilate_ker = core._ones_kernel(cfg.covered_dilate_k)
+    covered_bool = cv2.dilate(covered, dilate_ker) > 0
+    before_line = len(clumps)
     clumps.extend(core._line_hairs(gray, covered_bool, line_dark, bg_ceiling=int(bg60), cfg=cfg))
     mark("line")
-    for det in clumps:
-        if det.pick_method == 'cv-line' and det.polygon_xy:
-            cv2.fillPoly(covered, [np.asarray(det.polygon_xy, np.int32)], 255)
-    covered_bool = cv2.dilate(covered, np.ones((cfg.covered_dilate_k, cfg.covered_dilate_k), np.uint8)) > 0
+    if len(clumps) > before_line:
+        added_line = False
+        for det in clumps[before_line:]:
+            if det.pick_method == 'cv-line' and det.polygon_xy:
+                cv2.fillPoly(covered, [np.asarray(det.polygon_xy, np.int32)], 255)
+                added_line = True
+        if added_line:
+            covered_bool = cv2.dilate(covered, dilate_ker) > 0
     clumps.extend(core._fiber_density_clumps(gray, line_dark, covered_bool, bg_ceiling=int(bg60), cfg=cfg))
     mark("fiber")
     shape = image_bgr.shape[:2]
@@ -143,7 +159,7 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_before")
     clumps = core._seed_grow_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, roi=region,
-                                  background=(clip_at, line_dark) if region is not None else None)
+                                  background=(clip_at, line_dark))
     mark("seed_grow")
     if region is not None:
         context = core._trace_context_indices([c.bbox for c in clumps], region, cfg=cfg)
@@ -157,14 +173,17 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     clumps = core._refine_pick_points(clumps, gray, line_dark, cfg=cfg)
     mark("refine")
     clumps.sort(key=lambda c: -c.mask_area)
-    result = []
-    for c in clumps:
+
+    def build_candidate(c: core.HairClump) -> HairCandidate:
         ratio, fraction, reason = core.clump_paleness(c, gray, cfg=cfg)
         bbox = (c.bbox.x1, c.bbox.y1, c.bbox.x2, c.bbox.y2)
-        result.append(HairCandidate(c.pick_point_xy, c.pick_angle_deg, tuple(map(tuple, c.polygon_xy)),
+        return HairCandidate(
+            c.pick_point_xy, c.pick_angle_deg, tuple(map(tuple, c.polygon_xy)),
             bbox, ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2),
             core._clump_length_px(c, cfg=cfg), c.mask_area, ratio, fraction,
-            reason,
-            c.pick_method))
+            reason, c.pick_method,
+        )
+
+    result = [build_candidate(c) for c in clumps]
     mark("relabel_output")
     return result
