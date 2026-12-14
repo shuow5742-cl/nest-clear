@@ -198,7 +198,7 @@ class VisionWorker(AsyncRequestWorker):
             return self.detector
         if self._big_detector is None:
             calibration = self.calibration if self.detector.calibration is not None else None
-            self._big_detector = HairDetector(self.config.hair_detector, calibration, pose[2],
+            self._big_detector = HairDetector(self.config.big_hair_detector, calibration, pose[2],
                                               self.config.scale_z_bin_mm)
         return self._big_detector
 
