@@ -225,6 +225,17 @@ class SmallHairConfig:
 
 
 @dataclass(frozen=True)
+class BigReviewConfig:
+    """大毛粗拍和精拍共用的复核及检测参数覆盖。"""
+
+    enabled: bool = False
+    min_saturation: float = 0.15
+    min_absorbance_b_minus_r: float = 0.02
+    black_max_gray_ratio: float = 0.45
+    hair_detector: HairDetectConfig | None = None
+
+
+@dataclass(frozen=True)
 class VisionConfig:
     """保存相机模式、标定文件和占位检测器参数。"""
 
@@ -257,6 +268,13 @@ class VisionConfig:
     small_hair: SmallHairConfig | None = None
     big_foreign_detector: BigForeignDetectorConfig = field(default_factory=BigForeignDetectorConfig)
     big_fine_roi_mm: float | None = 12.0
+    big_review: BigReviewConfig = field(default_factory=BigReviewConfig)
+
+    @property
+    def big_hair_detector(self) -> HairDetectConfig:
+        if self.big_review.enabled and self.big_review.hair_detector is not None:
+            return self.big_review.hair_detector
+        return self.hair_detector
 
     @property
     def small_hair_settings(self) -> SmallHairConfig:
@@ -845,6 +863,34 @@ def _small_objects_config(value: Any, config_dir: Path | None = None) -> SmallOb
     return config
 
 
+def _big_review_config(value: Any, base_hair: dict) -> BigReviewConfig:
+    path = "vision.big_review"
+    defaults = BigReviewConfig()
+    values = _mapping({
+        "enabled": defaults.enabled,
+        "min_saturation": defaults.min_saturation,
+        "min_absorbance_b_minus_r": defaults.min_absorbance_b_minus_r,
+        "black_max_gray_ratio": defaults.black_max_gray_ratio,
+        "hair_detector": {},
+        **value,
+    } if isinstance(value, dict) else value,
+        path, ["enabled", "min_saturation", "min_absorbance_b_minus_r", "black_max_gray_ratio", "hair_detector"])
+    if type(values["enabled"]) is not bool:
+        _fail(path + ".enabled", "应为布尔值")
+    saturation = _number(values["min_saturation"], path + ".min_saturation")
+    if not 0 <= saturation <= 1:
+        _fail(path + ".min_saturation", "应在 0 到 1 之间")
+    absorbance = _number(values["min_absorbance_b_minus_r"], path + ".min_absorbance_b_minus_r")
+    black_gray = _number(values["black_max_gray_ratio"], path + ".black_max_gray_ratio")
+    if not 0 <= black_gray <= 1:
+        _fail(path + ".black_max_gray_ratio", "应在 0 到 1 之间")
+    overrides = values["hair_detector"]
+    if not isinstance(overrides, dict):
+        _fail(path + ".hair_detector", "应为映射")
+    hair = _hair_config({**base_hair, **overrides}, path + ".hair_detector") if overrides else None
+    return BigReviewConfig(values["enabled"], saturation, absorbance, black_gray, hair)
+
+
 def _foreign_detector_config(value: Any, *, big: bool = False) -> ForeignDetectorConfig | BigForeignDetectorConfig:
     """拒绝未知字段、非有限数值和无效门限。"""
     path = "vision.big_foreign_detector" if big else "vision.foreign_detector"
@@ -1364,12 +1410,13 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         vision_data.setdefault("foreign_detector", {})
         vision_data.setdefault("big_foreign_detector", {})
         vision_data.setdefault("big_fine_roi_mm", 12.0)
+        vision_data.setdefault("big_review", {})
         vision_data.setdefault("tool_check_enabled", True)
     v = _mapping(
         vision_data,
         "vision",
         ["camera_backend", "calibration", "pixels", "dedup_radius_mm", "max_targets", "hair_detector", "detector", "allow_placeholder_calibration", "review_radius_mm", "skip_radius_mm", "max_picks_per_view", "preview", "responsibility_zone", "ignore_regions_px", "max_fine_targets", "fine_box_half_mm", "cap_ratio", "tool_check_enabled", "tool_check_min_attempts", "tool_check_ratio", "max_coarse_shots_per_view", "scale_z_bin_mm", "pick_region_mm", "exposure_gate", "film_window", "foreign_detector", "big_foreign_detector"]
-        + ["big_fine_roi_mm"]
+        + ["big_fine_roi_mm", "big_review"]
         + (["small_hair"] if isinstance(vision_data, dict) and "small_hair" in vision_data else []),
     )
     film_window = _film_window_config(v["film_window"], path)
@@ -1497,9 +1544,11 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         big_fine_roi = _number(big_fine_roi, "vision.big_fine_roi_mm")
         if big_fine_roi < 0:
             _fail("vision.big_fine_roi_mm", "须为非负数或 null")
+    hair = _hair_config(v["hair_detector"])
+    big_review = _big_review_config(v["big_review"], v["hair_detector"])
     vision = VisionConfig(
         v["camera_backend"], _string(v["calibration"], "vision.calibration"), pixels, radius, v["max_targets"],
-        _hair_config(v["hair_detector"]), v["detector"], v["allow_placeholder_calibration"],
+        hair, v["detector"], v["allow_placeholder_calibration"],
         review, skip, v["max_picks_per_view"], preview["window"], v["responsibility_zone"], regions,
         v["max_fine_targets"], fine_half, cap_ratio, v["tool_check_min_attempts"], tool_ratio,
         v["max_coarse_shots_per_view"], _number(v["scale_z_bin_mm"], "vision.scale_z_bin_mm", True), region,
@@ -1510,6 +1559,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         small_hair=small_hair,
         big_foreign_detector=_foreign_detector_config(v["big_foreign_detector"], big=True),
         big_fine_roi_mm=big_fine_roi,
+        big_review=big_review,
     )
     if scan.fov_mm is None:
         scan = replace(scan, fov_mm=tuple(vision.hair_detector.expected_um_per_px * n / 1000 for n in (4024, 3036)))
