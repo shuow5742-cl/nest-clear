@@ -6,7 +6,9 @@ from typing import Any
 
 from nest_clear.comm import Handshake
 from nest_clear.comm.handshake import ECHO_NAMES
-from nest_clear.comm.position import format_settle_diagnostic, read_stable_position, settle_params_from_config
+from nest_clear.comm.position import (
+    InvalidPositionError, format_settle_diagnostic, read_stable_position, settle_params_from_config,
+)
 from nest_clear.guard import GuardError, diagnostic
 from autoweaver.worker import AsyncRequestWorker
 
@@ -21,6 +23,11 @@ class PlcWorker(AsyncRequestWorker):
         """绑定已预检的握手和连接。"""
         super().__init__()
         self.handshake = handshake
+
+    def on_attach(self) -> None:
+        super().on_attach()
+        self.declare_state("plc.capture_settle", bool)
+        self.write_state("plc.capture_settle", True)
 
     def initialize(self) -> int:
         """按启动基线清理应答区或处理遗留请求。"""
@@ -58,6 +65,16 @@ class PlcWorker(AsyncRequestWorker):
             return self.handshake.read_request()
         if operation == "actual":
             return self.handshake.io.read_real32_block(self.handshake.contract["actual_x"].address, 3)
+        if operation == "capture_settle":
+            try:
+                _, result = read_stable_position(
+                    self.handshake.io, self.handshake.contract, **payload["params"],
+                    started=payload["started"], stop_event=payload["stop_event"],
+                )
+                return result
+            except InvalidPositionError:
+                # 保留到位叶节点原有的无效坐标诊断和失败路径。
+                return None
         if operation == "actual_probe":
             params = settle_params_from_config(payload.get("settle"))
             samples = deque(maxlen=min(payload.get("count", 1), params["samples"]))

@@ -3,6 +3,7 @@
 from collections.abc import Callable
 import logging
 import math
+from threading import Event
 import time
 import json
 from typing import Any
@@ -446,27 +447,46 @@ class SettlePosition(CallWorker):
 
 
 class CheckArrival(CallWorker):
-    """异步重复读取扫描位，基于 PositionSettler 等待稳定或超时，不阻塞行为树 tick。"""
+    """等待扫描位稳定。粗拍和精拍优先在 PLC Worker 内连续采样。"""
 
     def __init__(self, board: Any, config: Config, events: EventRecorder, clock=time.monotonic) -> None:
-        super().__init__(board, "plc", {"operation": "actual"}, "arrival_sample", name="读取实时坐标")
+        super().__init__(board, "plc", self._arrival_payload, "arrival_sample", name="读取实时坐标")
         self.config, self.events, self.clock = config, events, clock
         self._settler: PositionSettler | None = None
+        self._stop_event: Event | None = None
         self.pending = False
 
+    def _arrival_payload(self, bb: Any) -> dict[str, Any]:
+        if self._stop_event is None:
+            return {"operation": "actual"}
+        return {
+            "operation": "capture_settle",
+            "params": settle_params_from_config(self.config),
+            "started": self.clock(),
+            "stop_event": self._stop_event,
+        }
+
     def on_start(self) -> Status:
-        params = settle_params_from_config(self.config)
-        self._settler = PositionSettler(
-            interval_s=params["interval_s"],
-            samples=params["samples"],
-            jitter_mm=params["jitter_mm"],
-            timeout_s=params["timeout_s"],
-            clock=self.clock,
-        )
+        if self.snapshot.get("plc.capture_settle", False) and self._blackboard.read("work_action") in ("coarse", "fine"):
+            self._stop_event = Event()
+            return super().on_start()
+        self._stop_event = None
+        self._settler = PositionSettler(**settle_params_from_config(self.config), clock=self.clock)
         self.pending = True
         return super().on_start()
 
+    def on_halted(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+
     def on_running(self) -> Status:
+        if self._stop_event is not None:
+            status = super().on_running()
+            if status != Status.SUCCESS:
+                return status
+            res = self._blackboard.read("arrival_sample")
+            return self._invalid_position() if res is None else self.finish(res)
+
         settler = self._settler
         assert settler is not None
         now = self.clock()
@@ -481,19 +501,18 @@ class CheckArrival(CallWorker):
         status = super().on_running()
         if status != Status.SUCCESS:
             return status
-        now = self.clock()
-        raw = self._blackboard.read("arrival_sample")
         try:
-            res = settler.add_sample(raw, now=now)
+            res = settler.add_sample(self._blackboard.read("arrival_sample"), now=self.clock())
         except ValueError:
-            reason = "读取实时坐标无效"
-            self._blackboard.write("error", reason, self.name)
-            self._blackboard.write("error_diagnostic", diagnostic(reason, code="MOTION-ARRIVAL", where="扫描位到位校验", hint="检查实时坐标和通信。"), self.name)
-            return Status.FAILURE
+            return self._invalid_position()
         self.pending = False
-        if res is not None:
-            return self.finish(res)
-        return Status.RUNNING
+        return self.finish(res) if res is not None else Status.RUNNING
+
+    def _invalid_position(self) -> Status:
+        reason = "读取实时坐标无效"
+        self._blackboard.write("error", reason, self.name)
+        self._blackboard.write("error_diagnostic", diagnostic(reason, code="MOTION-ARRIVAL", where="扫描位到位校验", hint="检查实时坐标和通信。"), self.name)
+        return Status.FAILURE
 
     def finish(self, res: PositionSettleResult) -> Status:
         bb = self._blackboard
