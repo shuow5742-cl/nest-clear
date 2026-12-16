@@ -3,12 +3,13 @@ from __future__ import annotations
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
-import heapq
 import math
 import os
 from dataclasses import dataclass, replace
 import cv2
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from skimage.morphology import skeletonize
 HAIR_TYPE = "hair"
 CRUMB_TYPE = "crumb"
@@ -825,27 +826,34 @@ def _linefit_link_clumps(clumps: list[HairClump], gray: np.ndarray, shape: tuple
             break
         Pa = P[avail]
         best_cnt, best_pair = (0, None)
-        for ii in range(len(avail)):
-            delta = np.abs(Pa[ii + 1:] - Pa[ii])
-            neighbors = np.flatnonzero(np.all(delta <= cfg.line_seed_max, axis=1)) + ii + 1
+        for ii, anchor in enumerate(Pa):
+            dx, dy = np.abs(Pa.T - anchor[:, None])
+            neighbors = np.flatnonzero((dx[ii + 1:] <= cfg.line_seed_max) &
+                                       (dy[ii + 1:] <= cfg.line_seed_max)) + ii + 1
             if not len(neighbors):
                 continue
-            local_mask = np.all(np.abs(Pa - Pa[ii]) <= search_radius, axis=1)
-            Pa_loc = Pa[local_mask]
+            Pa_loc = Pa[(dx <= search_radius) & (dy <= search_radius)]
             if len(Pa_loc) <= best_cnt:
                 continue
-            rel_loc = Pa_loc - Pa[ii]
-            for jj in neighbors:
-                seg = Pa[int(jj)] - Pa[ii]
-                L = float(np.hypot(seg[0], seg[1]))
-                if L < 1.0 or L > cfg.line_seed_max:
+            rel_loc = Pa_loc - anchor
+            # 批量计算带宽与投影计数，限制每批临时矩阵的大小。
+            # 每段保留原来的 hypot 与矩阵-向量乘法，平局保留最早的端点。
+            for start in range(0, len(neighbors), 64):
+                ends = neighbors[start:start + 64]
+                segments = Pa[ends] - anchor
+                lengths = np.array([np.hypot(x, y) for x, y in segments])
+                valid = (lengths >= 1.0) & (lengths <= cfg.line_seed_max)
+                if not valid.any():
                     continue
-                d = seg / L
-                proj = rel_loc @ d
-                perp = np.abs(rel_loc[:, 0] * -d[1] + rel_loc[:, 1] * d[0])
-                cnt = int(np.count_nonzero((perp <= cfg.line_band) & (proj >= -1.0) & (proj <= L + 1.0)))
-                if cnt > best_cnt:
-                    best_cnt, best_pair = (cnt, (ii, int(jj)))
+                ends, segments, lengths = ends[valid], segments[valid], lengths[valid]
+                directions = segments / lengths[:, None]
+                proj = np.stack([rel_loc @ direction for direction in directions])
+                perp = np.abs(rel_loc[:, 0] * -directions[:, 1:] + rel_loc[:, 1] * directions[:, :1])
+                counts = np.count_nonzero((perp <= cfg.line_band) & (proj >= -1.0) &
+                                          (proj <= lengths[:, None] + 1.0), axis=1)
+                winner = int(np.argmax(counts))
+                if counts[winner] > best_cnt:
+                    best_cnt, best_pair = (int(counts[winner]), (ii, int(ends[winner])))
         if best_cnt < cfg.line_n_min or best_pair is None:
             break
         ii, jj = best_pair
@@ -962,41 +970,35 @@ def _skeleton_geodesic_px(poly_xy: list, *, cfg) -> float:
     m = np.zeros((h, w), np.uint8)
     cv2.fillPoly(m, [arr - [x, y]], 255)
     skel = skeletonize(m > 0)
-    ys, xs = np.nonzero(skel)
-    n = int(len(xs))
+    pixels = np.flatnonzero(skel)
+    n = len(pixels)
     if n <= 1:
         return float(n)
-    idx = {(int(ys[k]), int(xs[k])): k for k in range(n)}
-    r2 = 2.0 ** 0.5
-    steps = ((-1, -1, r2), (-1, 0, 1.0), (-1, 1, r2), (0, -1, 1.0), (0, 1, 1.0), (1, -1, r2), (1, 0, 1.0), (1, 1, r2))
-    adj: list[list] = [[] for _ in range(n)]
-    for k in range(n):
-        yy, xx = (int(ys[k]), int(xs[k]))
-        for dy, dx, wt in steps:
-            j = idx.get((yy + dy, xx + dx))
-            if j is not None:
-                adj[k].append((j, wt))
 
-    def _farthest(src: int) -> tuple[int, float]:
-        dist = [float('inf')] * n
-        dist[src] = 0.0
-        pq = [(0.0, src)]
-        best, bestd = (src, 0.0)
-        while pq:
-            d, u = heapq.heappop(pq)
-            if d > dist[u]:
-                continue
-            if d > bestd:
-                bestd, best = (d, u)
-            for j, wt in adj[u]:
-                nd = d + wt
-                if nd < dist[j]:
-                    dist[j] = nd
-                    heapq.heappush(pq, (nd, j))
-        return (best, bestd)
-    a, _ = _farthest(0)
-    _, span = _farthest(a)
-    return float(span)
+    columns = pixels % w
+    sources, targets, weights = [], [], []
+    diagonal = 2.0 ** 0.5
+    # 构建每条无向边一次，扁平坐标的左右越界不与相邻行相连。
+    for dy, dx, weight in ((0, 1, 1.0), (1, -1, diagonal), (1, 0, 1.0), (1, 1, diagonal)):
+        neighbors = pixels + dy * w + dx
+        indices = np.searchsorted(pixels, neighbors)
+        matches = ((columns + dx >= 0) & (columns + dx < w) &
+                   (pixels[np.minimum(indices, n - 1)] == neighbors))
+        sources.append(np.flatnonzero(matches))
+        targets.append(indices[matches])
+        weights.append(np.full(np.count_nonzero(matches), weight))
+
+    source, target, weight = map(np.concatenate, (sources, targets, weights))
+    graph = csr_matrix((np.tile(weight, 2), (np.r_[source, target], np.r_[target, source])),
+                       shape=(n, n))
+    distances = dijkstra(graph, indices=0)
+    distances[np.isinf(distances)] = -1
+    # 行主序的第一个最远点与原先 (距离, 节点序号) 堆的平局顺序相同。
+    farthest = int(np.argmax(distances))
+    distances = dijkstra(graph, indices=farthest)
+    distances[np.isinf(distances)] = -1
+    return float(distances.max())
+
 
 def _clump_length_px(clump: HairClump, *, cfg) -> float:
     """The clump's 'length' px for the >=2mm pick standard = its true CURVE (arc) length, taken as

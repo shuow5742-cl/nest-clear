@@ -165,10 +165,15 @@ class WindowCrop:
         """构造保持原图坐标的图像，供裸露筛选读取背景。"""
         if self.fill is None:
             return original
-        image = np.empty_like(original)
-        image[...] = self.fill
         x, y = self.offset
         h, w = self.image.shape[:2]
+        if original.dtype == np.uint8 and original.ndim == 3 and original.shape[2] == 3:
+            height, width = original.shape[:2]
+            return cv2.copyMakeBorder(self.image, y, height - y - h, x, width - x - w,
+                                      cv2.BORDER_CONSTANT | cv2.BORDER_ISOLATED,
+                                      value=tuple(map(int, self.fill)))
+        image = np.empty_like(original)
+        image[...] = self.fill
         image[y:y+h, x:x+w] = self.image
         return image
 
