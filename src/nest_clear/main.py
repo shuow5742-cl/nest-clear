@@ -505,6 +505,21 @@ class Application:
         self.events.emit("process_stop")
 
 
+    def wait_for_next_step(self) -> None:
+        """粗拍和精拍等待期间推进 Worker 交接，UI 和监督仍用原有的主循环节拍。"""
+        deadline = time.monotonic() + 0.02
+        while (remaining := deadline - time.monotonic()) > 0:
+            handle = self.handle
+            if (not self.events.request_pending or self.events.request_func != 20
+                    or handle is None or handle.result is not None
+                    or handle.batch.blackboard.read("work_action") not in ("coarse", "fine")):
+                time.sleep(remaining)
+                return
+            time.sleep(min(0.002, remaining))
+            if time.monotonic() < deadline:
+                self.clock.tick_once()
+
+
 class _FastStop(KeyboardInterrupt):
     """父程序因急停、重新初始化或故障要求立即停止推送。"""
 
@@ -527,7 +542,7 @@ def run(
             gate = SupervisorGate(config.record_directory, mark=app.mark)
         while True:
             app.step(gate)
-            time.sleep(0.02)
+            app.wait_for_next_step()
     except BaseException as exc:
         if isinstance(exc, _FastStop) or not isinstance(exc, KeyboardInterrupt):
             getattr(app, "publisher", NOOP_PUBLISHER).close(timeout=0)

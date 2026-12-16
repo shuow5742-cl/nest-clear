@@ -39,15 +39,19 @@ def settle_params_from_config(config: Any = None, **overrides: Any) -> dict[str,
     return params
 
 
+class InvalidPositionError(ValueError):
+    """读数或目标无法表示有限的三轴坐标。"""
+
+
 def _validate_xyz(value: Any, label: str = "实时坐标") -> tuple[float, float, float]:
     try:
         if len(value) != 3:
             raise ValueError(f"{label}无效")
         xyz = tuple(float(v) for v in value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{label}无效") from exc
+        raise InvalidPositionError(f"{label}无效") from exc
     if not all(math.isfinite(v) for v in xyz):
-        raise ValueError(f"{label}无效")
+        raise InvalidPositionError(f"{label}无效")
     return xyz
 
 
@@ -272,6 +276,7 @@ def read_stable_position(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
     stop_event: Any = None,
+    started: float | None = None,
 ) -> tuple[tuple[float, float, float], PositionSettleResult]:
     """同步读取 PLC 实时坐标，等读数在滑动窗口内稳定（及满足目标偏差）后返回 (xyz, 诊断)。"""
     params = settle_params_from_config(
@@ -293,6 +298,8 @@ def read_stable_position(
         timeout_statistic=timeout_statistic,
         clock=clock,
     )
+    if started is not None:
+        settler.start(started)
     while True:
         if stop_event is not None and stop_event.is_set():
             raise RuntimeError("会话已结束")
