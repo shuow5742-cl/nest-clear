@@ -98,6 +98,8 @@ class VisionWorker(AsyncRequestWorker):
     """为每帧计算物理门、挑后结果和已尝试过滤，不阻塞行为树 tick。"""
 
     name = "vision"
+    # 识别结果可含掩膜、得分图和局部灰度块，同样只保留最近 4 条。
+    max_retained_results = 4
 
     def __init__(self, detector: Detector | HairDetector, calibration: Calibration, radius: float,
                  maximum: int, config: VisionConfig | None = None, *, pick_accuracy: dict[str, Any] | None = None) -> None:

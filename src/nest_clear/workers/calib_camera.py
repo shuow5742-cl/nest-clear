@@ -44,6 +44,8 @@ class CalibCameraWorker(AsyncRequestWorker):
     """持有两台设备，供后续对刀流程通过异步请求采图。"""
 
     name = "calib_camera"
+    # 单条结果可含两路多帧原图；各流程取完再发下一次请求，最多 1 条未读，留 3 条余量。
+    max_retained_results = 4
 
     def __init__(
         self,

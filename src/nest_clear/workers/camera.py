@@ -21,6 +21,8 @@ _sequence = itertools.count(1)
 
 class CameraWorker(AsyncRequestWorker):
     name = "camera"
+    # 结果含整幅原图（约 37 MB）；各流程连拍也是取完再发下一张，最多 1 条未读，留 3 条余量。
+    max_retained_results = 4
 
     def __init__(self, backend: str, sn: str, camera: Any = None, *, timeout_s: float = 3.0,
                  exposure_us: float | None = None, gain_db: float | None = None,
