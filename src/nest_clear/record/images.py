@@ -1,6 +1,6 @@
 """后台归档原图与检测叠加图，并清理过期图片。"""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, timedelta
 import logging
 import hashlib
@@ -9,6 +9,7 @@ from queue import Empty, Full, Queue
 from pathlib import Path
 import shutil
 import threading
+import time
 from typing import Any
 
 import cv2
@@ -48,12 +49,17 @@ class ImageArchive:
         quality: int,
         retention_days: int,
         queue_size: int = 32,
+        *,
+        wait_when_full: bool = False,
+        queue_wait_timeout_s: float = 1.0,
     ) -> None:
         """清理过期图片，队列容量包括正在写入的图片。"""
         self.events = events
         self.enabled = enabled
         self.image_format = image_format
         self.quality = quality
+        self.wait_when_full = wait_when_full
+        self.queue_wait_timeout_s = queue_wait_timeout_s
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.render_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-render")
         self.slots = threading.BoundedSemaphore(queue_size)
@@ -89,7 +95,14 @@ class ImageArchive:
                     tray: str, view: int, shot: str, task_id: int) -> str | None:
         """为一次采图提交固定名称的 PNG 原图。"""
         stem = f"{sequence:06d}_{kind}_t{tray_number(tray)}_v{view:02d}_{shot}"
-        return self._submit(image, None, view, task_id, None, stem, capture_id)
+        # 实拍原图使用 PNG 行滤波和 RLE，避免默认字典搜索占用识别资源。
+        # 非默认压缩配置、灰度图和高位深图沿用原编码参数。
+        png_rle = (
+            self.events.run_directory is not None and self.image_format == "png" and self.quality == 3
+            and isinstance(image, np.ndarray) and image.dtype == np.uint8
+            and image.ndim == 3 and image.shape[2] == 3
+        )
+        return self._submit(image, None, view, task_id, None, stem, capture_id, png_rle=png_rle)
 
     def overlay(
         self,
@@ -105,14 +118,35 @@ class ImageArchive:
     def rendered(self, image: np.ndarray, scan: int, task_id: int, raw_path: str | None,
                  preview: bool = False, capture_id: str | None = None) -> None:
         """异步归档画面及最新 JPEG，预览交给独立线程且只保留最新帧。"""
+        # 归档 BGR 叠加图和最新画面使用同一份快照。灰度归档会转成 BGR，
+        # 仍须单独编码最新画面，保持原来的灰度 JPEG。
+        snapshot = image.copy()
+        jpeg: Future[bytes | None] | None = None
         if self.events.run_directory is not None and raw_path is None:
             if self.enabled:
                 self.events.emit("image_dropped", task_id=task_id, capture_id=capture_id,
                                  kind="overlay", reason="raw_image_unavailable",
                                  **self.capture_context.get(capture_id, {}))
         else:
-            self._submit(image, [], scan, task_id, raw_path, capture_id=capture_id)
-        self.executor.submit(self._write_live, image.copy())
+            archive_is_jpeg = (
+                Path(raw_path).name.endswith("_raw.png")
+                if self.events.run_directory is not None else self.image_format == "jpg"
+            )
+            if (
+                archive_is_jpeg and (self.image_format != "jpg" or self.quality == 95)
+                and snapshot.dtype == np.uint8 and snapshot.ndim == 3 and snapshot.shape[2] == 3
+                and getattr(self._write, "__func__", None) is ImageArchive._write
+                and getattr(self._write_live, "__func__", None) is ImageArchive._write_live
+            ):
+                jpeg = Future()
+            path = self._submit(snapshot, [], scan, task_id, raw_path, capture_id=capture_id,
+                                copy_image=False, live_jpeg=jpeg)
+            if path is None:
+                jpeg = None
+        if jpeg is None:
+            self.executor.submit(self._write_live, snapshot)
+        else:
+            self.executor.submit(self._write_live_from_archive, snapshot, jpeg)
         if preview:
             self._offer_preview(image)
 
@@ -157,22 +191,36 @@ class ImageArchive:
 
         self.render_executor.submit(run)
 
+    def _write_live_from_archive(self, image: np.ndarray, jpeg: Future[bytes | None]) -> None:
+        data = jpeg.result()
+        if data is None:
+            self._write_live(image)
+        else:
+            self._save_live(data)
+
     def _write_live(self, image: np.ndarray) -> None:
         """在归档线程原子替换最新画面，失败时只记录警告。"""
+        try:
+            ok, data = cv2.imencode(".jpg", image)
+            if not ok:
+                raise OSError("JPEG 编码失败")
+        except Exception as exc:
+            record_image_error(self.events, "最新画面", exc)
+            return
+        self._save_live(data.tobytes())
+
+    def _save_live(self, data: bytes) -> None:
         try:
             from nest_clear.paths import live_image_file
             path = live_image_file(self.events.directory)
             path.parent.mkdir(parents=True, exist_ok=True)
-            ok, data = cv2.imencode(".jpg", image)
-            if not ok:
-                raise OSError("JPEG 编码失败")
             temp = path.with_suffix(".tmp")
-            temp.write_bytes(data.tobytes())
+            temp.write_bytes(data)
             os.replace(temp, path)
             legacy = ((self.events.run_directory / "live") if self.events.run_directory else daily_file(self.events.directory, "live", self.events.clock().date())) / "latest.jpg"
             legacy.parent.mkdir(parents=True, exist_ok=True)
             tmp = legacy.with_suffix(".tmp")
-            tmp.write_bytes(data.tobytes())
+            tmp.write_bytes(data)
             os.replace(tmp, legacy)
         except Exception as exc:
             record_image_error(self.events, "最新画面", exc)
@@ -254,8 +302,12 @@ class ImageArchive:
         raw_path: str | None,
         stem: str | None = None,
         capture_id: str | None = None,
+        *,
+        copy_image: bool = True,
+        live_jpeg: Future[bytes | None] | None = None,
+        png_rle: bool = False,
     ) -> str | None:
-        """无等待地申请图片槽位，队列满时记录丢弃。"""
+        """申请图片槽位。生产归档在队列满时限时等待空位。"""
         if not self.enabled:
             return None
         now = self.events.clock()
@@ -278,34 +330,42 @@ class ImageArchive:
                 daily_file(self.events.directory, "images", now.date()) / f"{stem}_{kind}.{self.image_format}"
             )
             relative = path.relative_to(self.events.directory)
-        if not self.slots.acquire(blocking=False):
-            logger.warning("图片队列已满，丢弃%s：扫描位 %s，Task_ID=%s", kind, scan, task_id)
+        timeout = self.queue_wait_timeout_s if self.wait_when_full else None
+        wait_started = time.monotonic()
+        if not self.slots.acquire(blocking=self.wait_when_full, timeout=timeout):
+            reason = "queue_full"
+            wait_details = {}
+            if timeout is not None:
+                reason = "queue_full_timeout"
+                wait_details["queue_wait_ms"] = round((time.monotonic() - wait_started) * 1000, 3)
+            logger.warning("图片队列已满，丢弃%s：扫描位 %s，Task_ID=%s（%s）", kind, scan, task_id, reason)
             self.events.emit(
                 "image_dropped",
                 kind=kind,
                 path=str(relative),
                 scan_index=scan,
                 task_id=task_id,
-                capture_id=capture_id, reason="queue_full",
+                capture_id=capture_id, reason=reason,
+                **wait_details,
                 **context,
             )
             return None
+        submitted = threading.Event()
         try:
-            submitted = threading.Event()
-            future = self.executor.submit(
-                self._write_with_context,
-                self.events.directory / relative,
-                image.copy(),
-                None if targets is None else list(targets),
-                capture_id, task_id, context, submitted,
-            )
-            future.add_done_callback(lambda future: self.slots.release())
-        except Exception as exc:
-            self.slots.release()
-            record_image_error(self.events, str(relative), exc, task_id)
-            self.events.emit("image_dropped", kind=kind, path=str(relative), scan_index=scan, task_id=task_id, capture_id=capture_id, reason=str(exc), **context)
-            return None
-        try:
+            try:
+                self.executor.submit(
+                    self._write_with_context,
+                    self.events.directory / relative,
+                    image.copy() if copy_image else image,
+                    None if targets is None else list(targets),
+                    capture_id, task_id, context, submitted, live_jpeg, png_rle,
+                )
+            except Exception as exc:
+                self.slots.release()
+                record_image_error(self.events, str(relative), exc, task_id)
+                self.events.emit("image_dropped", kind=kind, path=str(relative), scan_index=scan,
+                                 task_id=task_id, capture_id=capture_id, reason=str(exc), **context)
+                return None
             if capture_id:
                 self.capture_paths[str(relative)] = capture_id
             self.events.emit("image_submitted", kind=kind, path=str(relative), scan_index=scan, task_id=task_id, capture_id=capture_id, **context)
@@ -315,10 +375,15 @@ class ImageArchive:
 
     def _write_with_context(self, path: Path, image: Any, targets: list[Any] | None,
                             capture_id: str | None, task_id: int | None,
-                            context: dict[str, Any], submitted: threading.Event) -> None:
+                            context: dict[str, Any], submitted: threading.Event,
+                            live_jpeg: Future[bytes | None] | None = None, png_rle: bool = False) -> None:
         submitted.wait()
+        data = None
         try:
-            self._write(path, image, targets)
+            if png_rle and getattr(self._write, "__func__", None) is ImageArchive._write:
+                self._write(path, image, targets, png_rle=True)
+            else:
+                self._write(path, image, targets)
             data = path.read_bytes()
             self.events.emit("image_written", capture_id=capture_id, task_id=task_id,
                              path=str(path.relative_to(self.events.directory)), bytes=len(data),
@@ -327,8 +392,12 @@ class ImageArchive:
             record_image_error(self.events, str(path), exc, task_id, **context)
             self.events.emit("image_dropped", capture_id=capture_id, task_id=task_id,
                              path=str(path.relative_to(self.events.directory)), reason=str(exc), **context)
+        finally:
+            if live_jpeg is not None:
+                live_jpeg.set_result(data)
+            self.slots.release()
 
-    def _write(self, path: Path, image: Any, targets: list[Any] | None) -> None:
+    def _write(self, path: Path, image: Any, targets: list[Any] | None, *, png_rle: bool = False) -> None:
         """压缩写原图或带序号、分数的叠加图，失败只告警。"""
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -360,6 +429,8 @@ class ImageArchive:
                     )
             if path.suffix.lower() == ".png":
                 params = [cv2.IMWRITE_PNG_COMPRESSION, self.quality if self.image_format == "png" else 3]
+                if png_rle:
+                    params.extend([cv2.IMWRITE_PNG_STRATEGY, cv2.IMWRITE_PNG_STRATEGY_RLE])
             else:
                 params = [cv2.IMWRITE_JPEG_QUALITY, self.quality if self.image_format == "jpg" else 95]
             if not cv2.imwrite(str(path), image, params):

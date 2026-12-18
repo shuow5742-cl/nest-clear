@@ -55,11 +55,19 @@ class EventRecorder:
 
     def emit(self, event: str, **fields: Any) -> None:
         """记录本地时间、单调时间和上下文，通知盘统计器。"""
+        started = time.monotonic()
+        acquired = started
         try:
             with self._lock:
+                acquired = time.monotonic()
                 self._emit(event, **fields)
         except Exception:
             logger.exception("事件写入失败：%s", event)
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed > 0.04:
+                logger.warning("slow event %s, Task_ID=%s: %.1fms (lock %.1fms)",
+                               event, fields.get("task_id"), elapsed * 1000, (acquired - started) * 1000)
 
     def _emit(self, event: str, **fields: Any) -> None:
         now = self.clock()
@@ -93,8 +101,12 @@ class EventRecorder:
                 daily_file(self.directory, "events.jsonl", now.date()))
         line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode()
         with self._lock:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            try:
+                fd = os.open(path, flags, 0o644)
+            except FileNotFoundError:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(path, flags, 0o644)
             try:
                 os.write(fd, line)
             finally:

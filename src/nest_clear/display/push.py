@@ -63,6 +63,7 @@ class _PendingFrames:
         self.capacity = capacity
         self.ready = Condition()
         self.closed = False
+        self.draining_all = False
         self.aborted = Event()
         self.paused_until = 0.0
         self.dropped = 0
@@ -104,12 +105,20 @@ class _PendingFrames:
                     self.aborted.set()
             else:
                 self.paused_until = pause_until
+                if self.draining_all:
+                    return
             pending = self.frames
             keep_finals = not self.aborted.is_set()
             self.frames = deque(frame for frame in pending if keep_finals and frame.final)
             self.dropped += len(pending) - len(self.frames)
             self.ready.notify()
         del pending
+
+    def finish_all(self) -> None:
+        with self.ready:
+            self.closed = True
+            self.draining_all = True
+            self.ready.notify_all()
 
     def qsize(self) -> int:
         with self.ready:
@@ -186,12 +195,15 @@ class ImagePublisher:
         except Exception:
             self._pending.discard()
 
-    def close(self, timeout: float | None = None) -> None:
-        """正常关闭时只排空结论帧，timeout=0 立即撤销所有待发帧。"""
+    def close(self, timeout: float | None = None, *, drain_all: bool = False) -> None:
+        """在关闭预算内排空结论帧，可选排空全部。零预算立即撤销待发帧。"""
         if self._thread is None or self._pending.aborted.is_set():
             return
         wait = self._config.drain_timeout_s if timeout is None else timeout
-        self._pending.discard_pending(drain=wait > 0)
+        if drain_all and wait > 0:
+            self._pending.finish_all()
+        else:
+            self._pending.discard_pending(drain=wait > 0)
         if wait > 0 and self._thread is not current_thread():
             self._thread.join(timeout=wait)
             if self._thread.is_alive():

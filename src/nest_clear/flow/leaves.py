@@ -281,6 +281,7 @@ class Instant(TreeNode):
 
     def on_start(self) -> Status:
         """执行单次业务计算，异常转为可定位的分支失败。"""
+        started = time.monotonic()
         try:
             self.perform()
             return Status.SUCCESS
@@ -289,6 +290,10 @@ class Instant(TreeNode):
             self._blackboard.write("error_type", type(exc).__name__, self.name)
             self._blackboard.write("error_diagnostic", diagnostic(exc, where=self.name), self.name)
             return Status.FAILURE
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed > 0.04:
+                logger.warning("slow leaf %s (%s): %.1fms", self.name, type(self).__name__, elapsed * 1000)
 
     def on_running(self) -> Status:
         """单拍叶不会持续运行，满足框架叶接口。"""

@@ -261,6 +261,8 @@ class Application:
             config.image_quality,
             config.image_retention_days,
             config.image_queue_size,
+            wait_when_full=True,
+            queue_wait_timeout_s=config.image_queue_wait_timeout_s,
         )
         self.events.archive = self.archive
         self.path = build_scan_path(config.scan, config.travel)
@@ -452,6 +454,20 @@ class Application:
     def close(self) -> None:
         """释放时钟、相机和 PLC；当前流程没有设备动作收尾树。"""
         publisher = getattr(self, "publisher", NOOP_PUBLISHER)
+        try:
+            try:
+                self._close_device()
+            finally:
+                self.archive.close()
+            self.summary.finish("interrupted", self.events.clock().isoformat(), self.events.monotonic())
+        finally:
+            publisher.close(drain_all=True)
+        if publisher is not NOOP_PUBLISHER:
+            stats = publisher.stats
+            logger.info("关键帧推送统计：成功 %d，失败 %d，丢弃 %d", stats.sent, stats.failed, stats.dropped)
+        self.events.emit("process_stop")
+
+    def _close_device(self) -> None:
         main_preview = getattr(self, 'main_preview', None)
         if main_preview is not None:
             try:
@@ -497,13 +513,6 @@ class Application:
             logger.error("就绪位 40932 清零失败：%s", exc)
             self.events.emit("error", operation="clear_algorithm_ready", reason=str(exc))
         self.io.close()
-        self.archive.close()
-        self.summary.finish("interrupted", self.events.clock().isoformat(), self.events.monotonic())
-        publisher.close()
-        if publisher is not NOOP_PUBLISHER:
-            stats = publisher.stats
-            logger.info("关键帧推送统计：成功 %d，失败 %d，丢弃 %d", stats.sent, stats.failed, stats.dropped)
-        self.events.emit("process_stop")
 
 
     def wait_for_next_step(self) -> None:
@@ -522,7 +531,7 @@ class Application:
 
 
 class _FastStop(KeyboardInterrupt):
-    """父程序因急停、重新初始化或故障要求立即停止推送。"""
+    """父程序要求结束设备流程，已排队图片在关闭阶段排空。"""
 
 
 def run(
@@ -544,16 +553,9 @@ def run(
         while True:
             app.step(gate)
             app.wait_for_next_step()
-    except BaseException as exc:
-        if isinstance(exc, _FastStop) or not isinstance(exc, KeyboardInterrupt):
-            getattr(app, "publisher", NOOP_PUBLISHER).close(timeout=0)
-        raise
     finally:
         try:
             app.close()
-        except BaseException:
-            getattr(app, "publisher", NOOP_PUBLISHER).close(timeout=0)
-            raise
         finally:
             end_tray(config.record_directory)
             end_session(config.record_directory)

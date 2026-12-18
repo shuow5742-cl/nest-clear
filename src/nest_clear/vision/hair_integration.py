@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
+from threading import local
 from typing import TYPE_CHECKING
 
 import cv2
@@ -138,6 +139,7 @@ COLORS = {"eligible": (0, 255, 0), "rejected": (0, 255, 255),
           "failed": (0, 0, 255), "fine_failed": (0, 165, 255), "attempted": (255, 255, 0), "other_view": (128, 128, 128), "out_of_range": (255, 0, 0),
           "covered": (255, 0, 255), "hard": (0, 128, 255)}
 LABELS = {"eligible": "PICK", "rejected": "skip", "failed": "FAILED", "fine_failed": "FINE FAIL", "attempted": "PENDING", "other_view": "OTHER", "out_of_range": "OUT", "covered": "COVERED", "hard": "HARD"}
+_fonts = local()
 
 
 def _chinese(image: np.ndarray, text: str, origin: tuple[int, int], color: tuple[int, int, int], size: int) -> None:
@@ -147,7 +149,15 @@ def _chinese(image: np.ndarray, text: str, origin: tuple[int, int], color: tuple
         font_path = next(path for path in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                             "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
                             "C:/Windows/Fonts/msyh.ttc") if Path(path).exists())
-        font = ImageFont.truetype(font_path, size)
+        fonts = getattr(_fonts, "by_size", None)
+        if fonts is None:
+            fonts = _fonts.by_size = {}
+        key = (font_path, size)
+        if key not in fonts:
+            if len(fonts) >= 16:
+                fonts.clear()
+            fonts[key] = ImageFont.truetype(font_path, size)
+        font = fonts[key]
         x, y = origin
         x, y = max(0, x), max(0, y)
         width, height = min(image.shape[1]-x, size * (len(text)+1)), min(image.shape[0]-y, size*2)
@@ -462,10 +472,19 @@ def draw_fine_view(image: np.ndarray, pose: tuple[float, float, float],
     x, y, box_width, box_height = cv2.boundingRect(polygon)
     if x >= width or y >= height or x + box_width <= 0 or y + box_height <= 0:
         return
-    outside = np.full((height, width), 255, np.uint8)
-    cv2.fillPoly(outside, [polygon], 0)
-    dark = cv2.convertScaleAbs(image, alpha=.65)
-    cv2.copyTo(dark, outside, image)
+    if image.dtype == np.uint8 and 0 <= x <= width - box_width and 0 <= y <= height - box_height:
+        # 对完整落在画面内的框，仅保存多边形的外接矩形。
+        roi = image[y:y + box_height, x:x + box_width]
+        original = roi.copy()
+        inside = np.zeros((box_height, box_width), np.uint8)
+        cv2.fillPoly(inside, [polygon], 255, offset=(-x, -y))
+        cv2.convertScaleAbs(image, dst=image, alpha=.65)
+        cv2.copyTo(original, inside, roi)
+    else:
+        outside = np.full((height, width), 255, np.uint8)
+        cv2.fillPoly(outside, [polygon], 0)
+        dark = cv2.convertScaleAbs(image, alpha=.65)
+        cv2.copyTo(dark, outside, image)
     line_width = max(2, round(width / 256)) if box_thickness is None else box_thickness
     cv2.polylines(image, [polygon], True, FINE_VIEW_COLOR, line_width)
     factor = max(.5, width / 1280)

@@ -379,6 +379,7 @@ class Config:
     image_quality: int = 3
     image_retention_days: int = 30
     image_queue_size: int = 32
+    image_queue_wait_timeout_s: float = field(default=1.0, kw_only=True)
     camera_image_size: tuple[int, int] = (4024, 3036)
     machine_id: str = "M01"
     camera_calibration: dict[str, Any] = field(default_factory=dict)
@@ -1377,6 +1378,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "image_quality": 3,
             "image_retention_days": 30,
             "image_queue_size": 32,
+            "image_queue_wait_timeout_s": 1.0,
             "machine_id": "M01",
             **record_data,
         }
@@ -1390,6 +1392,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
             "image_quality",
             "image_retention_days",
             "image_queue_size",
+            "image_queue_wait_timeout_s",
             "machine_id",
         ],
     )
@@ -1405,6 +1408,7 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         _fail("record", "压缩质量或保留天数无效")
     if type(record["image_queue_size"]) is not int or record["image_queue_size"] < 1:
         _fail("record.image_queue_size", "图片队列容量必须为正整数")
+    image_queue_wait_timeout_s = _number(record["image_queue_wait_timeout_s"], "record.image_queue_wait_timeout_s", True)
     sup = _mapping(
         root["supervisor"], "supervisor", ["poll_s", "watchdog_s", "child_command", "startup_grace_s"]
     )
@@ -1802,4 +1806,5 @@ def load_config(path: str | Path, *, require_tools: bool = True) -> Config:
         preview_data, offset, accuracy, str(exposure_path), exposure_source, str(wb_path), wb_source, settle, test_mode, depth_calibration,
         image_push=image_push, calibration_chain=CalibrationChainConfig(tool_change_tol),
         repeat_position=_repeat_position(root["repeat_position"]),
+        image_queue_wait_timeout_s=image_queue_wait_timeout_s,
     )

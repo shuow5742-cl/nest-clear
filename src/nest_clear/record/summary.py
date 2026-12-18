@@ -1,5 +1,6 @@
 """从盘内事件维护可恢复的摘要。"""
 
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
@@ -10,6 +11,17 @@ from nest_clear.paths import daily_file
 from .events import EventRecorder
 
 
+@dataclass(frozen=True)
+class _TrayIndex:
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    offset: int
+    number: int
+
+
 class TraySummary:
     """每次业务事件后保存检查点，异常退出后可补写中断摘要。"""
 
@@ -18,6 +30,7 @@ class TraySummary:
         self.events = events
         self.checkpoint = events.directory / "tray_active.json"
         self.data: dict[str, Any] | None = None
+        self._tray_index: dict[Path, _TrayIndex] = {}
         if self.checkpoint.exists():
             try:
                 self.data = json.loads(self.checkpoint.read_text(encoding="utf-8"))
@@ -35,18 +48,40 @@ class TraySummary:
         day_date = datetime.fromisoformat(row["ts"]).date()
         paths = [daily_file(self.events.directory, "events.jsonl", day_date)]
         paths += list((self.events.directory / day).glob("*/events.jsonl"))
-        numbers = []
+        number = 0
+        index = {}
+        own_events = self.events.run_directory / "events.jsonl" if self.events.run_directory else None
         for path in paths:
-            if not path.exists():
+            try:
+                with path.open("rb") as file:
+                    state = os.fstat(file.fileno())
+                    previous = self._tray_index.get(path)
+                    offset = highest = 0
+                    if previous and (previous.device, previous.inode) == (state.st_dev, state.st_ino):
+                        if (previous.size, previous.mtime_ns, previous.ctime_ns) == (
+                            state.st_size, state.st_mtime_ns, state.st_ctime_ns
+                        ):
+                            if previous.offset == previous.size:
+                                index[path] = previous
+                                number = max(number, previous.number)
+                                continue
+                            offset, highest = previous.offset, previous.number
+                        elif path == own_events and previous.size < state.st_size:
+                            # 本进程的运行日志通过 O_APPEND 追加，旧内容不会重写。
+                            offset, highest = previous.offset, previous.number
+                    file.seek(offset)
+                    rows = file.read(state.st_size - offset)
+            except FileNotFoundError:
                 continue
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    tray = json.loads(line).get("tray_id")
-                    if tray and tray.startswith(day + "_"):
-                        numbers.append(int(tray.rsplit("_", 1)[1]))
-                except (ValueError, AttributeError):
-                    continue
-        tray_id = f"{day}_{max(numbers, default=0) + 1:04d}"
+            end_of_rows = rows.rfind(b"\n") + 1
+            for line in rows[:end_of_rows].splitlines():
+                highest = max(highest, self._tray_number(line, day))
+            index[path] = _TrayIndex(state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns,
+                                     offset + end_of_rows, highest)
+            # 兼容末行没有换行符的已有日志。下次仍从这行开头读取。
+            number = max(number, highest, self._tray_number(rows[end_of_rows:], day))
+        self._tray_index = index
+        tray_id = f"{day}_{number + 1:04d}"
         self.events.tray_id = tray_id
         self.data = {
             "tray_id": tray_id,
@@ -66,6 +101,17 @@ class TraySummary:
             "last_error": "",
             "images_dropped": 0,
         }
+
+    @staticmethod
+    def _tray_number(line: bytes, day: str) -> int:
+        if line:
+            try:
+                tray = json.loads(line).get("tray_id")
+                if tray and tray.startswith(day + "_"):
+                    return int(tray.rsplit("_", 1)[1])
+            except (ValueError, AttributeError):
+                pass
+        return 0
 
     def before(self, row: dict[str, Any]) -> None:
         """在首个请求或新盘开始写入前分配盘号。"""

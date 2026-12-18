@@ -116,12 +116,14 @@ def record_test_config(tmp_path: Path):
 def test_record_fixture_loads_without_tcp(tmp_path: Path) -> None:
     from nest_clear.config import load_config
     config = record_test_config(tmp_path)
+    config["record"].pop("image_queue_wait_timeout_s")
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     loaded = load_config(path)
     assert loaded.travel == ((-500., 500.),) * 3
     assert loaded.scan.corners[0] == (1., 0.)
     assert Path(loaded.vision.calibration).is_file()
+    assert loaded.image_queue_wait_timeout_s == 1.0
 
 
 
@@ -142,6 +144,7 @@ def test_record_fixture_starts_application_without_tcp(tmp_path: Path, monkeypat
             pass
 
     config = record_test_config(tmp_path)
+    config["record"]["image_queue_wait_timeout_s"] = 0.25
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr("nest_clear.main.PLCClient", MemoryIO)
@@ -149,6 +152,8 @@ def test_record_fixture_starts_application_without_tcp(tmp_path: Path, monkeypat
     try:
         assert app.path[0] == (1., 0., 0.)
         assert app.events.calibration_placeholder
+        assert app.archive.wait_when_full
+        assert app.archive.queue_wait_timeout_s == 0.25
     finally:
         app.close()
 
