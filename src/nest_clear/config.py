@@ -712,6 +712,8 @@ def _hair_config(value: Any, path: str = "vision.hair_detector") -> HairDetectCo
             number = _number(value, item_path)
             if number < 0 or (number == 0 and name not in nonnegative):
                 _fail(item_path, "应为正数" if name not in nonnegative else "应为非负数")
+            if name == "worker_threads" and number > 8:
+                _fail(item_path, "应在 1 到 8 之间")
             if name in fractions and number > 1:
                 _fail(item_path, "应在 0 到 1 之间")
             if name in scales and number > 1:

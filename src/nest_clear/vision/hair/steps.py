@@ -94,35 +94,34 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     dark_max = int(max(35, min(cfg.hair_dark_max, bg60 - cfg.core_bg_margin)))
     mask = (cv2.threshold(gray, dark_max - 1, 255, cv2.THRESH_BINARY_INV)[1]
             if dark_max > 0 else np.zeros_like(gray))
+    dark_mask = mask if gray.dtype == np.uint8 else None
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, core._ones_kernel(cfg.dark_open_k))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, core._ones_kernel(cfg.dark_close_k))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     clip_at = min(255, round(bg60))
     blur_future = None
-    if len(contours) >= 16:
+    if len(contours) >= 16 and cfg.worker_threads > 1:
         clipped = np.minimum(gray, np.uint8(clip_at))
-        blur_future = core._get_pool().submit(lambda: cv2.subtract(core._blur_background(clipped, cfg=cfg), gray))
-    clumps = []
-    for contour in contours:
+        blur_future = core._get_pool(cfg.worker_threads).submit(lambda: cv2.subtract(core._blur_background(clipped, cfg=cfg), gray))
+    def dark_clump(contour):
         area = float(cv2.contourArea(contour))
         x, y, w, h = cv2.boundingRect(contour)
         if w <= 0 or h <= 0:
-            continue
+            return None
         sub = np.zeros((h, w), np.uint8)
         cv2.drawContours(sub, [contour - [x, y]], -1, 255, -1)
         coords = np.nonzero(sub)
         if not len(coords[0]):
-            continue
+            return None
         dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
-        # Gen1 also overflows the float32 median on solid contours that fill
-        # their bounding box: OpenCV returns float32 max for every distance.
-        radius = float(np.median(dist[coords]))
         px, py, _, angle = core._hair_pick_point(sub, dist, cfg=cfg, coords=coords)
-        clumps.append(core.HairClump(pick_point_xy=(float(px + x), float(py + y)),
+        return core.HairClump(pick_point_xy=(float(px + x), float(py + y)),
             bbox=core._BBox(float(x), float(y), float(x + w), float(y + h)),
-            polygon_xy=[(int(pt[0][0]), int(pt[0][1])) for pt in contour],
+            polygon_xy=core._polygon_xy(contour),
             confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=int(area),
-            pick_angle_deg=angle, object_type=core.HAIR_TYPE, thick_radius=radius))
+            pick_angle_deg=angle, object_type=core.HAIR_TYPE)
+    clumps = [c for c in core._parallel_map_chunks(dark_clump, contours, workers=cfg.worker_threads)
+              if c is not None]
     if blur_future is not None:
         line_dark = blur_future.result()
     else:
@@ -136,7 +135,7 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     dilate_ker = core._ones_kernel(cfg.covered_dilate_k)
     covered_bool = cv2.dilate(covered, dilate_ker) > 0
     before_line = len(clumps)
-    clumps.extend(core._line_hairs(gray, covered_bool, line_dark, bg_ceiling=int(bg60), cfg=cfg))
+    clumps.extend(core._line_hairs(gray, covered_bool, line_dark, bg_ceiling=int(bg60), cfg=cfg, measure_thickness=False))
     mark("line")
     if len(clumps) > before_line:
         added_line = False
@@ -146,25 +145,38 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
                 added_line = True
         if added_line:
             covered_bool = cv2.dilate(covered, dilate_ker) > 0
-    clumps.extend(core._fiber_density_clumps(gray, line_dark, covered_bool, bg_ceiling=int(bg60), cfg=cfg))
+    clumps.extend(core._fiber_density_clumps(gray, line_dark, covered_bool, bg_ceiling=int(bg60), cfg=cfg, measure_thickness=False))
     mark("fiber")
     shape = image_bgr.shape[:2]
-    global_bg = bg60 if roi is not None else None
+    global_bg = bg60
     clumps = core._bridge_link_clumps(clumps, gray, shape, cfg=cfg, bg60=global_bg)
     mark("bridge")
-    clumps = core._linefit_link_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, bg60=global_bg)
+    clumps = core._linefit_link_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, bg60=global_bg,
+                                       dark_mask=dark_mask)
     mark("linefit")
     clumps = core._merge_nearby_clumps(clumps, shape, cfg=cfg)
     mark("merge")
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_before")
     clumps = core._seed_grow_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, roi=region,
-                                  background=(clip_at, line_dark))
+                                  background=(clip_at, line_dark), measure_thickness=False)
     mark("seed_grow")
     if region is not None:
         context = core._trace_context_indices([c.bbox for c in clumps], region, cfg=cfg)
         clumps = [clumps[i] for i in context]
-    clumps = core._axis_trace_extend(clumps, gray, shape, cfg=cfg, bg60=global_bg)
+    # A trace that keeps its polygon also keeps its length after pick refinement.
+    lengths = {}
+    def measured_length(clump):
+        polygon = clump.polygon_xy
+        key = (id(polygon), clump.mask_area, clump.bbox)
+        entry = lengths.get(key)
+        if entry is None:
+            entry = (polygon, core._clump_length_px(clump, cfg=cfg))
+            lengths[key] = entry
+        return entry[1]
+
+    clumps = core._axis_trace_extend(clumps, gray, shape, cfg=cfg, bg60=global_bg,
+                                    measured_length=measured_length)
     mark("axis_trace")
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_after")
@@ -180,10 +192,10 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
         return HairCandidate(
             c.pick_point_xy, c.pick_angle_deg, tuple(map(tuple, c.polygon_xy)),
             bbox, ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2),
-            core._clump_length_px(c, cfg=cfg), c.mask_area, ratio, fraction,
+            measured_length(c), c.mask_area, ratio, fraction,
             reason, c.pick_method,
         )
 
-    result = [build_candidate(c) for c in clumps]
+    result = core._parallel_map_chunks(build_candidate, clumps, workers=cfg.worker_threads)
     mark("relabel_output")
     return result

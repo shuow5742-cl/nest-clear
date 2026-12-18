@@ -8,7 +8,7 @@ import cv2
 
 from nest_clear.config import VisionConfig
 from ..film_window import candidate_in_window, restore_candidate
-from ..hair import HairCandidate
+from ..hair import HairCandidate, core
 from ..hair_integration import measure_batch
 from .big_fine import roi_bounds, select_fine_target
 from .big_foreign import INSET_EROSION_PX, detect_foreign
@@ -44,19 +44,15 @@ class BigHairMode:
         if self.review.enabled:
             scale_um_per_px = frame.scale()
             film_mask = frame.crop.mask if frame.crop is not None else None
-            for observation in observations:
-                if observation.reason is not None or observation.candidate.source == "stub":
-                    continue
-                reason = review_candidate(
-                    frame.image,
-                    observation.candidate,
-                    scale_um_per_px,
-                    self.review,
-                    film_mask=film_mask,
-                )
+            def verify(observation):
+                reason = review_candidate(frame.image, observation.candidate, scale_um_per_px,
+                                          self.review, film_mask=film_mask)
                 if reason is not None:
                     observation.reason = reason
                     observation.status = "rejected"
+
+            reviewable = [obs for obs in observations if obs.reason is None and obs.candidate.source != "stub"]
+            core._parallel_map_chunks(verify, reviewable, workers=self.hair.worker_threads)
         return observations
 
     def _detect(self, frame: HairFrame):
@@ -74,7 +70,7 @@ class BigHairMode:
             cv2.setNumThreads(max(2, min(4, (os.cpu_count() or 4) // 2)))
             frame.scale()
             future = self._executor.submit(
-                project_foreign, frame, foreign_result, partial(detect_foreign, config=self.foreign), INSET_EROSION_PX
+                project_foreign, frame, foreign_result, partial(detect_foreign, config=self.foreign, workers=self.hair.worker_threads), INSET_EROSION_PX
             )
         try:
             observations = self._observations(frame, self._detect(frame))
@@ -89,7 +85,7 @@ class BigHairMode:
         if future is not None:
             result.update(foreign_result)
         elif frame.location is not None and self.foreign.enabled:
-            project_foreign(frame, result, partial(detect_foreign, config=self.foreign), INSET_EROSION_PX)
+            project_foreign(frame, result, partial(detect_foreign, config=self.foreign, workers=self.hair.worker_threads), INSET_EROSION_PX)
         return result
 
     def fine(self, frame: HairFrame) -> dict:

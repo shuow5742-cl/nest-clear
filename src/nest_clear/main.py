@@ -300,6 +300,7 @@ class Application:
                 self.calib_camera = CalibCameraWorker(config.tool_calibration.cameras, timeout_s=config.capture_timeout_s, events=self.events)
             detector = detector or (HairDetector(config.vision.small_hair_settings.hair_detector, calibration, config.scan.z, config.vision.scale_z_bin_mm) if config.vision.detector == "hair" else StubDetector([PixelTarget(*pixel) for pixel in config.vision.pixels]))
             write_meta(self.events, Path(config_path), calibration_path, config, self.camera, detector, self.path, self.calib_camera, assembly)
+            __import__("nest_clear.vision.hair._kernels", fromlist=["warmup"]).warmup()
             vision = VisionWorker(
                 detector, calibration, config.vision.dedup_radius_mm, config.vision.max_targets, config.vision,
                 pick_accuracy=config.pick_accuracy,

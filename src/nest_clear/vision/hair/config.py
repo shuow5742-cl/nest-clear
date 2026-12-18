@@ -103,3 +103,4 @@ class HairDetectConfig:
     min_width_mm: float = 0.35
     max_gray_ratio: float = 0.70
     min_dark_frac: float = 0.15
+    worker_threads: int = 6

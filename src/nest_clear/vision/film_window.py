@@ -13,7 +13,7 @@ from scipy.optimize import least_squares
 import yaml
 
 from .geometry import Calibration
-from .hair import HairCandidate
+from .hair import HairCandidate, _kernels
 
 
 @dataclass(frozen=True)
@@ -455,6 +455,11 @@ def _median(image, mask, area):
     channels = 1 if image.ndim == 2 else image.shape[2]
     middle = [(area - 1) // 2, area // 2]
 
+    if _kernels.njit is not None and channels == 3 and area >= 100_000 and area < 2**24:
+        histograms = _kernels.window_histograms(image, mask).cumsum(axis=1)
+        return np.array([np.searchsorted(hist, middle, side="right").mean() for hist in histograms],
+                        dtype=image.dtype)
+
     def channel_median(channel: int):
         hist = cv2.calcHist([image], [channel], mask, [256], [0, 256]).cumsum()
         return np.searchsorted(hist, middle, side="right").mean()
@@ -493,12 +498,20 @@ def crop_window(image: np.ndarray, location: WindowLocation) -> WindowCrop:
                 mask[py0:py1, px0:px1] = sub
     if area < 16 or min(w, h) < 3:
         return WindowCrop(None, mask, (x, y), area / mask.size)
-    crop = image[y:y + h, x:x + w].copy()
+    pixels = image[y:y + h, x:x + w]
     fill = None
     if area < mask.size:
-        local_mask = np.ascontiguousarray(sub[ry:ry + h, rx:rx + w]) if sub is not None else mask[y:y + h, x:x + w]
-        fill = _median(crop, local_mask, area)
-        crop[local_mask == 0] = fill
+        local_mask = sub[ry:ry + h, rx:rx + w]
+        fill = _median(pixels, local_mask, area)
+        if pixels.dtype == np.uint8 and pixels.ndim == 3 and pixels.shape[2] == 3:
+            crop = np.empty(pixels.shape, dtype=np.uint8)
+            cv2.rectangle(crop, (0, 0), (w - 1, h - 1), tuple(map(int, fill)), cv2.FILLED)
+            cv2.copyTo(pixels, local_mask, crop)
+        else:
+            crop = pixels.copy()
+            crop[local_mask == 0] = fill
+    else:
+        crop = pixels.copy()
     return WindowCrop(crop, mask, (x, y), area / mask.size, fill)
 
 

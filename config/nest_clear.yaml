@@ -164,6 +164,7 @@ vision:
   dedup_radius_mm: 1.0
   max_targets: 10
   hair_detector:  # 大毛专用毛检测参数；像素项填写一代参考像素，会按尺度 k 自动换算
+    worker_threads: 6
     expected_um_per_px: 26.2  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 23.6
     scale_tolerance: 0.1  # 11-23 用户定：先放宽跑通全流程，后续收紧；原值 0.05
     reference_um_per_px: 6.959  # 一代参考尺度，µm/像素

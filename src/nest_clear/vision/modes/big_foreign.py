@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import atexit
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
-import os
 from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
 from ..foreign import BBox, ForeignKind, ForeignObject
+from ..hair import _kernels, core
 
 if TYPE_CHECKING:
     from nest_clear.config import BigForeignDetectorConfig
@@ -57,18 +55,6 @@ _KERNEL_ONES = {
     size: np.ones((size, size), np.uint8)
     for size in (_COLOR_EDGE_KERNEL_PX, _CLUTTER_OUTER_PX, _BLACK_CLUTTER_INNER_PX)
 }
-_POOL: ThreadPoolExecutor | None = None
-
-
-def _get_pool() -> ThreadPoolExecutor:
-    global _POOL
-    if _POOL is None:
-        workers = min(8, os.cpu_count() or 4)
-        _POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="big-foreign")
-        atexit.register(_POOL.shutdown, wait=False)
-    return _POOL
-
-
 @dataclass(frozen=True)
 class _Component:
     bbox: BBox
@@ -203,7 +189,7 @@ def _black(minimum: np.ndarray, darkness: np.ndarray, inside: np.ndarray, mm_per
             yield ForeignObject("black", component.bbox, component.length_mm, component.area_mm2, strength, strength)
 
 
-def _background_and_blur(image: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _background_and_blur(image: np.ndarray, mask: np.ndarray, workers: int) -> tuple[np.ndarray, np.ndarray]:
     """计算高斯模糊前景图及内框低分辨率中值背景图。"""
     blurred = cv2.GaussianBlur(image, (0, 0), _BLUR_SIGMA_PX)
     small = cv2.resize(blurred, None, fx=_BACKGROUND_SCALE, fy=_BACKGROUND_SCALE, interpolation=cv2.INTER_AREA)
@@ -214,8 +200,8 @@ def _background_and_blur(image: np.ndarray, mask: np.ndarray) -> tuple[np.ndarra
         channel[~inside] = int(np.median(channel[inside]))
         return cv2.medianBlur(channel, _BACKGROUND_MEDIAN_PX)
 
-    if len(channels) > 1 and image.size >= 400_000:
-        pool = _get_pool()
+    if workers > 1 and len(channels) > 1 and image.size >= 400_000:
+        pool = core._get_pool(workers)
         backgrounds = [f.result() for f in [pool.submit(blur_channel, ch) for ch in channels]]
     else:
         backgrounds = [blur_channel(ch) for ch in channels]
@@ -226,6 +212,8 @@ def _background_and_blur(image: np.ndarray, mask: np.ndarray) -> tuple[np.ndarra
 def _local_abs_u8(blurred: np.ndarray, background: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     fg = blurred[y0:y1, x0:x1]
     bg = background[y0:y1, x0:x1]
+    if _kernels.njit is not None:
+        return _kernels.local_absorbance(fg, bg, _ABSORBANCE_LUT)
     return (
         _ABSORBANCE_LUT[fg[:, :, 0], bg[:, :, 0]],
         _ABSORBANCE_LUT[fg[:, :, 1], bg[:, :, 1]],
@@ -234,17 +222,20 @@ def _local_abs_u8(blurred: np.ndarray, background: np.ndarray, y0: int, y1: int,
 
 
 def _component_length_mm(pixels: np.ndarray, mm_per_px: float) -> float:
-    ys, xs = np.nonzero(pixels)
-    points = np.column_stack((xs, ys)).astype(np.float32)
+    if _kernels.njit is None:
+        ys, xs = np.nonzero(pixels)
+        points = np.column_stack((xs, ys)).astype(np.float32)
+    else:
+        points = _kernels.component_hull_points(pixels)
     _, sides, _ = cv2.minAreaRect(points)
     return (max(sides) + 1) * mm_per_px
 
 
 def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
-                       config: BigForeignDetectorConfig) -> tuple[ForeignObject, ...]:
+                       config: BigForeignDetectorConfig, workers: int) -> tuple[ForeignObject, ...]:
     """用 uint8 查表和局部块计算替代整图 float32 分配，结果与原算法逐帧一致。"""
     h, w = mask.shape[:2]
-    blurred, background = _background_and_blur(image, mask)
+    blurred, background = _background_and_blur(image, mask, workers)
     if blurred.dtype != np.uint8 or background.dtype != np.uint8:
         blue, green, red = cv2.split(-np.log((blurred.astype(np.float32) + _INTENSITY_OFFSET)
                                              / (background.astype(np.float32) + _INTENSITY_OFFSET)))
@@ -286,7 +277,15 @@ def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
         by1 = y1 - by
         f_s = blurred[y0:y1, mx:mx + mw]
         b_s = background[y0:y1, mx:mx + mw]
-        m_s = mask[y0:y1, mx:mx + mw] > 0
+        mask_roi = mask[y0:y1, mx:mx + mw]
+        if _kernels.njit is not None:
+            _kernels.foreign_seeds(
+                f_s, b_s, mask_roi,
+                seeds_brown[ly0:ly1, ix0:ix0 + mw], seeds_blue[ly0:ly1, ix0:ix0 + mw],
+                seeds_black[by0:by1, mx - bx:bw], _ABSORBANCE_LUT, _AB_GT_BLACK_LUT,
+                np.float32(_COLOR_SEED), np.float32(_COLOR_SEED_LIGHT))
+            return
+        m_s = mask_roi > 0
         bfg, gfg, rfg = f_s[:, :, 0], f_s[:, :, 1], f_s[:, :, 2]
         bbg, gbg, rbg = b_s[:, :, 0], b_s[:, :, 1], b_s[:, :, 2]
         bl = _ABSORBANCE_LUT[bfg, bbg]
@@ -298,10 +297,10 @@ def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
             _AB_GT_BLACK_LUT[bfg, bbg] & _AB_GT_BLACK_LUT[gfg, gbg] & _AB_GT_BLACK_LUT[rfg, rbg] & m_s
         )
 
-    use_pool = (mw * mh) >= 400_000
-    pool = _get_pool() if use_pool else None
+    use_pool = workers > 1 and (mw * mh) >= 400_000
+    pool = core._get_pool(workers) if use_pool else None
     if pool is not None and mh >= 16:
-        step = max(1, (mh + 7) // 8)
+        step = max(1, (mh + workers - 1) // workers)
         for fut in [pool.submit(build_seeds, y, min(my + mh, y + step)) for y in range(my, my + mh, step)]:
             fut.result()
     else:
@@ -332,14 +331,15 @@ def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
             pixels = labels[ly:ly + height, lx:lx + width] == int(index)
             fg_sub = blurred[gy:gy + height, gx:gx + width]
             bg_sub = background[gy:gy + height, gx:gx + width]
-            bl = _ABSORBANCE_LUT[fg_sub[:, :, 0], bg_sub[:, :, 0]]
-            rd = _ABSORBANCE_LUT[fg_sub[:, :, 2], bg_sub[:, :, 2]]
-            if kind == "brown":
-                ch, ab, tr = bl - rd, bl, rd
+            if _kernels.njit is not None:
+                bl, rd, ch_vals, highest = _kernels.component_colors(
+                    fg_sub, bg_sub, pixels, _ABSORBANCE_LUT, area, kind == "brown")
             else:
-                ch, ab, tr = rd - bl, rd, bl
-            ch_vals = ch[pixels]
-            if float(ch_vals.max()) < strength_floor:
+                bl = _ABSORBANCE_LUT[fg_sub[:, :, 0], bg_sub[:, :, 0]][pixels]
+                rd = _ABSORBANCE_LUT[fg_sub[:, :, 2], bg_sub[:, :, 2]][pixels]
+                ch_vals = bl - rd if kind == "brown" else rd - bl
+                highest = float(ch_vals.max())
+            if highest < strength_floor:
                 continue
             strength = float(np.percentile(ch_vals, _COLOR_PERCENTILE))
             if strength < strength_floor:
@@ -347,13 +347,17 @@ def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
             length = _component_length_mm(pixels, mm_per_px)
             if length < config.min_length_mm:
                 continue
-            gr = _ABSORBANCE_LUT[fg_sub[:, :, 1], bg_sub[:, :, 1]]
+            if _kernels.njit is not None:
+                gr = _kernels.component_green(fg_sub, bg_sub, pixels, _ABSORBANCE_LUT, area)
+            else:
+                gr = _ABSORBANCE_LUT[fg_sub[:, :, 1], bg_sub[:, :, 1]][pixels]
             dk = (bl + gr + rd) / 3
-            median_darkness = float(np.median(dk[pixels]))
+            median_darkness = float(np.median(dk))
             if median_darkness < config.min_darkness:
                 continue
-            divisor = np.maximum(ab[pixels], _MIN_ABSORBANCE_DIVISOR)
-            transmission_ratio = float(np.median(tr[pixels] / divisor))
+            ab, tr = (bl, rd) if kind == "brown" else (rd, bl)
+            divisor = np.maximum(ab, _MIN_ABSORBANCE_DIVISOR)
+            transmission_ratio = float(np.median(tr / divisor))
             if transmission_ratio >= config.max_transmission_ratio:
                 continue
             cp = _CLUTTER_PADDING_PX
@@ -451,13 +455,13 @@ def _detect_foreign_u8(image: np.ndarray, mask: np.ndarray, mm_per_px: float,
 
 
 def detect_foreign(image: np.ndarray, mask: np.ndarray, um_per_px: float,
-                   config: BigForeignDetectorConfig) -> tuple[ForeignObject, ...]:
+                   config: BigForeignDetectorConfig, *, workers: int = 6) -> tuple[ForeignObject, ...]:
     """在原图内框掩膜中识别彩色及孤立黑色异物，保留整图像素坐标。"""
     if image.ndim != 3 or image.shape[2] != 3 or not np.any(mask):
         return ()
     mm_per_px = um_per_px / 1000
     if image.dtype == np.uint8:
-        return _detect_foreign_u8(image, mask, mm_per_px, config)
+        return _detect_foreign_u8(image, mask, mm_per_px, config, workers)
     blue, green, red = cv2.split(_absorbance(image, mask))
     chroma = blue - red
     darkness = (blue + green + red) / 3
