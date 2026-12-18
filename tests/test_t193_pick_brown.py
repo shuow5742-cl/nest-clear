@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import pytest
 
+from flow_fixtures import without_small_hair_classifier
 from nest_clear.config import ForeignPickConfig, _foreign_detector_config, load_config
 from nest_clear.flow.picking import calculate_pick_coords, record_detection
 from nest_clear.flow.work_cycle import State, WorkCycle
@@ -73,6 +74,15 @@ def setup(vision, scene, monkeypatch):
     return make
 
 
+@pytest.fixture
+def span_setup(setup, vision):
+    """Test the span and mask rules with the classifier gate disabled."""
+    def make(*legacy, config=vision):
+        return setup(*legacy, config=without_small_hair_classifier(config))
+
+    return make
+
+
 def _legacy(x, y, width, height):
     bbox = (x, y, x + width, y + height)
     polygon = ((x, y), (x + width - 1, y), (x + width - 1, y + height - 1), (x, y + height - 1))
@@ -94,20 +104,22 @@ def _event(cycle, result, stage, coarse_target=None):
 
 
 @pytest.mark.parametrize("shape", ["straight", "c", "ring"])
-def test_brown_hair_is_picked_in_coarse_and_fine(scene, setup, shape):
+def test_brown_hair_is_picked_in_coarse_and_fine(scene, setup, span_setup, vision, shape):
+    span_min = vision.small_hair_settings.objects.pick_min_span_mm
     if shape == "straight":
         _paint_hair(scene)
     elif shape == "c":
         cv2.ellipse(scene, CENTER, (65, 47), 0, 40, 320, BROWN, 5)
     else:
         cv2.ellipse(scene, CENTER, (99, 19), 0, 0, 360, BROWN, 5)
-    capture, cycle, location, cal = setup()
+    # 直线合成图测试从色候选到扎点的几何链，弯毛和环毛仍走当前分类器。
+    capture, cycle, location, cal = (span_setup if shape == "straight" else setup)()
     coarse = capture("coarse")
     (obs,) = coarse["observations"]
     (obj,) = coarse["foreign_detections"]
     assert obj.is_hair and obs.status == "eligible"
     assert coarse["foreign"] == ()
-    assert obs.candidate.source == "small-object" and obs.rank_value >= 1.5
+    assert obs.candidate.source == "small-object" and obs.rank_value >= span_min
     assert obs.candidate.gray_ratio is obs.candidate.dark_frac is None
     assert obs.area == pytest.approx(np.count_nonzero(obs.candidate.core_mask.array()) * (SCALE / 1000)**2)
     assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
@@ -140,14 +152,15 @@ def test_brown_hair_is_picked_in_coarse_and_fine(scene, setup, shape):
     assert tuple(overlay[y, x]) == BOX_COLORS["pick"]
 
 
-def test_tiny_debris_is_yellow_and_pale_yellow_is_absent(scene, setup):
+def test_tiny_debris_is_yellow_and_pale_yellow_is_absent(scene, span_setup, vision):
+    span_min = vision.small_hair_settings.objects.pick_min_span_mm
     cv2.circle(scene, (180, 160), 17, BROWN, -1)
     cv2.rectangle(scene, (280, 150), (329, 168), BROWN, -1)
     cv2.circle(scene, (450, 160), 26, (160, 207, 219), -1)
-    capture, cycle, _, _ = setup()
+    capture, cycle, _, _ = span_setup()
     result = capture("coarse")
     assert len(result["observations"]) == len(result["foreign_detections"]) == 2
-    assert all(obs.status == "rejected" and obs.reason == "tiny" and obs.rank_value < 1.5
+    assert all(obs.status == "rejected" and obs.reason == "tiny" and obs.rank_value < span_min
                for obs in result["observations"])
     assert all(obj.kind == "brown" for obj in result["foreign_detections"])
     assert cycle.on_coarse(POSE, result["observations"]).removable_count == 0
@@ -168,11 +181,11 @@ def test_bubble_color_edges_are_rejected(scene, vision):
 
 
 @pytest.mark.parametrize(("left", "width", "count"), [(258, 124, 1), (295, 50, 1), (140, 96, 2)])
-def test_mask_dedup_merges_overlaps_but_preserves_separate_hairs(scene, setup, left, width, count):
+def test_mask_dedup_merges_overlaps_but_preserves_separate_hairs(scene, span_setup, left, width, count):
     _paint_hair(scene)
     if count == 2:
         cv2.line(scene, (left + 2, 210), (left + width - 3, 210), (40, 40, 40), 4)
-    capture, _, _, _ = setup(_legacy(left, 209, width, 3))
+    capture, _, _, _ = span_setup(_legacy(left, 209, width, 3))
     for stage in ("coarse", "fine"):
         found = capture(stage)["observations"]
         assert len(found) == count and all(obs.status == "eligible" for obs in found)
@@ -181,7 +194,7 @@ def test_mask_dedup_merges_overlaps_but_preserves_separate_hairs(scene, setup, l
         assert found[0].candidate.bbox[2] >= 390
 
 
-def test_legacy_dark_hair_and_overlapping_brown_block_merge_by_mask(scene, setup, monkeypatch):
+def test_legacy_dark_hair_and_overlapping_brown_block_merge_by_mask(scene, span_setup, monkeypatch):
     cv2.rectangle(scene, (110, 188), (230, 231), (55, 55, 55), -1)
     cv2.ellipse(scene, (365, 210), (50, 17), 0, 0, 360, BROWN, -1)
     mask = np.zeros((35, 101), np.uint8)
@@ -191,7 +204,7 @@ def test_legacy_dark_hair_and_overlapping_brown_block_merge_by_mask(scene, setup
     debris = ForeignObject("brown", (315, 193, 416, 228), 2.6, 1.5, .4, .4, contour=contour,
                            aspect=2., core_mask=CoreMask((315, 193, 416, 228), mask.tobytes()))
     monkeypatch.setattr("nest_clear.vision.modes.small.detect_foreign", Mock(return_value=(debris,)))
-    capture, cycle, _, _ = setup(_legacy(111, 189, 118, 42), _legacy(319, 199, 92, 22))
+    capture, cycle, _, _ = span_setup(_legacy(111, 189, 118, 42), _legacy(319, 199, 92, 22))
     result = capture("coarse")
     dark, brown = result["observations"]
     assert dark.candidate.bbox[2] < brown.candidate.bbox[0]
@@ -242,9 +255,9 @@ def test_fine_box_inside_hole_and_attempted_target(scene, setup, vision, monkeyp
     attempted.assert_called_once_with(obs.identity)
 
 
-def test_fine_reidentification_picks_nearest_even_if_only_fine_span_passes(scene, setup):
+def test_fine_reidentification_picks_nearest_even_if_only_fine_span_passes(scene, span_setup):
     _paint_hair(scene)
-    capture, cycle, _, _ = setup()
+    capture, cycle, _, _ = span_setup()
     coarse = capture("coarse")
     cycle.on_coarse(POSE, coarse["observations"])
     target = cycle.current_target()
@@ -279,9 +292,9 @@ def test_fine_reidentification_picks_nearest_even_if_only_fine_span_passes(scene
     assert again["observations"][0].status in ("attempted", "failed")
 
 
-def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, setup, monkeypatch):
+def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, span_setup, monkeypatch):
     _paint_hair(scene)
-    capture, cycle, _, _ = setup()
+    capture, cycle, _, _ = span_setup()
     coarse = capture("coarse")
     (obs,) = coarse["observations"]
     assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
@@ -289,10 +302,10 @@ def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, setup, mo
     assert obs.candidate.pick_uv[0] < edge
     choose = SmallHairMode._choose_fine
 
-    def cropped(mode, frame, observations, near):
+    def cropped(mode, frame, observations, near, **options):
         film_mask = frame.crop.mask.copy()
         film_mask[:, :edge] = 0
-        return choose(mode, replace(frame, crop=replace(frame.crop, mask=film_mask)), observations, near)
+        return choose(mode, replace(frame, crop=replace(frame.crop, mask=film_mask)), observations, near, **options)
 
     monkeypatch.setattr(SmallHairMode, "_choose_fine", cropped)
     result = capture("fine")
@@ -303,14 +316,15 @@ def test_fine_recomputes_pick_on_remaining_core_after_film_crop(scene, setup, mo
     assert tuple(scene[v, u]) == BROWN
 
 
-def test_thick_brown_hair_passes_by_span_without_legacy_size_fallback(scene, setup):
+def test_thick_brown_hair_passes_by_span_without_legacy_size_fallback(scene, span_setup, vision):
+    span_min = vision.small_hair_settings.objects.pick_min_span_mm
     _paint_hair(scene, thickness=17)
-    capture, cycle, _, _ = setup()
+    capture, cycle, _, _ = span_setup()
     coarse = capture("coarse")
     (obj,) = coarse["foreign_detections"]
     assert not obj.is_hair and obj.thickness_mm > 0.40
     (obs,) = coarse["observations"]
-    assert obs.rank_value >= 1.5 and obs.status == "eligible"
+    assert obs.rank_value >= span_min and obs.status == "eligible"
     assert cycle.on_coarse(POSE, coarse["observations"]).removable_count == 1
     result = capture("fine")
     fine = result["fine_result"]
@@ -318,11 +332,11 @@ def test_thick_brown_hair_passes_by_span_without_legacy_size_fallback(scene, set
     assert not result["fine_roi"]["relaxed"]
 
 
-def test_nearby_objects_stay_separate_and_span_ranks_after_cross_view_ownership(scene, setup):
+def test_nearby_objects_stay_separate_and_span_ranks_after_cross_view_ownership(scene, span_setup):
     _paint_hair(scene)
     cv2.line(scene, (257, 234), (389, 234), BROWN, 8)
     cv2.rectangle(scene, (130, 296), (232, 319), (40, 40, 40), -1)
-    capture, cycle, _, _ = setup(_legacy(130, 296, 103, 24))
+    capture, cycle, _, _ = span_setup(_legacy(130, 296, 103, 24))
     result = capture("coarse", scan_path=[POSE, (-1., 0., 0.)], scan=POSE)
     first, second, legacy = result["observations"]
     assert (first.status, second.status, legacy.status) == ("eligible", "eligible", "other_view")
@@ -344,18 +358,19 @@ def test_coarse_foreign_uses_reachability(scene, setup):
 @pytest.mark.parametrize(("key", "value"), [
     ("min_length_mm", 20), ("min_area_mm2", 20), ("max_thickness_mm", 0.1),
 ])
-def test_old_color_size_gates_do_not_override_span(scene, setup, vision, key, value):
+def test_old_color_size_gates_do_not_override_span(scene, span_setup, vision, key, value):
+    span_min = vision.small_hair_settings.objects.pick_min_span_mm
     _paint_hair(scene)
     cv2.line(scene, (460, 210), (492, 210), BROWN, 5)
     cv2.rectangle(scene, (110, 150), (209, 170), (40, 40, 40), -1)
     pick = replace(vision.foreign_detector.pick, **{key: value})
     config = replace(vision, foreign_detector=replace(vision.foreign_detector, pick=pick))
-    capture, _, _, _ = setup(_legacy(110, 150, 100, 21), config=config)
+    capture, _, _, _ = span_setup(_legacy(110, 150, 100, 21), config=config)
     brown, legacy, short = capture("coarse")["observations"]
     assert brown.candidate.pick_uv[1] == 210 and brown.candidate.pick_uv[0] < 400
     assert legacy.candidate.pick_uv[1] == 160
-    assert all(o.reason is None and o.status == "eligible" and o.rank_value >= 1.5 for o in (brown, legacy))
-    assert short.candidate.pick_uv[0] > 450 and short.reason == "tiny" and short.rank_value < 1.5
+    assert all(o.reason is None and o.status == "eligible" and o.rank_value >= span_min for o in (brown, legacy))
+    assert short.candidate.pick_uv[0] > 450 and short.reason == "tiny" and short.rank_value < span_min
 
 
 @pytest.mark.parametrize("pick", [

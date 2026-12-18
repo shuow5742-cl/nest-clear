@@ -203,6 +203,7 @@ def test_refresh_keeps_cone_button_normal_and_styles_blocked_state(tmp_path, mon
     ui.film_button = DummyWidget()
     ui.repeat_position_button = DummyWidget()
     ui.exposure_gate_button = DummyWidget()
+    ui.hair_mode_button = DummyWidget()
     ui.film_reason = DummyWidget()
     ui.cone_depth_banner = DummyWidget()
     ui.offset_cone_banner = DummyWidget()

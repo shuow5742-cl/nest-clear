@@ -2,6 +2,7 @@
 from dataclasses import replace
 from hashlib import sha256
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ import yaml
 
 from nest_clear import exposure_gate_mode
 from nest_clear.config import load_config
+from nest_clear.flow.leaves import CommitReply
 from nest_clear.flow.picking import FinishCapture
 from nest_clear.flow.work_cycle import WorkCycle
 from nest_clear.guard import GuardError
@@ -76,6 +78,9 @@ def frame():
                       np.zeros(5), np.eye(3), np.zeros(3), 1.)
     config = load_config(CONFIG)
     vision = replace(config.vision, pick_region_mm=None, ignore_regions_px=(),
+                     big_fine_roi_mm=None,
+                     big_review=replace(config.vision.big_review, enabled=False),
+                     big_foreign_detector=replace(config.vision.big_foreign_detector, enabled=False),
                      hair_detector=replace(config.vision.hair_detector, min_length_mm=.5,
                                            min_area_mm2=.01, min_width_mm=.02))
     return image, [line, blob, tiny], cal, replace(config, vision=vision)
@@ -104,7 +109,7 @@ def detection(frame, cycle, *, stage="coarse", candidates=None, shadow=False, sc
 
 def new_cycle(frame, enabled=False):
     cycle = WorkCycle([POSE], lambda xyz, pose: pose, lambda xyz: (xyz, xyz), frame[3].vision,
-                      exposure_gate=enabled)
+                      exposure_gate=enabled, hair_mode="big")
     cycle.start()
     return cycle
 
@@ -119,8 +124,15 @@ def finish_coarse(frame, cycle, result, *, capture_id="cap-1"):
     leaf._blackboard = Board(work_cycle=cycle, detection=result, work_action="coarse", actual=POSE, image=image,
                              task_id=17, capture_id=capture_id, capture_shot=1, next_index=0)
     leaf.perform()
+    capture_events = list(events.rows)
+    reply = leaf._blackboard.read("reply_func")
+    assert len(published) == int(reply == 9)
+    leaf._blackboard.data.update(committed_func=reply, started=time.monotonic())
+    commit = CommitReply(events, ctx)
+    commit._blackboard = leaf._blackboard
+    commit.perform()
     assert len(published) == 1
-    return events.rows, published[0]
+    return capture_events, published[0]
 
 
 def test_default_gate_keeps_baseline_bytes_and_never_judges(frame, monkeypatch):
@@ -136,12 +148,14 @@ def test_default_gate_keeps_baseline_bytes_and_never_judges(frame, monkeypatch):
     assert sha256(rendered).hexdigest() == "4b5ec7f3154323f8c9ceab600e785b64327f82dfd4bfdd26c7e7cc03bdefa354"
     result["elapsed_ms"] = 0
     rows, published = finish_coarse(frame, cycle, result)
-    assert sha256(published).hexdigest() == "f79122ee832a59fb7f59884d2f84455e07d33ab9f205c80f9566cc2c32b90f67"
-    for _, fields in rows:  # T193 新增候选来源字段，其余字节须与旧基准一致
+    # 推送画面包含 T200 新增的当前大毛模式标识。
+    assert sha256(published).hexdigest() == "4803f2b1647824bf331766ad3b212ce6c9f1de1f0faec4e28b6d0e0160e11cd6"
+    for _, fields in rows:  # T193 新增候选来源字段
         for candidate in fields.get("candidates", []):
             candidate.pop("source", None)
+    # T200 增加模式字段，T226 批量度量导致末位浮点舍入变化。
     event_bytes = json.dumps(rows, ensure_ascii=False).encode()
-    assert sha256(event_bytes).hexdigest() == "7ce256ce2a94d6e991e8f1a5c08566176324fcdb8d7fb0c0bc6d7589e1985ec8"
+    assert sha256(event_bytes).hexdigest() == "86887f9d50b4386647839c1326a5320d42152b2ab59da5bb6b4bdc38f08ca3c5"
     assert not any(event.startswith("exposure_gate_") for event, _ in rows)
     assert "covered_count" not in dict(rows)["detection"]
     run.assert_not_called()

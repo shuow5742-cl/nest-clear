@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
+from flow_fixtures import without_small_hair_classifier
 from nest_clear.config import load_config
 from nest_clear.vision import foreign
 from nest_clear.vision.modes import small
@@ -103,8 +104,9 @@ def test_legacy_roi_with_color_off_and_full_frame_when_no_target(setup, monkeypa
 
 
 def test_thick_long_hair_passes_on_first_round(setup, monkeypatch):
-    image, _, _, _ = setup
-    _, cycle, capture = make_worker(setup, monkeypatch, legacy=False)
+    image, settings, cal, location = setup
+    geometric_setup = image, without_small_hair_classifier(settings), cal, location
+    _, cycle, capture = make_worker(geometric_setup, monkeypatch, legacy=False)
     cv2.line(image, (534, 506), (686, 506), BROWN, 17)
     coarse = capture("coarse")
     (obj,) = coarse["foreign_detections"]
@@ -121,8 +123,9 @@ def test_thick_long_hair_passes_on_first_round(setup, monkeypatch):
 
 @pytest.mark.parametrize("foreign_enabled", [True, False])
 def test_closed_hair_keeps_a_real_pick_with_legacy_detection(setup, monkeypatch, foreign_enabled):
-    image, _, _, _ = setup
-    _, cycle, capture = make_worker(setup, monkeypatch, foreign_enabled=foreign_enabled)
+    image, settings, cal, location = setup
+    geometric_setup = image, without_small_hair_classifier(settings), cal, location
+    _, cycle, capture = make_worker(geometric_setup, monkeypatch, foreign_enabled=foreign_enabled)
     cv2.ellipse(image, CENTER, (99, 19), 0, 0, 360, BROWN, 5)
     (target,) = capture("coarse")["observations"]
     assert target.status == "eligible"

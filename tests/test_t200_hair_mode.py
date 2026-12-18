@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import yaml
 
+from flow_fixtures import without_small_hair_classifier
 from nest_clear import hair_mode
 from nest_clear.config import load_config
 from nest_clear.flow.work_cycle import WorkCycle
@@ -105,12 +106,15 @@ def test_big_fine_roi_null_preserves_full_detection(config, scene):
 
 
 def test_mode_parameters_are_independent(config, scene):
-    vision = config.vision
+    vision = without_small_hair_classifier(config.vision)
+    config = replace(config, vision=vision)
     small = vision.small_hair
     big_before = signature(capture(config, scene, "big"))
     small_before = signature(capture(config, scene, "small"))
-    assert any(o.candidate.source == "small-object" and o.rank_value >= 1.5 and o.status == "eligible"
-               for o in small_before[0]["observations"])
+    assert any(
+        o.candidate.source == "small-object" and o.rank_value >= small.objects.pick_min_span_mm and o.status == "eligible"
+        for o in small_before[0]["observations"]
+    )
 
     small_changes = replace(vision,
                             small_hair=replace(small, hair_detector=replace(small.hair_detector, min_area_mm2=50),
@@ -120,7 +124,9 @@ def test_mode_parameters_are_independent(config, scene):
     assert signature(capture(small_config, scene, "big")) == big_before
     assert signature(capture(small_config, scene, "small")) != small_before
 
-    big_changes = replace(vision, hair_detector=replace(vision.hair_detector, min_area_mm2=50),
+    big_detector = replace(vision.big_hair_detector, min_area_mm2=50)
+    big_changes = replace(vision, big_review=replace(vision.big_review, hair_detector=big_detector),
+                          hair_detector=big_detector,
                           fine_box_half_mm=.1, big_foreign_detector=replace(vision.big_foreign_detector, enabled=False))
     big_config = replace(config, vision=big_changes)
     assert signature(capture(big_config, scene, "small")) == small_before

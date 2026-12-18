@@ -154,8 +154,10 @@ def test_worker_isolates_foreign_from_pick_and_records_failures(scene, vision, m
         finish.perform()
         (row,) = [call.kwargs for call in events.emit.call_args_list if call.args == ("detection",)]
         reply = (bb["reply_func"], bb["reply_coordinates"])
-        publisher.publish.assert_not_called()
-        bb["started"] = time.monotonic()
+        assert reply[0] == 9
+        publisher.publish.assert_called_once()
+        assert publisher.publish.call_args.kwargs["final"] is True
+        bb.update(committed_func=9, started=time.monotonic())
         commit = CommitReply(events, finish.ctx)
         commit._blackboard = finish._blackboard
         commit.perform()

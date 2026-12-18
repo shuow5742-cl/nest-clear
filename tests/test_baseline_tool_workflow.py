@@ -96,10 +96,13 @@ def test_full_workflow_jacobians_and_p0(setup_tool, monkeypatch) -> None:
     from nest_clear.comm import PLCClient
     read_actual = PLCClient.read_real32_block
     reads = []
+    jitter_samples = 3
+    app_config = yaml.safe_load((runs.parent / "app.yaml").read_text(encoding="utf-8"))
+    settle_samples = app_config["arrival_settle"]["settle_samples"]
 
     def jitter_first_capture(client, address, count):
         reads.append(address)
-        if len(reads) <= 3:
+        if len(reads) <= jitter_samples:
             return [1.2 if len(reads) % 2 else .8, 2, 3]
         return read_actual(client, address, count)
 
@@ -113,7 +116,7 @@ def test_full_workflow_jacobians_and_p0(setup_tool, monkeypatch) -> None:
     session = json.loads((directory / "session.json").read_text(encoding="utf-8"))
     assert len(session["frames"]) == 7
     assert session["frames"][0]["xyz"] == pytest.approx([1, 2, 3])
-    assert session["frames"][0]["settle"]["sample_count"] >= 7
+    assert session["frames"][0]["settle"]["sample_count"] >= jitter_samples + settle_samples
     assert reads == [40911] * sum(sample["settle"]["sample_count"] for sample in session["frames"])
     for sample in session["frames"]:
         for name, filenames in sample["frame_images"].items():

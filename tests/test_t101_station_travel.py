@@ -32,7 +32,7 @@ from nest_clear.tooloffset.alignment import ToolAlignmentSession
 from nest_clear.tooloffset.commands import send
 from nest_clear.tooltip import ToolTipBaseline, ViewCalib
 from nest_clear.tooltip.store import initialize_tools, load_baseline, load_tools, save_baseline, save_tools
-from nest_clear.vision.geometry import Calibration
+from nest_clear.vision.geometry import Calibration, scale_um_per_px
 from sim.fake_plc import FakePLC
 
 from autoweaver.motion_policy.nodes.node import Status
@@ -267,6 +267,9 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
         )
 
     cfg = load_config(ROOT / "config/nest_clear.yaml")
+    scan = Scan(((160.0, 0.0), (100.0, 0.0), (160.0, 140.0)), 60.0, 70.0, 110.0)
+    expected_scale = scale_um_per_px(main_cal, main_cal.plane_z, scan.z)
+    small = cfg.vision.small_hair_settings
     tc = replace(
         cfg.tool_calibration,
         enabled=True,
@@ -278,13 +281,14 @@ def test_tool_offset_alignment_at_station_outside_global_travel_and_guards(tmp_p
         tools=((0.0, 0.0, -9.2), (0.0, 0.0, -9.8)),
         # 严格保持全局行程在 (80..260, -20..160, -15..150)，验证 (-27, 200, -41) 远超全局行程仍能完成 100/110
         travel=((50.0, 260.0), (-20.0, 160.0), (-15.0, 150.0)),
-        scan=Scan(((160.0, 0.0), (100.0, 0.0), (160.0, 140.0)), 60.0, 70.0, 110.0),
+        scan=scan,
         vision=replace(
             cfg.vision,
             calibration=str(tmp_path / "camera.yaml"),
             camera_backend="mock",
             responsibility_zone=False,
-            hair_detector=replace(cfg.vision.hair_detector, expected_um_per_px=94.6),
+            small_hair=replace(small, hair_detector=replace(small.hair_detector,
+                                                           expected_um_per_px=expected_scale)),
         ),
         tool_calibration=tc,
         record_directory=str(tmp_path / "runs"),

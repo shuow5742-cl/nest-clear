@@ -134,20 +134,22 @@ def test_fine_pick_uses_scaled_detector_config(monkeypatch):
     from types import SimpleNamespace
     from nest_clear.vision.geometry import load_calibration
     from nest_clear.workers.vision import HairDetector
-    import nest_clear.vision.fine as fine
+    from nest_clear.vision.modes import big_fine
     calibration = load_calibration('config/calibration/examples/camera.yaml')
-    cfg = replace(legacy_picking_config(load_config('config/nest_clear.yaml')).vision, fine_box_half_mm=100.)
+    vision = legacy_picking_config(load_config('config/nest_clear.yaml')).vision
+    cfg = replace(vision, fine_box_half_mm=100., big_fine_roi_mm=None,
+                  big_review=replace(vision.big_review, enabled=False))
     detector = HairDetector(cfg.hair_detector, calibration, 0.)
-    monkeypatch.setattr(detector, 'detect', lambda image: [candidate(w=130, h=30, length=130)])
+    monkeypatch.setattr(HairDetector, 'detect', lambda self, image: [candidate(w=130, h=30, length=130)])
     observed = []
-    original = fine._hair_pick_point
+    original = big_fine._hair_pick_point
     def capture(*args, **kwargs):
         observed.append(kwargs['cfg'].hair_min_thick)
         return original(*args, **kwargs)
-    monkeypatch.setattr(fine, '_hair_pick_point', capture)
+    monkeypatch.setattr(big_fine, '_hair_pick_point', capture)
     worker = VisionWorker(detector, calibration, 1, 10, cfg)
     result = worker.execute({'image': np.zeros((160, 160, 3), np.uint8), 'pose': (0, 0, 0),
-                             'work_action': 'fine', 'cycle': SimpleNamespace(is_attempted=lambda _: False)})
+                             'work_action': 'fine', 'cycle': SimpleNamespace(hair_mode='big', is_attempted=lambda _: False)})
     assert result['fine_result'].status == 'ok'
     assert observed == [pytest.approx(detector.config.hair_min_thick)]
     assert observed[0] != cfg.hair_detector.hair_min_thick

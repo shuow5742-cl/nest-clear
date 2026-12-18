@@ -207,8 +207,10 @@ def test_bad_residual_and_scale_fail_closed(vision_config, synthetic, monkeypatc
 
 def test_crop_offsets_and_fine_guard(vision_config, synthetic, monkeypatch):
     frame = synthetic
-    worker = make_worker(vision_config, frame.cal)
-    tray = new_tray()
+    vision = replace(vision_config, big_fine_roi_mm=None,
+                     big_review=replace(vision_config.big_review, enabled=False))
+    worker = make_worker(vision, frame.cal)
+    tray = new_tray(hair_mode="big")
     location = worker._film_window.locate(frame.image, ORIGIN, frame.cal)
     crop = crop_window(frame.image, location)
     assert crop.offset[0] > 0 and crop.offset[1] > 0
@@ -216,7 +218,7 @@ def test_crop_offsets_and_fine_guard(vision_config, synthetic, monkeypatch):
     x, y = 1690 - crop.offset[0], 1040 - crop.offset[1]
     local = HairCandidate((x, y), 0., ((x-20, y-5), (x+20, y-5), (x+20, y+5), (x-20, y+5)),
                           (x-20, y-5, x+21, y+6), (x+1, y+2), 40., 400, .3, .8, None, "test")
-    monkeypatch.setattr(worker.detector, "detect", Mock(return_value=[local]))
+    monkeypatch.setattr(HairDetector, "detect", Mock(return_value=[local]))
     result = execute(worker, tray, frame.image)
     candidate = result["observations"][0].candidate
     assert candidate == restore_candidate(local, crop.offset)
@@ -226,7 +228,7 @@ def test_crop_offsets_and_fine_guard(vision_config, synthetic, monkeypatch):
     assert candidate.polygon == ((1670, 1035), (1710, 1035), (1710, 1045), (1670, 1045))
 
     select = Mock(return_value=FineResult("ok", candidate, (0., 0.), ORIGIN, box_candidate_count=1))
-    monkeypatch.setattr("nest_clear.workers.vision.select_fine_target", select)
+    monkeypatch.setattr("nest_clear.vision.modes.big.select_fine_target", select)
     rejected = execute(worker, tray, frame.image, action="fine")["fine_result"]
     assert select.call_args.args[0] is frame.image
     assert select.call_args.kwargs["film_mask"][0, 0] == 0
