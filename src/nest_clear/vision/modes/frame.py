@@ -44,9 +44,10 @@ def detect_legacy(frame: HairFrame, *, in_window=candidate_in_window):
     """使用整帧内框检测，恢复原图像素坐标。"""
     if frame.crop is None:
         return frame.detect(frame.image)
-    if frame.crop.image is None:
+    source = frame.crop.gray if frame.crop.gray is not None else frame.crop.image
+    if source is None:
         return []
-    return [original for candidate in frame.detect(frame.crop.image)
+    return [original for candidate in frame.detect(source)
             if in_window(original := restore_candidate(candidate, frame.crop.offset), frame.location)]
 
 

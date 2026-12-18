@@ -42,7 +42,7 @@ def make_worker(setup, monkeypatch, *, foreign_enabled=True, legacy=True):
     settings = replace(settings, foreign_detector=replace(settings.foreign_detector, enabled=foreign_enabled))
     detector = vision.HairDetector(replace(settings.hair_detector, um_per_px=26.25))
     worker = vision.VisionWorker(detector, cal, 0., 30, settings)
-    monkeypatch.setattr(worker._film_window, "locate", lambda *args: location)
+    monkeypatch.setattr(worker._film_window, "locate", lambda *args, **kwargs: location)
     if not legacy:
         monkeypatch.setattr(detector, "detect", lambda patch: [])
     cycle = SimpleNamespace(current_target=lambda: None, is_attempted=lambda *a, **kw: False)

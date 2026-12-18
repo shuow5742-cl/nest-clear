@@ -52,7 +52,8 @@ class BigHairMode:
                     observation.status = "rejected"
 
             reviewable = [obs for obs in observations if obs.reason is None and obs.candidate.source != "stub"]
-            core._parallel_map_chunks(verify, reviewable, workers=self.hair.worker_threads)
+            core._parallel_map_chunks(verify, reviewable, min_items=4,
+                                      workers=getattr(self.hair, "worker_threads", 1))
         return observations
 
     def _detect(self, frame: HairFrame):
@@ -70,7 +71,7 @@ class BigHairMode:
             cv2.setNumThreads(max(2, min(4, (os.cpu_count() or 4) // 2)))
             frame.scale()
             future = self._executor.submit(
-                project_foreign, frame, foreign_result, partial(detect_foreign, config=self.foreign, workers=self.hair.worker_threads), INSET_EROSION_PX
+                project_foreign, frame, foreign_result, partial(detect_foreign, config=self.foreign), INSET_EROSION_PX
             )
         try:
             observations = self._observations(frame, self._detect(frame))
@@ -85,7 +86,7 @@ class BigHairMode:
         if future is not None:
             result.update(foreign_result)
         elif frame.location is not None and self.foreign.enabled:
-            project_foreign(frame, result, partial(detect_foreign, config=self.foreign, workers=self.hair.worker_threads), INSET_EROSION_PX)
+            project_foreign(frame, result, partial(detect_foreign, config=self.foreign), INSET_EROSION_PX)
         return result
 
     def fine(self, frame: HairFrame) -> dict:
@@ -96,15 +97,17 @@ class BigHairMode:
             pixels = self._detect(frame)
         elif frame.crop is None:
             pixels = frame.detect_roi(frame.image, roi)
-        elif frame.crop.image is None:
-            pixels = []
         else:
-            x, y = frame.crop.offset
-            height, width = frame.crop.image.shape[:2]
-            x0, y0, x1, y1 = roi
-            local = (max(0, x0 - x), max(0, y0 - y), min(width, x1 - x), min(height, y1 - y))
-            pixels = [original for candidate in frame.detect_roi(frame.crop.image, local)
-                      if self.in_window(original := restore_candidate(candidate, frame.crop.offset), frame.location)]
+            source = frame.crop.gray if frame.crop.gray is not None else frame.crop.image
+            if source is None:
+                pixels = []
+            else:
+                x, y = frame.crop.offset
+                height, width = source.shape[:2]
+                x0, y0, x1, y1 = roi
+                local = (max(0, x0 - x), max(0, y0 - y), min(width, x1 - x), min(height, y1 - y))
+                pixels = [original for candidate in frame.detect_roi(source, local)
+                          if self.in_window(original := restore_candidate(candidate, frame.crop.offset), frame.location)]
         observations = self._observations(frame, pixels)
         result = {"observations": observations, "fine_box_half_mm": self.fine_box_half_mm,
                   "foreign_display": frame.location is not None and self.foreign.enabled}

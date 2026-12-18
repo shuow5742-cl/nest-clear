@@ -7,17 +7,24 @@ import numpy as np
 
 from nest_clear.config import BigReviewConfig
 from ..film_window import WindowLocation, candidate_in_window
-from ..hair import HairCandidate
+from ..hair import HairCandidate, _kernels
 
 
 def contour_in_window(candidate: HairCandidate, location: WindowLocation) -> bool:
     """外接矩形可能跨过斜边，改查实际轮廓并容许一像素的栅格误差。"""
     if candidate_in_window(candidate, location):
         return True
-    return (len(candidate.polygon) >= 3 and location.contains(candidate.pick_uv)
-            and location.contains(candidate.identity_uv)
-            and all(cv2.pointPolygonTest(location.inset, tuple(map(float, point)), True) >= -1
-                    for point in candidate.polygon))
+    if not (len(candidate.polygon) >= 3 and location.contains(candidate.pick_uv)
+            and location.contains(candidate.identity_uv)):
+        return False
+    if _kernels.njit is not None and len(location.inset) >= 3:
+        poly_xy = np.asarray(candidate.polygon, dtype=np.float64)
+        inset_xy = np.asarray(location.inset, dtype=np.float64)
+        status = _kernels.polygon_inset_status(poly_xy, inset_xy, -1.0)
+        if status != 2:
+            return status == 1
+    return all(cv2.pointPolygonTest(location.inset, tuple(map(float, point)), True) >= -1
+               for point in candidate.polygon)
 
 
 def _polygon_roi(image: np.ndarray, candidate: HairCandidate, pad_px: int):
@@ -62,6 +69,8 @@ def _ring_region(image: np.ndarray, candidate: HairCandidate, scale_mm: float, *
 
 
 def _saturation_from_pixels(pixels: np.ndarray) -> float:
+    if _kernels.njit is not None and pixels.dtype == np.uint8 and pixels.ndim == 2 and pixels.shape[1] == 3 and len(pixels):
+        return _kernels.saturation_median_u8(pixels)
     peak = pixels.max(axis=1)
     saturation = np.divide(peak - pixels.min(axis=1), peak, out=np.zeros(len(peak)), where=peak != 0)
     return float(np.median(saturation))
@@ -109,6 +118,13 @@ def edge_normal_gradient_per_mm(image: np.ndarray, candidate: HairCandidate, sca
     return _edge_gradient_from_roi(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), inside, scale_mm, bounds, image.shape)
 
 
+def _median_bgr(pixels: np.ndarray):
+    """求 BGR 像素数组各通道中位数，Nx3 uint8 且 numba 可用时走直方图核，否则回退 np.median。"""
+    if _kernels.njit is not None and pixels.dtype == np.uint8 and pixels.ndim == 2 and pixels.shape[1] == 3:
+        return _kernels.median_u8_bgr(pixels)
+    return np.median(pixels, axis=0)
+
+
 def absorbance_b_minus_r(image: np.ndarray, candidate: HairCandidate, scale_mm: float, *,
                          film_mask: np.ndarray | None = None) -> float | None:
     """比较候选轮廓与周围环带背景的蓝红吸光差 A_B - A_R。"""
@@ -119,8 +135,8 @@ def absorbance_b_minus_r(image: np.ndarray, candidate: HairCandidate, scale_mm: 
     bg = roi[ring]
     if not len(bg):
         return None
-    med_px = np.median(pixels, axis=0)
-    med_bg = np.median(bg, axis=0)
+    med_px = _median_bgr(pixels)
+    med_bg = _median_bgr(bg)
     return float(math.log((med_bg[0] + 2.0) / (med_px[0] + 2.0))
                  - math.log((med_bg[2] + 2.0) / (med_px[2] + 2.0)))
 
@@ -158,14 +174,17 @@ def review_candidate(image: np.ndarray, candidate: HairCandidate, scale_um_per_p
         if not len(bg):
             return "big_review_glare_bg"
         gray_bg = cv2.cvtColor(bg.reshape(-1, 1, 3), cv2.COLOR_BGR2GRAY).ravel()
-        if float(np.median(gray_bg)) > review.max_bg_gray_median:
+        bg_med = (_kernels.percentile_u8_flat(gray_bg, 50.0)
+                  if _kernels.njit is not None and gray_bg.dtype == np.uint8
+                  else float(np.median(gray_bg)))
+        if bg_med > review.max_bg_gray_median:
             return "big_review_glare_bg"
     if candidate.gray_ratio is not None and candidate.gray_ratio <= review.black_max_gray_ratio:
         return None
     if not len(bg):
         return "big_review_absorbance"
-    med_px = np.median(pixels, axis=0)
-    med_bg = np.median(bg, axis=0)
+    med_px = _median_bgr(pixels)
+    med_bg = _median_bgr(bg)
     absorbance = float(math.log((med_bg[0] + 2.0) / (med_px[0] + 2.0))
                        - math.log((med_bg[2] + 2.0) / (med_px[2] + 2.0)))
     if absorbance < review.min_absorbance_b_minus_r:

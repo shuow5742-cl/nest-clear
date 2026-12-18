@@ -12,11 +12,10 @@ import pytest
 from nest_clear.vision.hair import HairDetectConfig, _kernels, core
 
 
-@pytest.mark.parametrize("threads", [1, 2, 6, 8])
-def test_linefit_borderline_counts_and_first_pair(threads):
+def test_linefit_borderline_counts_and_first_pair():
     if _kernels.njit is None:
         pytest.skip("numba unavailable")
-    cfg = replace(HairDetectConfig(), worker_threads=threads, line_seed_max=20.0, line_band=3.0)
+    cfg = replace(HairDetectConfig(), line_seed_max=20.0, line_band=3.0)
     points = np.array([(x, y) for y in (0.0, 3.0, 3.0 + 1e-13, 6.0)
                       for x in (-1.0, 0.0, 1.0, 19.0, 20.0, 21.0)])
     radius = cfg.line_seed_max + 1.0 + cfg.line_band + 1e-6

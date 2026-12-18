@@ -49,7 +49,7 @@ def capture(config, scene, mode):
     detector = ProductionAssembly().detector(config, cal, [POSE])
     worker = VisionWorker(detector, cal, 0., 30, config.vision)
     inset = np.float32([(10, 10), (629, 10), (629, 469), (10, 469)])
-    worker._film_window.locate = lambda *args: WindowLocation(inset, inset, "markers", 8, 0.)
+    worker._film_window.locate = lambda *args, **kwargs: WindowLocation(inset, inset, "markers", 8, 0.)
     cycle = WorkCycle([POSE], lambda xyz, pose: pose, lambda xyz: (xyz, xyz), config.vision, hair_mode=mode)
     target = SimpleNamespace(target=SimpleNamespace(xyz=pixel_to_module(320, 240, POSE, cal)),
                              candidate=SimpleNamespace(source="cv-dark"))

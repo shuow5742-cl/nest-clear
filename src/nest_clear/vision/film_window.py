@@ -160,21 +160,33 @@ class WindowCrop:
     offset: tuple[int, int]
     area_ratio: float
     fill: np.ndarray | None = None
+    gray: np.ndarray | None = None
 
     def masked_image(self, original: np.ndarray) -> np.ndarray:
         """构造保持原图坐标的图像，供裸露筛选读取背景。"""
         if self.fill is None:
             return original
         x, y = self.offset
-        h, w = self.image.shape[:2]
+        source = self.image
+        if source is None:
+            h_img, w_img = self.mask.shape[:2]
+            rx, ry, rw, rh = cv2.boundingRect(self.mask)
+            h, w = rh, rw
+            image = np.empty_like(original)
+            image[...] = self.fill
+            if w > 0 and h > 0:
+                cv2.copyTo(original[ry:ry + rh, rx:rx + rw], self.mask[ry:ry + rh, rx:rx + rw],
+                           image[ry:ry + rh, rx:rx + rw])
+            return image
+        h, w = source.shape[:2]
         if original.dtype == np.uint8 and original.ndim == 3 and original.shape[2] == 3:
             height, width = original.shape[:2]
-            return cv2.copyMakeBorder(self.image, y, height - y - h, x, width - x - w,
+            return cv2.copyMakeBorder(source, y, height - y - h, x, width - x - w,
                                       cv2.BORDER_CONSTANT | cv2.BORDER_ISOLATED,
                                       value=tuple(map(int, self.fill)))
         image = np.empty_like(original)
         image[...] = self.fill
-        image[y:y+h, x:x+w] = self.image
+        image[y:y+h, x:x+w] = source
         return image
 
 
@@ -331,9 +343,10 @@ class FilmWindow:
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_5X5_1000)
         self.detector = cv2.aruco.ArucoDetector(dictionary, params)
 
-    def _detect(self, image):
+    def _detect(self, image, *, gray=None):
         """收集布局内标记的图纸坐标和原图像素。"""
-        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if gray is None:
+            gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self.detector.detectMarkers(gray)
         found = {}
         if ids is not None:
@@ -386,9 +399,9 @@ class FilmWindow:
         inset = _project_outline(self.inset, matrix, shape, calibration)
         return WindowLocation(inner, inset, source, **diagnostics)
 
-    def fit_frame(self, image, pose, calibration: Calibration, *, solve_pose: bool = True) -> LocateFrame:
+    def fit_frame(self, image, pose, calibration: Calibration, *, solve_pose: bool = True, gray=None) -> LocateFrame:
         """独立解算一张定位照片，保留失败诊断和检测到的标记。"""
-        found = self._detect(image)
+        found = self._detect(image, gray=gray)
         diagnostics = {"residual_px": None, "inlier_markers": 0}
         try:
             matrix, uv, pixels = self._fit_homography(found, pose, calibration, diagnostics)
@@ -408,9 +421,9 @@ class FilmWindow:
         return matrix, self._location(matrix, shape, calibration, "tray_pose", diagnostics)
 
     def locate(self, image, pose, calibration: Calibration, reference: FilmPose | None = None,
-               tray_shift_mm: float | None = None) -> WindowLocation:
+               tray_shift_mm: float | None = None, *, gray=None) -> WindowLocation:
         """正常挑毛优先用本帧标记，标记不足时使用开盘位姿。"""
-        frame = self.fit_frame(image, pose, calibration, solve_pose=False)
+        frame = self.fit_frame(image, pose, calibration, solve_pose=False, gray=gray)
         diagnostics = dict(markers=len(frame.markers), residual_px=frame.residual_px)
         reason = frame.reason
         if reference is not None:
@@ -443,7 +456,7 @@ _HIST_POOL: ThreadPoolExecutor | None = None
 def _get_hist_pool() -> ThreadPoolExecutor:
     global _HIST_POOL
     if _HIST_POOL is None:
-        _HIST_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="fw-hist")
+        _HIST_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fw-hist")
         atexit.register(_HIST_POOL.shutdown, wait=False)
     return _HIST_POOL
 
@@ -456,7 +469,15 @@ def _median(image, mask, area):
     middle = [(area - 1) // 2, area // 2]
 
     if _kernels.njit is not None and channels == 3 and area >= 100_000 and area < 2**24:
-        histograms = _kernels.window_histograms(image, mask).cumsum(axis=1)
+        h = mask.shape[0]
+        if h >= 256:
+            pool = _get_hist_pool()
+            step = (h + 3) // 4
+            futures = [pool.submit(_kernels.window_histograms_rows, image, mask, r, min(h, r + step))
+                       for r in range(0, h, step)]
+            histograms = sum(f.result() for f in futures).cumsum(axis=1)
+        else:
+            histograms = _kernels.window_histograms(image, mask).cumsum(axis=1)
         return np.array([np.searchsorted(hist, middle, side="right").mean() for hist in histograms],
                         dtype=image.dtype)
 
@@ -471,10 +492,11 @@ def _median(image, mask, area):
     return np.array(vals, dtype=image.dtype)
 
 
-def crop_window(image: np.ndarray, location: WindowLocation) -> WindowCrop:
+def crop_window(image: np.ndarray, location: WindowLocation, *,
+                gray_full: np.ndarray | None = None, need_bgr: bool = True) -> WindowCrop:
     """裁剪掩膜外接矩形，并以框内中位数填充框外像素。"""
     h_img, w_img = image.shape[:2]
-    mask = np.zeros((h_img, w_img), np.uint8)
+    mask = None
     sub = None
     px0 = py0 = area = x = y = w = h = rx = ry = 0
     if len(location.inset) >= 3:
@@ -490,20 +512,43 @@ def crop_window(image: np.ndarray, location: WindowLocation) -> WindowCrop:
             pts = np.rint(inset * 256).astype(np.int32) - (px0 * 256, py0 * 256)
             cv2.fillPoly(sub, [pts], 255, shift=8)
             # 去除多边形栅格化时四舍五入到边界外的一圈像素。
-            sub = cv2.erode(sub, _ERODE_3X3)
+            cv2.erode(sub, _ERODE_3X3, dst=sub)
             area = cv2.countNonZero(sub)
             if area:
                 rx, ry, w, h = cv2.boundingRect(sub)
                 x, y = rx + px0, ry + py0
-                mask[py0:py1, px0:px1] = sub
+                if sub.shape == (h_img, w_img):
+                    mask = sub
+                else:
+                    mask = np.zeros((h_img, w_img), np.uint8)
+                    mask[py0:py1, px0:px1] = sub
+    if mask is None:
+        mask = np.zeros((h_img, w_img), np.uint8)
     if area < 16 or min(w, h) < 3:
         return WindowCrop(None, mask, (x, y), area / mask.size)
     pixels = image[y:y + h, x:x + w]
     fill = None
+    crop = None
+    gray_crop = None
     if area < mask.size:
         local_mask = sub[ry:ry + h, rx:rx + w]
         fill = _median(pixels, local_mask, area)
-        if pixels.dtype == np.uint8 and pixels.ndim == 3 and pixels.shape[2] == 3:
+        if (not need_bgr and gray_full is not None and _kernels.njit is not None
+                and pixels.dtype == np.uint8 and pixels.ndim == 3 and pixels.shape[2] == 3):
+            fill_gray = np.uint8(cv2.cvtColor(np.asarray(fill, dtype=np.uint8).reshape(1, 1, 3),
+                                              cv2.COLOR_BGR2GRAY)[0, 0])
+            gray_crop = np.empty((h, w), dtype=np.uint8)
+            if h >= 256:
+                pool = _get_hist_pool()
+                step = (h + 3) // 4
+                futures = [pool.submit(_kernels.fill_gray_rows, gray_full, local_mask, x, y,
+                                       fill_gray, gray_crop, r, min(h, r + step))
+                           for r in range(0, h, step)]
+                for future in futures:
+                    future.result()
+            else:
+                _kernels.fill_gray_rows(gray_full, local_mask, x, y, fill_gray, gray_crop, 0, h)
+        elif pixels.dtype == np.uint8 and pixels.ndim == 3 and pixels.shape[2] == 3:
             crop = np.empty(pixels.shape, dtype=np.uint8)
             cv2.rectangle(crop, (0, 0), (w - 1, h - 1), tuple(map(int, fill)), cv2.FILLED)
             cv2.copyTo(pixels, local_mask, crop)
@@ -511,8 +556,11 @@ def crop_window(image: np.ndarray, location: WindowLocation) -> WindowCrop:
             crop = pixels.copy()
             crop[local_mask == 0] = fill
     else:
-        crop = pixels.copy()
-    return WindowCrop(crop, mask, (x, y), area / mask.size, fill)
+        if not need_bgr and gray_full is not None:
+            gray_crop = gray_full[y:y + h, x:x + w].copy()
+        else:
+            crop = pixels.copy()
+    return WindowCrop(crop, mask, (x, y), area / mask.size, fill, gray_crop)
 
 
 _ERODE_3X3 = np.ones((3, 3), np.uint8)

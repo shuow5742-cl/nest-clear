@@ -36,7 +36,7 @@ def make_worker(monkeypatch):
         worker = VisionWorker(detector, calibration, 0., 0, vision)
         workers.append(worker)
         monkeypatch.setattr(worker._film_window, "locate",
-                            lambda *args: WindowLocation(inset, inset, "markers", 8, 0.))
+                            lambda *args, **kwargs: WindowLocation(inset, inset, "markers", 8, 0.))
         return worker, dict(image=image, pose=pose, cycle=cycle)
 
     yield build

@@ -1,5 +1,6 @@
 """在后台执行检测、平面投影和跨帧身份判定，向行为树返回本帧结果。"""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 import logging
 import math
@@ -87,13 +88,9 @@ class HairDetector:
 
     def detect(self, image: np.ndarray) -> list[HairCandidate]:
         """将单通道图转为 BGR 后执行完整检测流水线。"""
-        if image.ndim == 2:
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         return detect_candidates(image, self.config)
 
     def detect_roi(self, image: np.ndarray, roi: tuple[int, int, int, int]) -> list[HairCandidate]:
-        if image.ndim == 2:
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         return detect_candidates(image, self.config, roi=roi)
 
 
@@ -120,16 +117,20 @@ class VisionWorker(AsyncRequestWorker):
         self._shadow = ShadowJudge() if config is not None and config.exposure_gate.shadow_record else None
         settings = config.film_window if config is not None else None
         self._film_window = None
+        self._window_executor = None
         if settings is not None and settings.enabled:
             if settings.layout_data is None:
                 raise ValueError("启用菲林内框需要已校验的布局")
             self._film_window = FilmWindow(settings.layout_data, settings.margin_mm,
                                            settings.min_markers, settings.max_residual_px)
+            self._window_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="film-window")
         self._film_calibration_token = object()
 
     def on_stop(self) -> None:
         """关停大小毛检测线程池和影子进程池。"""
         with self._calibration_lock:
+            if self._window_executor is not None:
+                self._window_executor.shutdown()
             for name in ("big", "small"):
                 mode = self._modes.get(name)
                 if isinstance(mode, (BigHairMode, SmallHairMode)):
@@ -205,14 +206,29 @@ class VisionWorker(AsyncRequestWorker):
 
     def _hair_frame(self, payload, detector, mode: HairMode, start):
         cycle, stage, pose, image = (payload[key] for key in ("cycle", "work_action", "pose", "image"))
+        enabled = getattr(cycle, "exposure_gate", False)
         location = crop = window_event = None
         scaled_config = None
         if isinstance(detector, HairDetector):
-            if self._film_window is not None:
-                location, crop, window_event = self._prepare_film_window(image, pose, cycle)
-            if detector.calibration is not None:
-                detector.config = detector.for_z(pose[2])
-            scaled_config = detector.config
+            if self._window_executor is not None and isinstance(mode, BigHairMode):
+                gray_full = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                need_bgr = bool(enabled or self._shadow is not None)
+                window = self._window_executor.submit(
+                    self._prepare_film_window, image, pose, cycle,
+                    gray_full=gray_full, need_bgr=need_bgr,
+                )
+                # 裁图及填充值决定后续全图统计。等待期间只准备与内框无关的尺度。
+                try:
+                    scaled_config = detector.for_z(pose[2]) if detector.calibration is not None else detector.config
+                finally:
+                    location, crop, window_event = window.result()
+                detector.config = scaled_config
+            else:
+                if self._film_window is not None:
+                    location, crop, window_event = self._prepare_film_window(image, pose, cycle)
+                if detector.calibration is not None:
+                    detector.config = detector.for_z(pose[2])
+                scaled_config = detector.config
 
         @cache
         def frame_scale():
@@ -225,7 +241,6 @@ class VisionWorker(AsyncRequestWorker):
             pixels = crop.masked_image(image) if crop is not None else image
             return pixels if pixels.ndim == 2 else cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)
 
-        enabled = getattr(cycle, "exposure_gate", False)
         gate_config = self.config.exposure_gate
 
         def apply_exposure(observations, result):
@@ -335,22 +350,25 @@ class VisionWorker(AsyncRequestWorker):
         return GuardError("FILM-WINDOW", reason + "；" + "；".join(messages), "标定框定位",
                           "检查料盘是否放好、标定框是否大面积被盖住或反光、照明是否打开。")
 
-    def _prepare_film_window(self, image, pose, cycle):
+    def _prepare_film_window(self, image, pose, cycle, *, gray_full=None, need_bgr=True):
         """在标定锁内用本帧标记或开盘位姿生成图像掩膜。"""
         start = time.perf_counter()
         plan = getattr(cycle, "film_plan", None)
         if plan is not None:
             self._require_film_calibration(plan.calibration_token)
         try:
-            location = self._film_window.locate(image, pose, self.calibration, plan.pose if plan else None,
-                                                self.config.film_window.tray_shift_mm)
+            plan_pose = plan.pose if plan else None
+            location = self._film_window.locate(
+                image, pose, self.calibration, plan_pose,
+                self.config.film_window.tray_shift_mm, gray=gray_full,
+            )
         except WindowShift as exc:
             raise GuardError("FILM-WINDOW-SHIFT", f"料盘在挑取过程中移动：{exc}", "菲林内框定位",
                              "检查料盘是否松动，重新开盘定位标定框。") from exc
         except WindowError as exc:
             raise GuardError("FILM-WINDOW", str(exc), "菲林内框定位",
                              "检查料盘是否放好、菲林是否被遮挡或反光、照明是否打开。") from exc
-        crop = crop_window(image, location)
+        crop = crop_window(image, location, gray_full=gray_full, need_bgr=need_bgr)
         event = {"source": location.source, "markers": location.markers, "residual_px": location.residual_px,
                  "shift_mm": location.shift_mm,
                  "area_ratio": crop.area_ratio, "elapsed_ms": (time.perf_counter() - start) * 1000}

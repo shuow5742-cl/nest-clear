@@ -83,83 +83,118 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     def mark(name):
         nonlocal started
         if stage_callback is not None:
-            stage_callback(name, tuple(tuple(map(tuple, c.polygon_xy)) for c in clumps if c.polygon_xy))
+            stage_callback(name, tuple(
+                tuple(map(tuple, c.polygon_arr.tolist())) if c.polygon_arr is not None
+                else tuple(map(tuple, c.polygon_xy))
+                for c in clumps if core._has_poly(c)))
         if timings_ms is not None:
             now = perf_counter()
             timings_ms[name] = (now - started) * 1000.0
             started = now
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    gray = image_bgr if image_bgr.ndim == 2 else cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     bg60 = (core._percentile_u8(gray[::4, ::4], 60) if gray.dtype == np.uint8
             else float(np.percentile(gray[::4, ::4], 60)))
     dark_max = int(max(35, min(cfg.hair_dark_max, bg60 - cfg.core_bg_margin)))
     mask = (cv2.threshold(gray, dark_max - 1, 255, cv2.THRESH_BINARY_INV)[1]
             if dark_max > 0 else np.zeros_like(gray))
     dark_mask = mask if gray.dtype == np.uint8 else None
+    workers = getattr(cfg, "worker_threads", 1)
+    clip_at = min(255, round(bg60))
+    pool = core._get_pool(workers) if workers > 1 else None
+    blur_future = None
+    linefit_ccl_future = None
+    if pool is not None:
+        blur_future = pool.submit(
+            lambda: cv2.subtract(core._blur_background(np.minimum(gray, np.uint8(clip_at)), cfg=cfg), gray))
+        if dark_mask is not None:
+            linefit_ccl_future = pool.submit(
+                cv2.connectedComponentsWithStatsWithAlgorithm, dark_mask, 8, cv2.CV_32S, cv2.CCL_SPAGHETTI)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, core._ones_kernel(cfg.dark_open_k))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, core._ones_kernel(cfg.dark_close_k))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    clip_at = min(255, round(bg60))
-    blur_future = None
-    if len(contours) >= 16 and cfg.worker_threads > 1:
-        clipped = np.minimum(gray, np.uint8(clip_at))
-        blur_future = core._get_pool(cfg.worker_threads).submit(lambda: cv2.subtract(core._blur_background(clipped, cfg=cfg), gray))
     def dark_clump(contour):
         area = float(cv2.contourArea(contour))
         x, y, w, h = cv2.boundingRect(contour)
         if w <= 0 or h <= 0:
             return None
         sub = np.zeros((h, w), np.uint8)
-        cv2.drawContours(sub, [contour - [x, y]], -1, 255, -1)
-        coords = np.nonzero(sub)
-        if not len(coords[0]):
-            return None
-        dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
-        px, py, _, angle = core._hair_pick_point(sub, dist, cfg=cfg, coords=coords)
+        cv2.drawContours(sub, [contour], -1, 255, -1, offset=(-x, -y))
+        if core._kernels.njit is not None:
+            pts = core._kernels.mask_points_f32(sub)
+            if not len(pts):
+                return None
+            dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
+            px, py, _, angle = core._hair_pick_point(sub, dist, cfg=cfg, pts=pts)
+        else:
+            coords = np.nonzero(sub)
+            if not len(coords[0]):
+                return None
+            dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
+            px, py, _, angle = core._hair_pick_point(sub, dist, cfg=cfg, coords=coords)
         return core.HairClump(pick_point_xy=(float(px + x), float(py + y)),
             bbox=core._BBox(float(x), float(y), float(x + w), float(y + h)),
-            polygon_xy=core._polygon_xy(contour),
-            confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=int(area),
-            pick_angle_deg=angle, object_type=core.HAIR_TYPE)
-    clumps = [c for c in core._parallel_map_chunks(dark_clump, contours, workers=cfg.worker_threads)
-              if c is not None]
+            polygon_xy=[], confidence=float(min(1.0, area / cfg.hair_area_norm)), mask_area=int(area),
+            pick_angle_deg=angle, object_type=core.HAIR_TYPE, polygon_arr=core._contour_arr(contour))
     if blur_future is not None:
         line_dark = blur_future.result()
     else:
         clipped = np.minimum(gray, np.uint8(clip_at))
         line_dark = cv2.subtract(core._blur_background(clipped, cfg=cfg), gray)
+    line_prep_future = fiber_prep_future = seed_prep_future = None
+    if pool is not None:
+        line_prep_future = pool.submit(core._prepare_line_mask, gray, line_dark, int(bg60), cfg)
+        fiber_prep_future = pool.submit(core._prepare_fiber_mask, gray, line_dark, int(bg60), cfg)
+        if cfg.seed_grow_enable:
+            seed_prep_future = pool.submit(
+                core._prepare_seed_grow, gray, image_bgr.shape[:2], dark_max, cfg=cfg,
+                background=(clip_at, line_dark))
+    dark_clumps = core._parallel_map_chunks(dark_clump, contours, min_items=16, workers=workers)
+    clumps = [c for c in dark_clumps if c is not None]
     mark("dark_core")
     covered = np.zeros(gray.shape, np.uint8)
-    for det in clumps:
-        if det.polygon_xy:
-            cv2.fillPoly(covered, [np.asarray(det.polygon_xy, np.int32)], 255)
+    # RETR_EXTERNAL 轮廓来自同一个连通域掩膜，填充区域互不重叠。
+    cv2.drawContours(covered, [contour for contour, clump in zip(contours, dark_clumps)
+                              if clump is not None], -1, 255, cv2.FILLED)
     dilate_ker = core._ones_kernel(cfg.covered_dilate_k)
     covered_bool = cv2.dilate(covered, dilate_ker) > 0
     before_line = len(clumps)
-    clumps.extend(core._line_hairs(gray, covered_bool, line_dark, bg_ceiling=int(bg60), cfg=cfg, measure_thickness=False))
+    clumps.extend(core._line_hairs(
+        gray, covered_bool, line_dark, bg_ceiling=int(bg60), cfg=cfg, measure_thickness=False,
+        precomputed=line_prep_future.result() if line_prep_future is not None else None))
     mark("line")
     if len(clumps) > before_line:
-        added_line = False
+        pad = cfg.covered_dilate_k // 2 + 1
+        ch, cw = gray.shape
         for det in clumps[before_line:]:
-            if det.pick_method == 'cv-line' and det.polygon_xy:
-                cv2.fillPoly(covered, [np.asarray(det.polygon_xy, np.int32)], 255)
-                added_line = True
-        if added_line:
-            covered_bool = cv2.dilate(covered, dilate_ker) > 0
-    clumps.extend(core._fiber_density_clumps(gray, line_dark, covered_bool, bg_ceiling=int(bg60), cfg=cfg, measure_thickness=False))
+            if det.pick_method == 'cv-line' and core._has_poly(det):
+                bx1 = max(0, int(det.bbox.x1) - pad)
+                by1 = max(0, int(det.bbox.y1) - pad)
+                bx2 = min(cw, int(det.bbox.x2) + pad)
+                by2 = min(ch, int(det.bbox.y2) + pad)
+                if bx2 > bx1 and by2 > by1:
+                    sub_cov = np.zeros((by2 - by1, bx2 - bx1), np.uint8)
+                    cv2.fillPoly(sub_cov, [core._poly_i32(det)], 255, offset=(-bx1, -by1))
+                    covered_bool[by1:by2, bx1:bx2] |= (cv2.dilate(sub_cov, dilate_ker) > 0)
+    clumps.extend(core._fiber_density_clumps(
+        gray, line_dark, covered_bool, bg_ceiling=int(bg60), cfg=cfg, measure_thickness=False,
+        precomputed=fiber_prep_future.result() if fiber_prep_future is not None else None))
     mark("fiber")
     shape = image_bgr.shape[:2]
     global_bg = bg60
     clumps = core._bridge_link_clumps(clumps, gray, shape, cfg=cfg, bg60=global_bg)
     mark("bridge")
-    clumps = core._linefit_link_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, bg60=global_bg,
-                                       dark_mask=dark_mask)
+    clumps = core._linefit_link_clumps(
+        clumps, gray, shape, dark_max=dark_max, cfg=cfg, bg60=global_bg, dark_mask=dark_mask,
+        dark_ccl=linefit_ccl_future.result() if linefit_ccl_future is not None else None)
     mark("linefit")
     clumps = core._merge_nearby_clumps(clumps, shape, cfg=cfg)
     mark("merge")
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_before")
-    clumps = core._seed_grow_clumps(clumps, gray, shape, dark_max=dark_max, cfg=cfg, roi=region,
-                                  background=(clip_at, line_dark), measure_thickness=False)
+    clumps = core._seed_grow_clumps(
+        clumps, gray, shape, dark_max=dark_max, cfg=cfg, roi=region,
+        background=(clip_at, line_dark), measure_thickness=False,
+        precomputed=seed_prep_future.result() if seed_prep_future is not None else None)
     mark("seed_grow")
     if region is not None:
         context = core._trace_context_indices([c.bbox for c in clumps], region, cfg=cfg)
@@ -167,7 +202,7 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     # A trace that keeps its polygon also keeps its length after pick refinement.
     lengths = {}
     def measured_length(clump):
-        polygon = clump.polygon_xy
+        polygon = clump.polygon_arr if clump.polygon_arr is not None else clump.polygon_xy
         key = (id(polygon), clump.mask_area, clump.bbox)
         entry = lengths.get(key)
         if entry is None:
@@ -175,8 +210,19 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
             lengths[key] = entry
         return entry[1]
 
+    def measured_length_threadsafe(clump):
+        """线程池并行的 _axis_trace_extend 中先算后写 lengths，避免并发重复写字典。"""
+        polygon = clump.polygon_arr if clump.polygon_arr is not None else clump.polygon_xy
+        key = (id(polygon), clump.mask_area, clump.bbox)
+        entry = lengths.get(key)
+        if entry is not None:
+            return entry[1]
+        val = core._clump_length_px(clump, cfg=cfg)
+        lengths[key] = (polygon, val)
+        return val
+
     clumps = core._axis_trace_extend(clumps, gray, shape, cfg=cfg, bg60=global_bg,
-                                    measured_length=measured_length)
+                                    measured_length=measured_length_threadsafe if pool is not None else measured_length)
     mark("axis_trace")
     clumps = core._suppress_contained(clumps, cfg=cfg)
     mark("suppress_after")
@@ -189,13 +235,15 @@ def detect_candidates(image_bgr: np.ndarray, cfg: HairDetectConfig, *,
     def build_candidate(c: core.HairClump) -> HairCandidate:
         ratio, fraction, reason = core.clump_paleness(c, gray, cfg=cfg)
         bbox = (c.bbox.x1, c.bbox.y1, c.bbox.x2, c.bbox.y2)
+        poly = (tuple(map(tuple, c.polygon_arr.tolist())) if c.polygon_arr is not None
+                else tuple(map(tuple, c.polygon_xy)))
         return HairCandidate(
-            c.pick_point_xy, c.pick_angle_deg, tuple(map(tuple, c.polygon_xy)),
+            c.pick_point_xy, c.pick_angle_deg, poly,
             bbox, ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2),
             measured_length(c), c.mask_area, ratio, fraction,
             reason, c.pick_method,
         )
 
-    result = core._parallel_map_chunks(build_candidate, clumps, workers=cfg.worker_threads)
+    result = core._parallel_map_chunks(build_candidate, clumps, min_items=8, workers=workers)
     mark("relabel_output")
     return result

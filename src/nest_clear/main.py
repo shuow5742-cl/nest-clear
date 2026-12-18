@@ -6,6 +6,7 @@ import hashlib
 import json
 from dataclasses import asdict, replace
 from importlib.metadata import version, PackageNotFoundError
+import os
 import signal
 import yaml
 from pathlib import Path
@@ -302,6 +303,13 @@ class Application:
                 self.calib_camera = CalibCameraWorker(config.tool_calibration.cameras, timeout_s=config.capture_timeout_s, events=self.events)
             detector = detector or (HairDetector(config.vision.small_hair_settings.hair_detector, calibration, config.scan.z, config.vision.scale_z_bin_mm) if config.vision.detector == "hair" else StubDetector([PixelTarget(*pixel) for pixel in config.vision.pixels]))
             write_meta(self.events, Path(config_path), calibration_path, config, self.camera, detector, self.path, self.calib_camera, assembly)
+            # 进程绑核时避免 OpenCV 默认线程数高于可用 CPU 核数造成无谓调度开销。
+            if hasattr(os, "sched_getaffinity"):
+                import cv2
+
+                avail = len(os.sched_getaffinity(0))
+                if avail > 0 and cv2.getNumThreads() > avail:
+                    cv2.setNumThreads(avail)
             __import__("nest_clear.vision.hair._kernels", fromlist=["warmup"]).warmup()
             vision = VisionWorker(
                 detector, calibration, config.vision.dedup_radius_mm, config.vision.max_targets, config.vision,
