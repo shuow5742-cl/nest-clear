@@ -151,7 +151,8 @@ def test_photo_diagnostics_use_stable_register_samples(rig, monkeypatch, unstabl
         assert not rig.path.exists()
         return
     assert rig.request(1, 80)[0] == 80
-    assert all(len(reads) >= 7 for reads in probes)
+    # 前 3 次读数故意抖动，之后需连续 settle_samples 个稳定读数才算到位
+    assert all(len(reads) >= 3 + rig.cfg.arrival_settle['settle_samples'] for reads in probes)
     record, = rig.events.run_directory.glob('camcal/*/s01_plc_actual.json')
     saved = json.loads(record.read_text())
     for key, pose in zip(('before', 'after'), expected):
