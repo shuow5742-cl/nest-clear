@@ -1,6 +1,8 @@
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 from skimage.morphology import skeletonize
@@ -52,6 +54,31 @@ def test_yaml_loads_classifier_model():
     assert len(model.feature_names) == 66
     assert SmallObjectClassifier.load(path.parent / '..' / 'models' / path.name) is model
     assert replace(cfg, classifier_model='config/models/' + path.name).classifier_path() == path
+
+
+def test_classifier_preserves_bgr_bits_and_accepts_grayscale():
+    cfg = load_config(ROOT / 'config/nest_clear.yaml').vision.small_hair_settings.objects
+    model = SmallObjectClassifier.load(cfg.classifier_path())
+    with np.load(FIXTURES / 't211_0014_yellow_fiber.npz') as sample:
+        image = sample['image']
+        mask = small_objects.Mask(tuple(sample['bbox']), sample['pixels'])
+        span, scale = float(sample['span']), float(sample['scale'])
+
+    vector = model.extract_features(image, mask, span, scale, cfg)
+    probabilities = model.predict_proba(vector)
+    # 基线 28121fb 上同一彩色样本的特征及概率字节。
+    assert sha256(vector.astype('<f4', copy=False).tobytes()).hexdigest() == (
+        'ac6bb34d12750f419cb704913e14b330536d2bf273ec101a8a2ec0d4055336e3')
+    assert sha256(probabilities.astype('<f8', copy=False).tobytes()).hexdigest() == (
+        'c19c60da55b4d73a90c85ac3b68a899e0cd63fe424e25e216c5b122b4867acfb')
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    expected = model.extract_features(gray_bgr, mask, span, scale, cfg)
+    for single_channel in (gray, gray[..., None]):
+        actual = model.extract_features(single_channel, mask, span, scale, cfg)
+        assert actual.tobytes() == expected.tobytes()
+        assert model.predict_proba(actual).tobytes() == model.predict_proba(expected).tobytes()
 
 
 def test_round4_0014_view1_yellow_fiber_is_rescued_only_in_coarse(tmp_path):

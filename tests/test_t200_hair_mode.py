@@ -257,7 +257,9 @@ try:
     supervisor = supervisor_state_file(directory)
     supervisor.parent.mkdir(parents=True, exist_ok=True)
     supervisor.write_text(json.dumps({'pid': os.getpid(), 'child_pid': os.getpid(), 'child_state': '运行'}))
-    main_status_file(directory).write_text(json.dumps({'mode': '空闲'}))
+    main_status = main_status_file(directory)
+    main_status.parent.mkdir(parents=True, exist_ok=True)
+    main_status.write_text(json.dumps({'mode': '空闲'}))
     ui.refresh()
     assert button.cget('state') == 'normal'
     button.invoke()

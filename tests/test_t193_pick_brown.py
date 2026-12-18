@@ -558,7 +558,7 @@ def test_run3_full_tray_simulation(vision, monkeypatch, tmp_path):
     fine_worker = VisionWorker(HairDetector(vision.hair_detector, cal, views[0][2]),
                                cal, vision.dedup_radius_mm, vision.max_targets, vision)
     # 平移粗拍像素无法模拟镜头畸变随相机位移的变化。模拟帧沿用真实粗拍解出的盘位姿。
-    monkeypatch.setattr(fine_worker._film_window, "_detect", lambda image: {})
+    monkeypatch.setattr(fine_worker._film_window, "_detect", lambda image, *, gray=None: {})
     principal = tuple(map(round, cal.K[:2, 2]))
     active_view = -1
     rows, tiles, coarse_times = [], [], []

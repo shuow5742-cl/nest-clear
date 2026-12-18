@@ -36,6 +36,8 @@ class SmallObjectClassifier:
                          cfg: SmallObjectsConfig, skeleton: np.ndarray | None = None,
                          edge_feat: EdgeFeatures | None = None, *, skeleton_length: float | None = None,
                          distance: np.ndarray | None = None) -> np.ndarray:
+        if image.ndim == 2 or (image.ndim == 3 and image.shape[2] == 1):
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         values = _object_features(image, mask, span_mm, scale, cfg, skeleton, edge_feat,
                                   skeleton_length=skeleton_length, distance=distance)
         vector = np.asarray([values[name] for name in self.feature_names], dtype=np.float32)
